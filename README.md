@@ -35,10 +35,3 @@ cargo run --locked -- check-config examples/layout.json
 `check-config` validates the layout, tab references, and nonempty paths. The Win32 test runs on a separate, hidden Windows desktop. The packaging script writes a ZIP to `dist` and prints its SHA-256 and size.
 
 The icon is embedded in `rustyfences.exe` and displayed in the Windows system tray. Tagged releases also include the original PNG as a separate asset for the RustyFiles add-on catalog. [Original icon](assets/rustyfences.png)
-
-## Reference projects
-
-- **RustyGroups 0.10.0** provides a reference for desktop window stacking and add-on packaging. The local checkout in `reference/rustygroups-source` is at `1ad54fa7fc0dd9f31896a4e05973571b55c1a66b`. The archive at `reference/rustygroups-0.10.0-x64.zip` has SHA-256 `a862fc0ab6f9a0b34bbf3765df67fdcad32b7b27e6b923d368be51dad84b21e9`. [RustyGroups release](https://github.com/k1rkman/rustygroups/releases/tag/v0.10.0) · [RustyFiles add-on catalog](https://github.com/gelenmedya/rustyfiles/blob/main/addons.json)
-- **PecoFence 0.5.7** provides a reference for folder portals, collapsing fences, rules, and layout snapshots. The local checkout in `reference/pecofence-source` is at `7301651a6743ce260c88de71e6aef68f2ec4e873`. The archive at `reference/pecofence-v0.5.7-x64-portable.zip` has SHA-256 `89df8e5fd9e8208b88951a6f439b78369daafa5f3b12e6dc41d604110fe2214b`. [PecoFence release](https://github.com/DayuanJiang/PecoFence/releases/tag/v0.5.7)
-
-The reference checkouts retain their original licenses and notices. Git ignores the local `reference/` directory.
