@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "zones": [
+    {
+      "id": "projects",
+      "title": "Projects",
+      "bounds": { "x": 40, "y": 60, "width": 420, "height": 260 },
+      "content": {
+        "kind": "group",
+        "items": ["C:\\Users\\Example\\Desktop\\Project.lnk"]
+      }
+    },
+    {
+      "id": "downloads",
+      "title": "Downloads",
+      "bounds": { "x": -420, "y": 60, "width": 380, "height": 260 },
+      "content": {
+        "kind": "folder",
+        "path": "C:\\Users\\Example\\Downloads"
+      }
+    }
+  ]
+}

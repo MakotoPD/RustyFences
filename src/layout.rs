@@ -1,0 +1,291 @@
+use crate::placement::Edge;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+pub const LAYOUT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub version: u32,
+    pub zones: Vec<Zone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<Stack>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    pub id: String,
+    pub title: String,
+    pub bounds: Bounds,
+    pub content: ZoneContent,
+    #[serde(default)]
+    pub style: Style,
+    #[serde(default)]
+    pub dock: Option<Edge>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ZoneContent {
+    Group { items: Vec<PathBuf> },
+    Folder { path: PathBuf },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stack {
+    /// The first zone owns this window's placement. Each tab keeps its own content and style.
+    pub tabs: Vec<String>,
+    pub active: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Style {
+    pub icon: Icon,
+    pub color: Option<[u8; 3]>,
+    pub material: Material,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Icon {
+    #[default]
+    Grid,
+    Folder,
+    Star,
+    Work,
+    Archive,
+    Music,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Material {
+    #[default]
+    Host,
+    Solid,
+    Glass,
+    MicaAlt,
+    Blur,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            version: LAYOUT_VERSION,
+            zones: Vec::new(),
+            stacks: Vec::new(),
+        }
+    }
+}
+
+impl Layout {
+    pub fn zone(&self, id: &str) -> Option<&Zone> {
+        self.zones.iter().find(|zone| zone.id == id)
+    }
+
+    pub fn zone_mut(&mut self, id: &str) -> Option<&mut Zone> {
+        self.zones.iter_mut().find(|zone| zone.id == id)
+    }
+
+    pub fn stack(&self, id: &str) -> Option<&Stack> {
+        self.stacks
+            .iter()
+            .find(|stack| stack.tabs.iter().any(|tab| tab == id))
+    }
+
+    pub fn select(&mut self, id: &str) {
+        if let Some(stack) = self
+            .stacks
+            .iter_mut()
+            .find(|stack| stack.tabs.iter().any(|tab| tab == id))
+        {
+            stack.active = id.to_owned();
+        }
+    }
+
+    pub fn merge(&mut self, source: &str, target: &str) {
+        if source == target
+            || self.zone(source).is_none()
+            || self.zone(target).is_none()
+            || self
+                .stack(source)
+                .is_some_and(|stack| stack.tabs.iter().any(|tab| tab == target))
+        {
+            return;
+        }
+        let source = self.take_stack(source);
+        let mut target = self.take_stack(target);
+        target.active = source.active;
+        target.tabs.extend(source.tabs);
+        self.stacks.push(target);
+    }
+
+    pub fn detach(&mut self, id: &str) {
+        let Some(index) = self
+            .stacks
+            .iter()
+            .position(|stack| stack.tabs.iter().any(|tab| tab == id))
+        else {
+            return;
+        };
+        let mut stack = self.stacks.remove(index);
+        let owner = self.zone(&stack.tabs[0]).expect("validated stack");
+        let (bounds, dock) = (owner.bounds, owner.dock);
+        let was_owner = stack.tabs[0] == id;
+        stack.tabs.retain(|tab| tab != id);
+        if was_owner && let Some(next) = self.zone_mut(&stack.tabs[0]) {
+            next.bounds = bounds;
+            next.dock = dock;
+        }
+        if let Some(zone) = self.zone_mut(id) {
+            zone.bounds.x = bounds.x.saturating_add(32);
+            zone.bounds.y = bounds.y.saturating_add(52);
+            zone.dock = None;
+        }
+        if stack.active == id {
+            stack.active.clone_from(&stack.tabs[0]);
+        }
+        if stack.tabs.len() > 1 {
+            self.stacks.push(stack);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.detach(id);
+        self.zones.retain(|zone| zone.id != id);
+    }
+
+    fn take_stack(&mut self, id: &str) -> Stack {
+        self.stacks
+            .iter()
+            .position(|stack| stack.tabs.iter().any(|tab| tab == id))
+            .map(|index| self.stacks.remove(index))
+            .unwrap_or_else(|| Stack {
+                tabs: vec![id.to_owned()],
+                active: id.to_owned(),
+            })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != LAYOUT_VERSION {
+            return Err(format!("unsupported layout version {}", self.version));
+        }
+
+        let mut ids = HashSet::with_capacity(self.zones.len());
+        for zone in &self.zones {
+            if zone.id.trim().is_empty() {
+                return Err("a zone has an empty id".into());
+            }
+            if !ids.insert(zone.id.as_str()) {
+                return Err(format!("duplicate zone id: {}", zone.id));
+            }
+            if zone.title.trim().is_empty() {
+                return Err(format!("zone {} has an empty title", zone.id));
+            }
+            if zone.bounds.width == 0 || zone.bounds.height == 0 {
+                return Err(format!("zone {} has invalid dimensions", zone.id));
+            }
+
+            let paths = match &zone.content {
+                ZoneContent::Group { items } => items.as_slice(),
+                ZoneContent::Folder { path } => std::slice::from_ref(path),
+            };
+            if paths.iter().any(|path| path.as_os_str().is_empty()) {
+                return Err(format!("zone {} contains an empty path", zone.id));
+            }
+        }
+
+        let mut stacked = HashSet::new();
+        for stack in &self.stacks {
+            if stack.tabs.len() < 2 || !stack.tabs.contains(&stack.active) {
+                return Err("a tab stack must have at least two tabs and an active member".into());
+            }
+            for tab in &stack.tabs {
+                if !ids.contains(tab.as_str()) || !stacked.insert(tab.as_str()) {
+                    return Err(format!("invalid or repeated tab: {tab}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, ZoneContent};
+
+    fn sample() -> Layout {
+        serde_json::from_str(include_str!("../examples/layout.json")).expect("valid example JSON")
+    }
+
+    #[test]
+    fn sample_contains_both_zone_types_and_accepts_negative_coordinates() {
+        let layout = sample();
+
+        assert!(layout.zones[1].bounds.x < 0);
+        assert!(matches!(layout.zones[0].content, ZoneContent::Group { .. }));
+        assert!(matches!(
+            layout.zones[1].content,
+            ZoneContent::Folder { .. }
+        ));
+        assert_eq!(layout.validate(), Ok(()));
+    }
+
+    #[test]
+    fn duplicate_zone_ids_are_rejected() {
+        let mut layout = sample();
+        layout.zones[1].id = layout.zones[0].id.clone();
+
+        assert_eq!(layout.validate(), Err("duplicate zone id: projects".into()));
+    }
+
+    #[test]
+    fn unknown_versions_are_rejected() {
+        let mut layout = sample();
+        layout.version = 2;
+
+        assert_eq!(
+            layout.validate(),
+            Err("unsupported layout version 2".into())
+        );
+    }
+
+    #[test]
+    fn detaching_the_anchor_keeps_the_rest_of_the_stack_in_place() {
+        let mut layout = sample();
+        let bounds = layout.zones[1].bounds;
+        layout.merge("projects", "downloads");
+        assert_eq!(layout.stacks[0].active, "projects");
+        layout.select("downloads");
+        layout.detach("downloads");
+        assert!(layout.stacks.is_empty());
+        assert_eq!(layout.zone("projects").unwrap().bounds, bounds);
+        assert_ne!(layout.zone("downloads").unwrap().bounds, bounds);
+        assert_eq!(layout.validate(), Ok(()));
+    }
+
+    #[test]
+    fn references_cannot_belong_to_more_than_one_stack() {
+        let mut layout = sample();
+        layout.merge("projects", "downloads");
+        layout.stacks.push(layout.stacks[0].clone());
+        assert_eq!(
+            layout.validate(),
+            Err("invalid or repeated tab: downloads".into())
+        );
+    }
+}

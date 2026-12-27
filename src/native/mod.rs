@@ -1,0 +1,1238 @@
+mod system;
+#[cfg(test)]
+mod tests;
+mod view;
+mod window;
+
+use rustyfences::layout::{Bounds, Icon, Layout, Material, Style, Zone, ZoneContent};
+use rustyfences::placement::Edge;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use system::{Look, cursor, dpi, px};
+use view::{HEADER, Hit, Scene, Tab};
+use window::{Command, Event, Row};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+const MIN_WIDTH: u32 = 210;
+const MIN_HEIGHT: u32 = 120;
+const DOCK_DISTANCE: u32 = 18;
+
+struct Ole;
+impl Drop for Ole {
+    fn drop(&mut self) {
+        // SAFETY: This guard is constructed only after successful OleInitialize on this thread.
+        unsafe {
+            OleUninitialize();
+        }
+    }
+}
+
+struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: This thread owns the mutex and handle until the guard is dropped.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn report(owner: Option<HWND>, error: &str) {
+    eprintln!("RustyFences: {error}");
+    let text = system::wide(error);
+    // SAFETY: The input strings stay null-terminated and live through the modal call.
+    unsafe {
+        MessageBoxW(
+            owner,
+            PCWSTR(text.as_ptr()),
+            w!("RustyFences"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn args(args: &[OsString]) -> Result<(Command, Look), String> {
+    let mut command = Command::Open;
+    let mut look = Look::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--create-fence") => {
+                let mut coordinate = || {
+                    args.next()
+                        .and_then(|arg| arg.to_str()?.parse().ok())
+                        .ok_or("--create-fence requires two screen coordinates.")
+                };
+                command = Command::Create(POINT {
+                    x: coordinate()?,
+                    y: coordinate()?,
+                });
+            }
+            Some("--draw-fence") => command = Command::Draw,
+            Some("--theme") => {
+                if let Some(theme) = args.next().and_then(|arg| arg.to_str())
+                    && matches!(theme, "light" | "dark" | "black")
+                {
+                    look.theme = theme.into();
+                }
+            }
+            Some("--lang") => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    Ok((command, look))
+}
+
+pub fn run(args_os: &[OsString]) -> Result<(), String> {
+    let (command, mut look) = args(args_os)?;
+    let path = system::config_path()?;
+    let mut identity = DefaultHasher::new();
+    path.as_os_str()
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut identity);
+    let identity = identity.finish();
+    let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
+    let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
+    // SAFETY: The name is null-terminated, there are no custom security attributes, and
+    // this process explicitly waits for ownership before it loads or saves the layout.
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+        .map_err(|error| error.to_string())?;
+    let mut instance = None;
+    for _ in 0..50 {
+        // SAFETY: handle is live and class is null-terminated for FindWindowW.
+        match unsafe { WaitForSingleObject(handle, 40) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                instance = Some(Instance(handle));
+                break;
+            }
+            WAIT_TIMEOUT => {
+                if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+                    let sent = window::send(hwnd, command);
+                    // SAFETY: We never acquired ownership of the mutex on this path.
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return if sent {
+                        Ok(())
+                    } else {
+                        Err("The running instance did not accept the request.".into())
+                    };
+                }
+            }
+            _ => break,
+        }
+    }
+    let Some(_instance) = instance else {
+        // SAFETY: We did not acquire the mutex and no guard owns the handle.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err("The running instance is still starting.".into());
+    };
+    let layout = system::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // SAFETY: This is before any windows are created. The UI thread balances OLE init via its guard.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None).map_err(|error| error.to_string())?;
+    }
+    let _ole = Ole;
+    let mut look_file = system::LookFile::new();
+    if let Some(new) = look_file.refresh() {
+        look = new;
+    }
+    window::register(&class).map_err(|error| error.to_string())?;
+    let control = window::controller(&class).map_err(|error| error.to_string())?;
+    let mut app = App::new(control, path, layout, look, look_file);
+    window::tray(control, true);
+    app.reconcile()?;
+    app.command(command)?;
+    // SAFETY: The timer posts only to our live controller, with no registered callback.
+    if unsafe { SetTimer(Some(control), 1, 16, None) } == 0 {
+        return Err("The fence timer could not start.".into());
+    }
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: msg is a writable MSG. This pump runs on the thread that owns the windows.
+        let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if status <= 0 {
+            return if status == 0 {
+                Ok(())
+            } else {
+                Err(windows::core::Error::from_thread().to_string())
+            };
+        }
+        // SAFETY: GetMessage supplied a valid message for this thread.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        while let Some(event) = window::next() {
+            if let Err(error) = app.handle(event) {
+                report(Some(control), &error);
+            }
+        }
+    }
+}
+
+struct Panel {
+    id: String,
+    hwnd: HWND,
+    full: Bounds,
+    shown: Bounds,
+    edge: Option<Edge>,
+    dpi: u32,
+    progress: f32,
+    open: bool,
+    armed: bool,
+    hover_lost: Option<Instant>,
+    material: Option<(Material, bool)>,
+    has_backdrop: bool,
+}
+
+impl Panel {
+    fn compact(&self) -> Option<Edge> {
+        if self.progress < 0.27 {
+            self.edge
+        } else {
+            None
+        }
+    }
+
+    fn strip(&self) -> Bounds {
+        self.edge
+            .map(|edge| edge.strip(self.full, px(HEADER, self.dpi), px(174, self.dpi)))
+            .unwrap_or(self.full)
+    }
+}
+
+struct Drag {
+    hwnd: HWND,
+    start: POINT,
+    base: Bounds,
+    resize: bool,
+    moved: bool,
+}
+struct Drawing {
+    hwnd: HWND,
+    area: Bounds,
+    start: Option<POINT>,
+}
+
+type FolderResult = (PathBuf, Result<Vec<PathBuf>, String>);
+#[derive(Default)]
+struct Folder {
+    entries: Vec<PathBuf>,
+    note: Option<String>,
+    loading: bool,
+}
+
+#[derive(Clone)]
+enum Action {
+    Create,
+    Draw,
+    Quit,
+    Rename,
+    Remove,
+    Detach,
+    Merge(String),
+    Tab(String),
+    Icon(Icon),
+    Color,
+    ResetColor,
+    Material(Material),
+    Folder,
+    NewFolder,
+    Open(PathBuf),
+    RemoveItem(PathBuf),
+    Sort,
+}
+
+struct App {
+    control: HWND,
+    path: PathBuf,
+    layout: Layout,
+    look: Look,
+    look_file: system::LookFile,
+    panels: Vec<Panel>,
+    scroll: HashMap<String, usize>,
+    drag: Option<Drag>,
+    drawing: Option<Drawing>,
+    last_tick: Instant,
+    last_desktop: Instant,
+    last_refresh: Instant,
+    dirty: bool,
+    next_id: u64,
+    folders: HashMap<PathBuf, Folder>,
+    folder_tx: mpsc::Sender<FolderResult>,
+    folder_rx: mpsc::Receiver<FolderResult>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(drawing) = self.drawing.take() {
+            window::destroy(drawing.hwnd, false);
+        }
+        for panel in &self.panels {
+            window::destroy(panel.hwnd, true);
+        }
+        window::tray(self.control, false);
+        window::destroy(self.control, false);
+    }
+}
+
+impl App {
+    fn new(
+        control: HWND,
+        path: PathBuf,
+        layout: Layout,
+        look: Look,
+        look_file: system::LookFile,
+    ) -> Self {
+        let (folder_tx, folder_rx) = mpsc::channel();
+        let now = Instant::now();
+        Self {
+            control,
+            path,
+            layout,
+            look,
+            look_file,
+            panels: Vec::new(),
+            scroll: HashMap::new(),
+            drag: None,
+            drawing: None,
+            last_tick: now,
+            last_desktop: now,
+            last_refresh: now,
+            dirty: false,
+            next_id: 1,
+            folders: HashMap::new(),
+            folder_tx,
+            folder_rx,
+        }
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        self.dirty = true;
+        system::save(&self.path, &self.layout)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn active(&self, owner: &str) -> &str {
+        self.layout
+            .stack(owner)
+            .map(|stack| stack.active.as_str())
+            .unwrap_or_else(|| self.layout.zone(owner).expect("panel owner").id.as_str())
+    }
+
+    fn index(&self, hwnd: HWND) -> Option<usize> {
+        self.panels.iter().position(|panel| panel.hwnd == hwnd)
+    }
+
+    fn reconcile(&mut self) -> Result<(), String> {
+        let owners: HashSet<_> = self
+            .layout
+            .zones
+            .iter()
+            .filter(|zone| {
+                self.layout
+                    .stack(&zone.id)
+                    .is_none_or(|stack| stack.tabs[0] == zone.id)
+            })
+            .map(|zone| zone.id.as_str())
+            .collect();
+        self.panels.retain(|panel| {
+            let keep = owners.contains(panel.id.as_str());
+            if !keep {
+                window::destroy(panel.hwnd, true);
+            }
+            keep
+        });
+        for zone in &self.layout.zones {
+            if !owners.contains(zone.id.as_str())
+                || self.panels.iter().any(|panel| panel.id == zone.id)
+            {
+                continue;
+            }
+            let area = system::work_for(zone.bounds);
+            let full = place_zone(zone.bounds, zone.dock, area, 96);
+            let hwnd = window::fence(full).map_err(|error| error.to_string())?;
+            let dpi = dpi(hwnd);
+            let full = place_zone(zone.bounds, zone.dock, area, dpi);
+            let shown = zone
+                .dock
+                .map(|edge| edge.strip(full, px(HEADER, dpi), px(174, dpi)))
+                .unwrap_or(full);
+            self.panels.push(Panel {
+                id: zone.id.clone(),
+                hwnd,
+                full,
+                shown,
+                edge: zone.dock,
+                dpi,
+                progress: if zone.dock.is_some() { 0. } else { 1. },
+                open: zone.dock.is_none(),
+                armed: true,
+                hover_lost: None,
+                material: None,
+                has_backdrop: false,
+            });
+            system::place(hwnd, shown);
+        }
+        for index in 0..self.panels.len() {
+            let hwnd = self.panels[index].hwnd;
+            self.draw(index);
+            // SAFETY: hwnd is a fence on this thread. Showing it does not activate it.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.anchor();
+        self.refresh_folders();
+        Ok(())
+    }
+
+    fn anchor(&self) {
+        let windows: Vec<_> = self.panels.iter().map(|panel| panel.hwnd).collect();
+        system::sync_desktop(&windows);
+    }
+
+    fn refresh_folders(&mut self) {
+        let paths: HashSet<_> = self
+            .panels
+            .iter()
+            .filter_map(
+                |panel| match &self.layout.zone(self.active(&panel.id))?.content {
+                    ZoneContent::Folder { path } => Some(path.clone()),
+                    _ => None,
+                },
+            )
+            .collect();
+        self.folders
+            .retain(|path, entry| paths.contains(path) || entry.loading);
+        for path in paths {
+            let folder = self.folders.entry(path.clone()).or_default();
+            if folder.loading {
+                continue;
+            }
+            folder.loading = true;
+            let tx = self.folder_tx.clone();
+            std::thread::spawn(move || {
+                let result = std::fs::read_dir(&path)
+                    .map(|entries| {
+                        let mut paths: Vec<_> = entries
+                            .filter_map(Result::ok)
+                            .map(|entry| entry.path())
+                            .collect();
+                        paths.sort_by_cached_key(|path| {
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_lowercase()
+                        });
+                        paths
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = tx.send((path, result));
+            });
+        }
+    }
+
+    fn draw(&mut self, index: usize) {
+        let panel = &self.panels[index];
+        let active = self.active(&panel.id);
+        let zone = self.layout.zone(active).expect("active zone exists");
+        let style = zone.style;
+        let ids = self
+            .layout
+            .stack(&panel.id)
+            .map(|stack| stack.tabs.as_slice())
+            .unwrap_or(std::slice::from_ref(&panel.id));
+        let tabs: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.layout.zone(id))
+            .map(|zone| Tab {
+                id: zone.id.clone(),
+                title: zone.title.clone(),
+                icon: zone.style.icon,
+            })
+            .collect();
+        let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
+        let scroll = self.scroll.get(active).copied().unwrap_or(0);
+        let (paths, folder, note) = match &zone.content {
+            ZoneContent::Group { items } => (items.clone(), false, None),
+            ZoneContent::Folder { path } => match self.folders.get(path) {
+                Some(folder) => (folder.entries.clone(), true, folder.note.clone()),
+                None => (Vec::new(), true, Some("Loading folder…".into())),
+            },
+        };
+        let look = self.look.clone();
+        let (material, dark) = (look.material(style.material), look.dark());
+        let panel = &mut self.panels[index];
+        if panel.material != Some((material, dark)) {
+            panel.has_backdrop = system::backdrop(panel.hwnd, material, dark);
+            panel.material = Some((material, dark));
+        }
+        let mut scene = Scene {
+            tabs,
+            active: selected,
+            paths,
+            scroll,
+            folder,
+            note,
+            style,
+            look,
+            backdrop: panel.has_backdrop,
+            compact: panel.compact(),
+            dpi: panel.dpi,
+        };
+        scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown.height));
+        window::SCENES.with_borrow_mut(|scenes| {
+            scenes.insert(panel.hwnd.0 as isize, scene);
+        });
+        window::repaint(panel.hwnd);
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        match command {
+            Command::Open if self.layout.zones.is_empty() => {
+                self.new_fence(cursor(), None, None, true)
+            }
+            Command::Open => Ok(()),
+            Command::Create(point) => self.new_fence(point, None, None, false),
+            Command::Draw => self.start_drawing(),
+        }
+    }
+
+    fn new_fence(
+        &mut self,
+        point: POINT,
+        drawn: Option<Bounds>,
+        folder: Option<PathBuf>,
+        centered: bool,
+    ) -> Result<(), String> {
+        while self
+            .layout
+            .zone(&format!("fence-{}", self.next_id))
+            .is_some()
+        {
+            self.next_id += 1;
+        }
+        let id = format!("fence-{}", self.next_id);
+        let area = system::work_at(point);
+        let bounds = drawn.unwrap_or(Bounds {
+            x: if centered {
+                area.x + (area.width / 2) as i32 - 170
+            } else {
+                point.x
+            },
+            y: if centered {
+                area.y + (area.height / 2) as i32 - 110
+            } else {
+                point.y
+            },
+            width: 340,
+            height: 220,
+        });
+        let title = folder
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Fence {}", self.next_id));
+        let bounds = place_zone(bounds, None, area, 96);
+        let dock = if !centered {
+            bounds.snapped(area, DOCK_DISTANCE)
+        } else {
+            None
+        };
+        let content = folder.map_or_else(
+            || ZoneContent::Group { items: Vec::new() },
+            |path| ZoneContent::Folder { path },
+        );
+        self.layout.zones.push(Zone {
+            id,
+            title,
+            bounds,
+            dock,
+            content,
+            style: Style::default(),
+        });
+        self.next_id += 1;
+        self.reconcile()?;
+        self.save()
+    }
+
+    fn start_drawing(&mut self) -> Result<(), String> {
+        if self.drawing.is_some() {
+            return Ok(());
+        }
+        let area = system::virtual_screen();
+        window::DRAW_BOX.set(None);
+        let hwnd = window::overlay(area).map_err(|error| error.to_string())?;
+        self.drawing = Some(Drawing {
+            hwnd,
+            area,
+            start: None,
+        });
+        Ok(())
+    }
+
+    fn end_drawing(&mut self, finish: Option<POINT>) -> Result<(), String> {
+        let Some(drawing) = self.drawing.take() else {
+            return Ok(());
+        };
+        window::release(drawing.hwnd);
+        window::destroy(drawing.hwnd, false);
+        window::DRAW_BOX.set(None);
+        if let Some((start, end)) = drawing.start.zip(finish) {
+            let area = rectangle(start, end);
+            if area.width >= 24 && area.height >= 24 {
+                let screen = POINT {
+                    x: start.x + drawing.area.x,
+                    y: start.y + drawing.area.y,
+                };
+                return self.new_fence(
+                    screen,
+                    Some(Bounds {
+                        x: area.x + drawing.area.x,
+                        y: area.y + drawing.area.y,
+                        ..area
+                    }),
+                    None,
+                    false,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Event) -> Result<(), String> {
+        match event {
+            Event::Command(command) => self.command(command)?,
+            Event::Tick => self.tick()?,
+            Event::TrayRestart => window::tray(self.control, true),
+            Event::Tray => {
+                let rows = vec![
+                    Row::item("Create fence", Action::Create),
+                    Row::item("Draw fence…", Action::Draw),
+                    Row::item("Create folder fence…", Action::NewFolder),
+                    Row::Separator,
+                    Row::item("Exit RustyFences", Action::Quit),
+                ];
+                if let Some(action) = window::menu(self.control, cursor(), rows, true) {
+                    self.action(self.control, action)?;
+                }
+            }
+            Event::Close(hwnd) if hwnd == self.control => self.action(hwnd, Action::Quit)?,
+            Event::Close(hwnd) | Event::Cancel(hwnd)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                self.end_drawing(None)?
+            }
+            Event::Press(hwnd, point)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                if let Some(drawing) = &mut self.drawing {
+                    drawing.start = Some(point);
+                }
+                window::capture(hwnd);
+            }
+            Event::Move(hwnd, point)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                if let Some(start) = self.drawing.as_ref().and_then(|drawing| drawing.start) {
+                    window::DRAW_BOX.set(Some(rectangle(start, point)));
+                    window::repaint(hwnd);
+                }
+            }
+            Event::Release(hwnd, point)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                self.end_drawing(Some(point))?
+            }
+            Event::Context(hwnd, _)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                self.end_drawing(None)?
+            }
+            Event::Press(hwnd, point) => self.press(hwnd, point)?,
+            Event::Move(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
+                self.drag_move()
+            }
+            Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
+                self.drag_end()?
+            }
+            Event::Release(hwnd, point) => self.click(hwnd, point)?,
+            Event::Cancel(hwnd) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
+                self.drag_end()?
+            }
+            Event::Double(hwnd, point) => {
+                if let Some((Hit::Item(item), scene)) = self.hit(hwnd, point) {
+                    self.action(hwnd, Action::Open(scene.paths[item].clone()))?;
+                }
+            }
+            Event::Context(hwnd, point) => self.context(hwnd, point)?,
+            Event::Drop(hwnd, paths) => {
+                if let Some(index) = self.index(hwnd) {
+                    let id = self.active(&self.panels[index].id).to_owned();
+                    if let Some(Zone {
+                        content: ZoneContent::Group { items },
+                        ..
+                    }) = self.layout.zone_mut(&id)
+                    {
+                        let mut known: HashSet<_> = items.iter().cloned().collect();
+                        items.extend(
+                            paths
+                                .into_iter()
+                                .filter(|path| path.is_absolute() && known.insert(path.clone())),
+                        );
+                        self.draw(index);
+                        self.save()?;
+                    }
+                }
+            }
+            Event::Wheel(hwnd, delta) => {
+                if let Some(index) = self.index(hwnd) {
+                    let id = self.active(&self.panels[index].id).to_owned();
+                    let scroll = self.scroll.entry(id).or_default();
+                    window::SCENES.with_borrow(|scenes| {
+                        if let Some(scene) = scenes.get(&(hwnd.0 as isize)) {
+                            let rows = i32::from(delta) * 3 / 120;
+                            *scroll = scroll
+                                .saturating_add_signed(-rows as isize)
+                                .min(scene.max_scroll(self.panels[index].shown.height));
+                        }
+                    });
+                    self.draw(index);
+                }
+            }
+            Event::Refresh => self.refresh_display(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn hit(&self, hwnd: HWND, point: POINT) -> Option<(Hit, Scene)> {
+        let scene = window::SCENES.with_borrow(|scenes| scenes.get(&(hwnd.0 as isize)).cloned())?;
+        Some((scene.hit(view::client(hwnd), point.x, point.y), scene))
+    }
+
+    fn press(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+        let Some(index) = self.index(hwnd) else {
+            return Ok(());
+        };
+        let Some((hit, _)) = self.hit(hwnd, point) else {
+            return Ok(());
+        };
+        if matches!(hit, Hit::Title | Hit::Resize) {
+            self.drag = Some(Drag {
+                hwnd,
+                start: cursor(),
+                base: self.panels[index].full,
+                resize: matches!(hit, Hit::Resize),
+                moved: false,
+            });
+            window::capture(hwnd);
+        }
+        Ok(())
+    }
+
+    fn click(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+        let Some((hit, scene)) = self.hit(hwnd, point) else {
+            return Ok(());
+        };
+        match hit {
+            Hit::Menu => self.context(hwnd, cursor())?,
+            Hit::Tabs => {
+                let choices = scene
+                    .tabs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, tab)| {
+                        Row::Checked(tab.title, index == scene.active, Action::Tab(tab.id))
+                    })
+                    .collect();
+                if let Some(action) = window::menu(hwnd, cursor(), choices, false) {
+                    self.action(hwnd, action)?;
+                }
+            }
+            Hit::Tab(tab) => self.action(hwnd, Action::Tab(scene.tabs[tab].id.clone()))?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn drag_move(&mut self) {
+        let Some(drag) = &mut self.drag else { return };
+        let point = cursor();
+        let (dx, dy) = (point.x - drag.start.x, point.y - drag.start.y);
+        if !drag.moved && dx.abs().max(dy.abs()) < 4 {
+            return;
+        }
+        drag.moved = true;
+        let index = self
+            .panels
+            .iter()
+            .position(|panel| panel.hwnd == drag.hwnd)
+            .expect("dragged panel");
+        let panel = &mut self.panels[index];
+        let mut next = drag.base;
+        if drag.resize {
+            next.width = next
+                .width
+                .saturating_add_signed(dx)
+                .max(px(MIN_WIDTH, panel.dpi));
+            next.height = next
+                .height
+                .saturating_add_signed(dy)
+                .max(px(MIN_HEIGHT, panel.dpi));
+        } else {
+            next.x += dx;
+            next.y += dy;
+        }
+        panel.open = true;
+        panel.progress = 1.;
+        let compact = panel.edge.take().is_some();
+        panel.full = next;
+        panel.shown = next;
+        system::place(panel.hwnd, next);
+        if compact {
+            self.draw(index);
+        }
+    }
+
+    fn drag_end(&mut self) -> Result<(), String> {
+        let Some(drag) = self.drag.take() else {
+            return Ok(());
+        };
+        window::release(drag.hwnd);
+        if !drag.moved {
+            return Ok(());
+        }
+        let Some(index) = self.index(drag.hwnd) else {
+            return Ok(());
+        };
+        let point = cursor();
+        let id = self.panels[index].id.clone();
+        let target = self
+            .panels
+            .iter()
+            .rev()
+            .find(|panel| {
+                panel.hwnd != drag.hwnd
+                    && Bounds {
+                        height: panel.shown.height.min(px(HEADER, panel.dpi)),
+                        ..panel.shown
+                    }
+                    .contains(point.x, point.y)
+            })
+            .map(|panel| panel.id.clone());
+        if !drag.resize
+            && let Some(target) = target
+        {
+            self.layout.merge(&id, &target);
+            self.reconcile()?;
+        } else {
+            let panel = &mut self.panels[index];
+            let area = if drag.resize {
+                system::work_for(drag.base)
+            } else {
+                system::work_at(point)
+            };
+            let fitted = place_zone(panel.full, None, area, panel.dpi);
+            let edge = fitted.snapped(area, px(DOCK_DISTANCE, panel.dpi));
+            panel.full = edge.map(|edge| edge.anchor(fitted, area)).unwrap_or(fitted);
+            panel.edge = edge;
+            panel.open = edge.is_none();
+            panel.armed = false;
+            panel.hover_lost = None;
+            let zone = self.layout.zone_mut(&id).expect("panel owner");
+            zone.bounds = panel.full;
+            zone.dock = edge;
+            self.draw(index);
+        }
+        self.save()
+    }
+
+    fn context(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+        let Some(index) = self.index(hwnd) else {
+            return Ok(());
+        };
+        let Some((hit, scene)) = self.hit(hwnd, window::local(hwnd, point)) else {
+            return Ok(());
+        };
+        let style = scene.style;
+        let mut rows = Vec::new();
+        if let Hit::Item(item) = hit {
+            let path = scene.paths[item].clone();
+            rows.push(Row::item("Open", Action::Open(path.clone())));
+            if !scene.folder {
+                rows.push(Row::item("Remove from fence", Action::RemoveItem(path)));
+            }
+            rows.push(Row::Separator);
+        }
+        rows.extend([
+            Row::item("Rename…", Action::Rename),
+            Row::group(
+                "Icon",
+                [
+                    Icon::Grid,
+                    Icon::Folder,
+                    Icon::Star,
+                    Icon::Work,
+                    Icon::Archive,
+                    Icon::Music,
+                ]
+                .into_iter()
+                .map(|icon| {
+                    Row::Checked(
+                        view::icon_label(icon).1.into(),
+                        style.icon == icon,
+                        Action::Icon(icon),
+                    )
+                })
+                .collect(),
+            ),
+            Row::group(
+                "Color",
+                vec![
+                    Row::item("Choose color…", Action::Color),
+                    Row::item("Use RustyFiles accent", Action::ResetColor),
+                ],
+            ),
+            Row::group(
+                "Material",
+                [
+                    ("Follow RustyFiles", Material::Host),
+                    ("Solid", Material::Solid),
+                    ("Glass (Mica)", Material::Glass),
+                    ("Glass (Mica Alt)", Material::MicaAlt),
+                    ("Blur (Acrylic)", Material::Blur),
+                ]
+                .into_iter()
+                .map(|(name, material)| {
+                    Row::Checked(
+                        name.into(),
+                        style.material == material,
+                        Action::Material(material),
+                    )
+                })
+                .collect(),
+            ),
+        ]);
+        if scene.tabs.len() > 1 {
+            rows.push(Row::item("Detach active tab", Action::Detach));
+        }
+        let other: Vec<_> = self
+            .panels
+            .iter()
+            .filter(|panel| panel.hwnd != hwnd)
+            .filter_map(|panel| {
+                self.layout
+                    .zone(self.active(&panel.id))
+                    .map(|zone| Row::item(zone.title.clone(), Action::Merge(panel.id.clone())))
+            })
+            .collect();
+        if !other.is_empty() {
+            rows.push(Row::group("Stack with", other));
+        }
+        if scene.folder || scene.paths.is_empty() {
+            rows.push(Row::item("Choose folder…", Action::Folder));
+        }
+        if !scene.folder && scene.paths.len() > 1 {
+            rows.push(Row::item("Sort by name", Action::Sort));
+        }
+        rows.extend([
+            Row::Separator,
+            Row::item("Create fence", Action::Create),
+            Row::item("Draw fence…", Action::Draw),
+            Row::item("Remove fence", Action::Remove),
+        ]);
+        if let Some(action) = window::menu(self.panels[index].hwnd, point, rows, false) {
+            if matches!(action, Action::Create) {
+                self.command(Command::Create(point))?;
+            } else {
+                self.action(hwnd, action)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, hwnd: HWND, action: Action) -> Result<(), String> {
+        match action {
+            Action::Create => return self.new_fence(cursor(), None, None, true),
+            Action::Draw => return self.command(Command::Draw),
+            Action::Quit => {
+                if self.dirty {
+                    self.save()?;
+                }
+                // SAFETY: Posts WM_QUIT to this UI thread's message queue.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                return Ok(());
+            }
+            Action::NewFolder => {
+                if let Some(folder) = system::pick_folder(hwnd) {
+                    return self.new_fence(cursor(), None, Some(folder), true);
+                }
+                return Ok(());
+            }
+            Action::Open(path) => {
+                return if system::open_path(hwnd, &path) {
+                    Ok(())
+                } else {
+                    Err(format!("Could not open {}.", path.display()))
+                };
+            }
+            _ => {}
+        }
+        let Some(index) = self.index(hwnd) else {
+            return Ok(());
+        };
+        let owner = self.panels[index].id.clone();
+        let active = self.active(&owner).to_owned();
+        if let Action::Merge(target) = &action {
+            self.layout.merge(&owner, target);
+        } else if let Action::Tab(id) = &action {
+            self.layout.select(id);
+        } else if matches!(action, Action::Detach) {
+            self.layout.detach(&active);
+        } else if matches!(action, Action::Remove) {
+            // SAFETY: Only a local modal confirmation is shown and the fixed strings are terminated.
+            if unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    w!("Remove this fence from the layout?"),
+                    w!("RustyFences"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            } != IDYES
+            {
+                return Ok(());
+            }
+            self.layout.remove(&active);
+        } else {
+            let zone = self.layout.zone_mut(&active).expect("active zone");
+            match action {
+                Action::Rename => {
+                    if let Some(title) = window::rename(hwnd, &zone.title) {
+                        zone.title = title;
+                    }
+                }
+                Action::Icon(icon) => zone.style.icon = icon,
+                Action::Color => {
+                    if let Some(color) = system::pick_color(
+                        hwnd,
+                        zone.style.color.unwrap_or_else(|| self.look.accent()),
+                    ) {
+                        zone.style.color = Some(color);
+                    }
+                }
+                Action::ResetColor => zone.style.color = None,
+                Action::Material(material) => zone.style.material = material,
+                Action::Folder => {
+                    if let Some(path) = system::pick_folder(hwnd) {
+                        zone.content = ZoneContent::Folder { path };
+                    }
+                }
+                Action::RemoveItem(path) => {
+                    if let ZoneContent::Group { items } = &mut zone.content {
+                        items.retain(|item| item != &path);
+                    }
+                }
+                Action::Sort => {
+                    if let ZoneContent::Group { items } = &mut zone.content {
+                        items.sort_by_cached_key(|path| {
+                            path.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_lowercase()
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.scroll.retain(|id, _| self.layout.zone(id).is_some());
+        self.reconcile()?;
+        self.save()
+    }
+
+    fn refresh_display(&mut self) {
+        for index in 0..self.panels.len() {
+            let panel = &mut self.panels[index];
+            panel.material = None;
+            panel.dpi = dpi(panel.hwnd);
+            if self
+                .drag
+                .as_ref()
+                .is_none_or(|drag| drag.hwnd != panel.hwnd)
+            {
+                let zone = self.layout.zone(&panel.id).expect("panel owner");
+                panel.full = place_zone(
+                    zone.bounds,
+                    zone.dock,
+                    system::work_for(zone.bounds),
+                    panel.dpi,
+                );
+            }
+            self.draw(index);
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        let time = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        if self.drawing.is_some() {
+            // SAFETY: Only reads the current state of Escape so the overlay can also cancel if it lost focus.
+            if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+                self.end_drawing(None)?;
+            }
+            return Ok(());
+        }
+        if now.duration_since(self.last_desktop) >= Duration::from_millis(330)
+            && self.drag.is_none()
+        {
+            self.last_desktop = now;
+            self.anchor();
+        }
+        let mut refresh = false;
+        if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
+            self.last_refresh = now;
+            if let Some(look) = self.look_file.refresh() {
+                self.look = look;
+                refresh = true;
+            }
+            self.refresh_folders();
+            if self.dirty && system::save(&self.path, &self.layout).is_ok() {
+                self.dirty = false;
+            }
+        }
+        while let Ok((path, result)) = self.folder_rx.try_recv() {
+            if let Some(folder) = self.folders.get_mut(&path) {
+                folder.loading = false;
+                let (entries, note) = match result {
+                    Ok(paths) => (paths, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                refresh |= entries != folder.entries || note != folder.note;
+                folder.entries = entries;
+                folder.note = note;
+            }
+        }
+        let point = cursor();
+        // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
+        let under = unsafe { WindowFromPoint(point) };
+        self.tick_panels(now, time, point, under, refresh);
+        Ok(())
+    }
+
+    fn tick_panels(&mut self, now: Instant, time: f32, point: POINT, under: HWND, refresh: bool) {
+        for index in 0..self.panels.len() {
+            let panel = &mut self.panels[index];
+            if self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.hwnd == panel.hwnd)
+            {
+                continue;
+            }
+            let hovered = under == panel.hwnd && panel.shown.contains(point.x, point.y);
+            let previous = panel.compact();
+            if panel.edge.is_some() {
+                let strip = panel.strip();
+                let on_title = hovered && strip.contains(point.x, point.y);
+                if !strip.contains(point.x, point.y) {
+                    panel.armed = true;
+                }
+                if on_title && panel.armed {
+                    panel.open = true;
+                }
+                if hovered && panel.open {
+                    panel.hover_lost = None;
+                } else if panel.open {
+                    let lost = panel.hover_lost.get_or_insert(now);
+                    if now.duration_since(*lost) >= Duration::from_millis(210) {
+                        panel.open = false;
+                    }
+                }
+                let goal = if panel.open { 1. } else { 0. };
+                panel.progress += (goal - panel.progress).clamp(-time / 0.15, time / 0.15);
+            }
+            let next = tween(panel.strip(), panel.full, panel.progress);
+            let changed = next != panel.shown;
+            if changed {
+                panel.shown = next;
+                system::place(panel.hwnd, next);
+            }
+            if refresh
+                || previous != panel.compact()
+                || changed && matches!(panel.progress, 0. | 1.)
+            {
+                self.draw(index);
+            } else if changed {
+                window::repaint(panel.hwnd);
+            }
+        }
+    }
+}
+
+fn place_zone(mut bounds: Bounds, edge: Option<Edge>, area: Bounds, dpi: u32) -> Bounds {
+    bounds.width = bounds.width.max(px(MIN_WIDTH, dpi));
+    bounds.height = bounds.height.max(px(MIN_HEIGHT, dpi));
+    let bounds = bounds.fitted(area);
+    edge.map(|edge| edge.anchor(bounds, area)).unwrap_or(bounds)
+}
+
+fn rectangle(a: POINT, b: POINT) -> Bounds {
+    Bounds {
+        x: a.x.min(b.x),
+        y: a.y.min(b.y),
+        width: a.x.abs_diff(b.x),
+        height: a.y.abs_diff(b.y),
+    }
+}
+
+fn tween(a: Bounds, b: Bounds, t: f32) -> Bounds {
+    let t = t * t * (3. - 2. * t);
+    let lerp = |a: i32, b: i32| (a as f32 + (b as f32 - a as f32) * t).round() as i32;
+    Bounds {
+        x: lerp(a.x, b.x),
+        y: lerp(a.y, b.y),
+        width: lerp(a.width as i32, b.width as i32) as u32,
+        height: lerp(a.height as i32, b.height as i32) as u32,
+    }
+}

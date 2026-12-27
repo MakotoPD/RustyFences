@@ -1,0 +1,42 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package RustyFences
+        run: |
+          $package = .\package.ps1 | ConvertFrom-Json
+          $expected = "rustyfences-$($env:GITHUB_REF_NAME.Substring(1))-x64.zip"
+          if ((Split-Path -Leaf $package.path) -ne $expected) {
+            throw 'The release tag must match the Cargo.toml version.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "SHA-256 $($package.sha256)"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Size $($package.size) bytes"
+      - name: Publish tagged package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME "dist/rustyfences-$($env:GITHUB_REF_NAME.Substring(1))-x64.zip" --verify-tag --generate-notes
