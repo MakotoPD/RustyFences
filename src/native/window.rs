@@ -93,8 +93,10 @@ pub fn local(hwnd: HWND, mut p: POINT) -> POINT {
 }
 
 pub fn capture(hwnd: HWND) {
-    // SAFETY: Called on the thread that owns hwnd.
+    // SAFETY: Called on the thread that owns hwnd in response to a mouse press. Explicit
+    // activation lets capture follow the pointer outside a no-activate fence during a drag.
     unsafe {
+        let _ = SetForegroundWindow(hwnd);
         SetCapture(hwnd);
     }
 }
@@ -373,7 +375,7 @@ impl<T> Row<T> {
     }
 }
 
-pub fn menu<T>(owner: HWND, p: POINT, rows: Vec<Row<T>>, foreground: bool) -> Option<T> {
+pub fn menu<T>(owner: HWND, p: POINT, rows: Vec<Row<T>>) -> Option<T> {
     fn build<T>(rows: Vec<Row<T>>, actions: &mut Vec<Option<T>>) -> windows::core::Result<HMENU> {
         // SAFETY: Menu handles are created and used on this UI thread. AppendMenuW copies its
         // strings and takes ownership of an attached submenu, released with DestroyMenu.
@@ -421,9 +423,7 @@ pub fn menu<T>(owner: HWND, p: POINT, rows: Vec<Row<T>>, foreground: bool) -> Op
     let menu = build(rows, &mut actions).ok()?;
     // SAFETY: The menu is live until TrackPopupMenu returns and is destroyed exactly once.
     let selected = unsafe {
-        if foreground {
-            let _ = SetForegroundWindow(owner);
-        }
+        let _ = SetForegroundWindow(owner);
         let selected = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -434,9 +434,7 @@ pub fn menu<T>(owner: HWND, p: POINT, rows: Vec<Row<T>>, foreground: bool) -> Op
             None,
         )
         .0;
-        if foreground {
-            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        }
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         selected
     };

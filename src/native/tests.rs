@@ -62,6 +62,11 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.handle(window::next().unwrap()).unwrap();
         assert_eq!(app.panels.len(), 1);
         let first = app.panels[0].hwnd;
+        let source = directory.join("test-file.txt");
+        fs::write(&source, "a file in the test profile").unwrap();
+        app.handle(Event::Drop(first, vec![source.clone(), source.clone()]))
+            .unwrap();
+        assert!(matches!(&app.layout.zones[0].content, ZoneContent::Group { items } if items == std::slice::from_ref(&source)));
         // SAFETY: Both windows are owned by this test thread. Query and change only their z-order.
         unsafe {
             assert_eq!(GetWindow(first, GW_HWNDNEXT).unwrap(), cover);
@@ -137,12 +142,14 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(saved.stacks.len(), 1);
         let active = &saved.stacks[0].active;
         assert_eq!(saved.zone(active).unwrap().style.icon, Icon::Star);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "a file in the test profile");
         app.action(second, Action::Detach).unwrap();
         assert!(system::load(&file).unwrap().stacks.is_empty());
         assert_eq!(app.panels.len(), 2);
         drop(app);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();
+        fs::remove_file(source).unwrap();
         fs::remove_dir(directory).unwrap();
     })
     .join();

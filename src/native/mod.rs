@@ -635,7 +635,7 @@ impl App {
                     Row::Separator,
                     Row::item("Exit RustyFences", Action::Quit),
                 ];
-                if let Some(action) = window::menu(self.control, cursor(), rows, true) {
+                if let Some(action) = window::menu(self.control, cursor(), rows) {
                     self.action(self.control, action)?;
                 }
             }
@@ -686,7 +686,7 @@ impl App {
             {
                 self.end_drawing(None)?
             }
-            Event::Press(hwnd, point) => self.press(hwnd, point)?,
+            Event::Press(hwnd, point) => self.press(hwnd, point),
             Event::Move(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_move()
             }
@@ -702,7 +702,10 @@ impl App {
                     self.action(hwnd, Action::Open(scene.paths[item].clone()))?;
                 }
             }
-            Event::Context(hwnd, point) => self.context(hwnd, point)?,
+            Event::Context(hwnd, point) => {
+                self.context(hwnd, point)?;
+                self.anchor();
+            }
             Event::Drop(hwnd, paths) => {
                 if let Some(index) = self.index(hwnd) {
                     let id = self.active(&self.panels[index].id).to_owned();
@@ -748,12 +751,12 @@ impl App {
         Some((scene.hit(view::client(hwnd), point.x, point.y), scene))
     }
 
-    fn press(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+    fn press(&mut self, hwnd: HWND, point: POINT) {
         let Some(index) = self.index(hwnd) else {
-            return Ok(());
+            return;
         };
         let Some((hit, _)) = self.hit(hwnd, point) else {
-            return Ok(());
+            return;
         };
         if matches!(hit, Hit::Title | Hit::Resize) {
             self.drag = Some(Drag {
@@ -765,7 +768,6 @@ impl App {
             });
             window::capture(hwnd);
         }
-        Ok(())
     }
 
     fn click(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
@@ -783,9 +785,10 @@ impl App {
                         Row::Checked(tab.title, index == scene.active, Action::Tab(tab.id))
                     })
                     .collect();
-                if let Some(action) = window::menu(hwnd, cursor(), choices, false) {
+                if let Some(action) = window::menu(hwnd, cursor(), choices) {
                     self.action(hwnd, action)?;
                 }
+                self.anchor();
             }
             Hit::Tab(tab) => self.action(hwnd, Action::Tab(scene.tabs[tab].id.clone()))?,
             _ => {}
@@ -838,6 +841,7 @@ impl App {
         };
         window::release(drag.hwnd);
         if !drag.moved {
+            self.anchor();
             return Ok(());
         }
         let Some(index) = self.index(drag.hwnd) else {
@@ -881,6 +885,7 @@ impl App {
             zone.bounds = panel.full;
             zone.dock = edge;
             self.draw(index);
+            self.anchor();
         }
         self.save()
     }
@@ -979,7 +984,7 @@ impl App {
             Row::item("Draw fence…", Action::Draw),
             Row::item("Remove fence", Action::Remove),
         ]);
-        if let Some(action) = window::menu(self.panels[index].hwnd, point, rows, false) {
+        if let Some(action) = window::menu(self.panels[index].hwnd, point, rows) {
             if matches!(action, Action::Create) {
                 self.command(Command::Create(point))?;
             } else {
