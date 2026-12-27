@@ -1,4 +1,4 @@
-use rustyfences::layout::{Bounds, Layout, Material};
+use rustyfences::layout::{Appearance, Bounds, GlassAppearance, Layout, Material, Theme};
 use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -117,6 +117,35 @@ pub fn pick_color(hwnd: HWND, initial: [u8; 3]) -> Option<[u8; 3]> {
     unsafe { ChooseColorW(&mut options) }.as_bool().then(|| {
         let [red, green, blue, _] = options.rgbResult.0.to_le_bytes();
         [red, green, blue]
+    })
+}
+
+pub fn pick_font(hwnd: HWND, initial: &str) -> Option<String> {
+    let mut font = LOGFONTW::default();
+    for (out, unit) in font
+        .lfFaceName
+        .iter_mut()
+        .take(31)
+        .zip(initial.encode_utf16())
+    {
+        *out = unit;
+    }
+    font.lfHeight = -(px(14, dpi(hwnd)) as i32);
+    let mut options = CHOOSEFONTW {
+        lStructSize: size_of::<CHOOSEFONTW>() as u32,
+        hwndOwner: hwnd,
+        lpLogFont: &mut font,
+        Flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSCRIPTSEL,
+        ..Default::default()
+    };
+    // SAFETY: The CHOOSEFONTW and its LOGFONT stay writable through the modal call.
+    unsafe { ChooseFontW(&mut options) }.as_bool().then(|| {
+        let length = font
+            .lfFaceName
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(font.lfFaceName.len());
+        String::from_utf16_lossy(&font.lfFaceName[..length])
     })
 }
 
@@ -232,10 +261,16 @@ pub fn config_path() -> Result<PathBuf, String> {
 #[serde(default)]
 struct Palette {
     window: String,
+    card: String,
     text: String,
     text_secondary: String,
     accent: String,
+    accent_text: String,
     border: String,
+    divider: String,
+    hover: String,
+    pressed: String,
+    danger: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -244,33 +279,13 @@ pub struct Look {
     pub theme: String,
     material: String,
     pub font: String,
-    pub text_percent: u32,
+    pub text_percent: u16,
+    pub compact_menus: bool,
+    pub compact_items: bool,
+    animations: Option<bool>,
     accent: String,
     colors: Palette,
-    glass: Option<GlassPreferences>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(default)]
-struct GlassPreferences {
-    frost: f32,
-    tint: f32,
-    refraction: f32,
-    saturation: f32,
-    surface: u8,
-}
-
-impl Default for GlassPreferences {
-    fn default() -> Self {
-        let defaults = rf_glass::LookParams::DEFAULT;
-        Self {
-            frost: defaults.frost,
-            tint: defaults.tint,
-            refraction: defaults.refraction,
-            saturation: defaults.saturation,
-            surface: 50,
-        }
-    }
+    glass: Option<GlassAppearance>,
 }
 
 impl Default for Look {
@@ -280,6 +295,9 @@ impl Default for Look {
             material: "solid".into(),
             font: "Segoe UI".into(),
             text_percent: 100,
+            compact_menus: false,
+            compact_items: false,
+            animations: None,
             accent: String::new(),
             colors: Palette::default(),
             glass: None,
@@ -287,7 +305,7 @@ impl Default for Look {
     }
 }
 
-fn hex_rgb(text: &str) -> Option<[u8; 3]> {
+fn hex_rgba(text: &str) -> Option<[u8; 4]> {
     let text = text.strip_prefix('#')?;
     if !text.is_ascii() || !matches!(text.len(), 6 | 8) {
         return None;
@@ -296,18 +314,157 @@ fn hex_rgb(text: &str) -> Option<[u8; 3]> {
         u8::from_str_radix(&text[..2], 16).ok()?,
         u8::from_str_radix(&text[2..4], 16).ok()?,
         u8::from_str_radix(&text[4..6], 16).ok()?,
+        if text.len() == 8 {
+            u8::from_str_radix(&text[6..8], 16).ok()?
+        } else {
+            255
+        },
     ])
 }
 
+fn hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let [red, green, blue, _] = hex_rgba(text)?;
+    Some([red, green, blue])
+}
+
+pub fn blend(base: [u8; 3], tint: [u8; 3], alpha: u8) -> [u8; 3] {
+    let alpha = u16::from(alpha);
+    std::array::from_fn(|i| {
+        ((u16::from(base[i]) * (255 - alpha) + u16::from(tint[i]) * alpha + 127) / 255) as u8
+    })
+}
+
+pub struct ChromeColors {
+    pub window: [u8; 3],
+    pub card: [u8; 3],
+    pub text: [u8; 3],
+    pub muted: [u8; 3],
+    pub accent: [u8; 3],
+    pub accent_text: [u8; 3],
+    pub border: [u8; 3],
+    pub divider: [u8; 3],
+    pub hover: [u8; 3],
+    pub pressed: [u8; 3],
+    pub danger: [u8; 3],
+}
+
 impl Look {
+    pub fn resolved(&self, appearance: &Appearance) -> Self {
+        let mut look = self.clone();
+        if appearance.theme != Theme::Host {
+            look.theme = match appearance.theme {
+                Theme::Light => "light",
+                Theme::Black => "black",
+                _ => "dark",
+            }
+            .into();
+            look.colors = Palette::default();
+        }
+        if let Some([r, g, b]) = appearance.accent {
+            look.accent = format!("#{r:02X}{g:02X}{b:02X}");
+            look.colors.accent_text.clear();
+        } else if look.accent.is_empty() {
+            look.accent.clone_from(&self.colors.accent);
+        }
+        if let Some(font) = appearance
+            .font
+            .as_ref()
+            .filter(|font| !font.trim().is_empty())
+        {
+            look.font.clone_from(font);
+        } else if look.font.trim().is_empty() {
+            look.font = "Segoe UI".into();
+        }
+        look.text_percent = appearance
+            .text_percent
+            .unwrap_or(self.text_percent)
+            .clamp(80, 175);
+        look.compact_menus = appearance.compact_menus.unwrap_or(self.compact_menus);
+        look.compact_items = appearance.compact_items.unwrap_or(self.compact_items);
+        look.animations = appearance.animations.or(self.animations);
+        look.glass = appearance.glass.or(self.glass);
+        look
+    }
+
+    pub fn text_px(&self, size: u32, dpi: u32) -> u32 {
+        px(size * u32::from(self.text_percent) / 100, dpi)
+    }
+
+    pub fn animations(&self) -> bool {
+        self.animations.unwrap_or_else(|| {
+            let mut active = BOOL(1);
+            // SAFETY: SPI_GETCLIENTAREAANIMATION only reads the Windows preference into the BOOL.
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&raw mut active).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                );
+            }
+            active.as_bool()
+        })
+    }
+
+    pub fn chrome(&self) -> ChromeColors {
+        let dark = self.dark();
+        let base = match self.theme.as_str() {
+            "black" => [0, 0, 0],
+            "light" => [250; 3],
+            _ => [32; 3],
+        };
+        let tint = |key: &str, background, default| {
+            let [r, g, b, a] = hex_rgba(key).unwrap_or(default);
+            blend(background, [r, g, b], a)
+        };
+        let window = tint(&self.colors.window, base, [base[0], base[1], base[2], 255]);
+        let default_card = if dark { [43; 3] } else { [252; 3] };
+        let [r, g, b] = default_card;
+        let card = if self.theme == "black" {
+            [0; 3]
+        } else {
+            tint(&self.colors.card, window, [r, g, b, 255])
+        };
+        let [r, g, b] = if dark { [255; 3] } else { [0; 3] };
+        let overlay = |key, alpha| tint(key, card, [r, g, b, alpha]);
+        let accent = self.accent();
+        let [ar, ag, ab] = accent.map(u32::from);
+        let accent_ink = if ar * 21 + ag * 72 + ab * 7 > 13700 {
+            0
+        } else {
+            255
+        };
+        ChromeColors {
+            window,
+            card,
+            text: overlay(&self.colors.text, 240),
+            muted: overlay(&self.colors.text_secondary, 176),
+            accent,
+            accent_text: tint(
+                &self.colors.accent_text,
+                accent,
+                [accent_ink, accent_ink, accent_ink, 255],
+            ),
+            border: overlay(&self.colors.border, if dark { 22 } else { 32 }),
+            divider: overlay(&self.colors.divider, 23),
+            hover: overlay(&self.colors.hover, 17),
+            pressed: overlay(&self.colors.pressed, 28),
+            danger: hex_rgb(&self.colors.danger).unwrap_or(if dark {
+                [255, 153, 164]
+            } else {
+                [196, 43, 28]
+            }),
+        }
+    }
+
     pub fn dark(&self) -> bool {
         self.theme != "light"
     }
     pub fn surface(&self) -> [u8; 3] {
-        hex_rgb(&self.colors.window).unwrap_or(if self.dark() {
-            [27, 33, 45]
-        } else {
-            [244, 246, 250]
+        hex_rgb(&self.colors.window).unwrap_or(match self.theme.as_str() {
+            "black" => [0; 3],
+            "light" => [250; 3],
+            _ => [32; 3],
         })
     }
     pub fn text(&self) -> [u8; 3] {
@@ -327,7 +484,11 @@ impl Look {
     pub fn accent(&self) -> [u8; 3] {
         hex_rgb(&self.accent)
             .or_else(|| hex_rgb(&self.colors.accent))
-            .unwrap_or([109, 167, 255])
+            .unwrap_or(if self.dark() {
+                [96, 205, 255]
+            } else {
+                [0, 103, 192]
+            })
     }
     pub fn border(&self) -> [u8; 3] {
         hex_rgb(&self.colors.border).unwrap_or(self.muted())
@@ -346,17 +507,21 @@ impl Look {
     }
 
     pub fn apply_glass(&self) {
-        let preferences = self.glass.clone().unwrap_or_default();
+        let preferences = self.glass();
         rf_glass::set_look(rf_glass::LookParams {
-            frost: preferences.frost,
-            tint: preferences.tint,
-            refraction: preferences.refraction,
-            saturation: preferences.saturation,
+            frost: preferences.frost.into(),
+            tint: preferences.tint.into(),
+            refraction: preferences.refraction.into(),
+            saturation: preferences.saturation.into(),
         });
     }
 
+    pub fn glass(&self) -> GlassAppearance {
+        self.glass.unwrap_or_default()
+    }
+
     pub fn glass_alpha(&self) -> u8 {
-        let surface = self.glass.as_ref().map_or(50, |look| look.surface.min(100));
+        let surface = self.glass().surface.min(100);
         1 + (u16::from(surface) * 144 / 100) as u8
     }
 }
@@ -369,12 +534,34 @@ pub struct LookFile {
 impl LookFile {
     pub fn new() -> Self {
         let path = std::env::var_os("RUSTYFILES_LOOK")
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                let path = std::env::current_exe().ok()?;
-                Some(path.parent()?.parent()?.parent()?.join("look.json"))
+                std::env::var_os("RUSTYFILES_CONFIG_DIR")
+                    .filter(|path| !path.is_empty())
+                    .map(|path| PathBuf::from(path).join("addons").join("look.json"))
+            })
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let addon = exe.parent()?.parent()?;
+                addon
+                    .join("installed.json")
+                    .is_file()
+                    .then(|| addon.parent().map(|root| root.join("look.json")))
+                    .flatten()
+            })
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|path| {
+                    PathBuf::from(path)
+                        .join("rustyfiles-addons")
+                        .join("look.json")
+                })
             });
         Self { path, stamp: None }
+    }
+
+    pub fn available(&self) -> bool {
+        self.stamp.is_some()
     }
 
     pub fn refresh(&mut self) -> Option<Look> {
@@ -524,5 +711,44 @@ pub fn sync_desktop(fences: &[HWND], scratch_preview: Option<&[u16]>) {
             }
             after = Some(hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    #[test]
+    fn following_rustyfiles_keeps_profile_colors_type_and_glass_parameters() {
+        let host: Look = serde_json::from_str(
+            r##"{
+            "version": 1, "theme": "light", "material": "glass", "font": "Inter",
+            "text_percent": 115, "accent": "#925000", "compact_menus": true, "animations": false,
+            "colors": {"window":"#EEE8E0", "card":"#FF000080", "hover":"#00000020"},
+            "glass": {"frost":72,"tint":43,"refraction":29,"saturation":47,"surface":81}
+        }"##,
+        )
+        .unwrap();
+        let followed = host.resolved(&Appearance::default());
+        assert_eq!(followed.material(Material::Host), Material::LiquidGlass);
+        assert_eq!(followed.accent(), [146, 80, 0]);
+        assert_eq!(followed.chrome().card, [247, 116, 112]);
+        assert_eq!(followed.font, "Inter");
+        assert_eq!(followed.text_percent, 115);
+        assert!(followed.compact_menus);
+        assert!(!followed.animations());
+        assert_eq!(followed.glass().refraction, 29);
+        assert_eq!(followed.glass().surface, 81);
+
+        let customized = host.resolved(&Appearance {
+            theme: Theme::Black,
+            accent: Some([50, 180, 90]),
+            glass: Some(GlassAppearance::default()),
+            ..Appearance::default()
+        });
+        assert_eq!(customized.chrome().window, [0; 3]);
+        assert_eq!(customized.font, followed.font);
+        assert_eq!(customized.accent(), [50, 180, 90]);
+        assert_eq!(customized.glass().frost, 52);
     }
 }

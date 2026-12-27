@@ -10,6 +10,51 @@ pub enum Edge {
     Right,
 }
 
+#[derive(Clone, Copy)]
+pub struct ItemGrid {
+    pub columns: u32,
+    pub width: u32,
+    pub height: u32,
+    pub inset: u32,
+}
+
+impl ItemGrid {
+    pub fn new(width: u32, inset: u32, min_tile: u32, height: u32) -> Self {
+        let room = width.saturating_sub(inset * 2).max(1);
+        let columns = (room / min_tile.max(1)).max(1);
+        Self {
+            columns,
+            width: room / columns,
+            height,
+            inset,
+        }
+    }
+
+    pub fn cell(self, index: usize, top: u32) -> Bounds {
+        let columns = self.columns as usize;
+        Bounds {
+            x: (self.inset + (index % columns) as u32 * self.width) as i32,
+            y: (top + (index / columns) as u32 * self.height) as i32,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    pub fn at(self, x: u32, y: u32, top: u32) -> Option<usize> {
+        let x = x.checked_sub(self.inset)?;
+        let y = y.checked_sub(top)?;
+        let column = x / self.width;
+        (column < self.columns)
+            .then_some((y / self.height) as usize * self.columns as usize + column as usize)
+    }
+
+    pub fn max_scroll(self, count: usize, viewport: u32) -> usize {
+        count
+            .div_ceil(self.columns as usize)
+            .saturating_sub((viewport / self.height).max(1) as usize)
+    }
+}
+
 impl Bounds {
     pub fn right(self) -> i32 {
         self.x.saturating_add_unsigned(self.width)
@@ -89,6 +134,21 @@ impl Edge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_grid_uses_the_same_cells_for_painting_and_hit_testing() {
+        let grid = ItemGrid::new(340, 9, 88, 74);
+        assert_eq!(grid.columns, 3);
+        for index in 0..11 {
+            let cell = grid.cell(index, 42);
+            assert_eq!(
+                grid.at(cell.x as u32 + 3, cell.y as u32 + 5, 42),
+                Some(index)
+            );
+        }
+        assert_eq!(grid.at(8, 50, 42), None);
+        assert_eq!(grid.max_scroll(11, 150), 2);
+    }
 
     #[test]
     fn all_edges_keep_the_titlebar_inside_a_work_area_with_negative_coordinates() {

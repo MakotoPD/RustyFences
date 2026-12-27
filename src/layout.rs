@@ -58,15 +58,47 @@ pub struct Stack {
 pub struct Style {
     pub icon: Icon,
     pub color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "ItemView::is_grid")]
+    pub item_view: ItemView,
     #[serde(rename = "material", skip_serializing)]
     pub legacy_material: Material,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemView {
+    #[default]
+    Grid,
+    List,
+}
+
+impl ItemView {
+    fn is_grid(&self) -> bool {
+        *self == Self::Grid
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     pub material: Material,
     pub title_opacity: u8,
+    #[serde(skip_serializing_if = "Theme::is_host")]
+    pub theme: Theme,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass: Option<GlassAppearance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_menus: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_items: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animations: Option<bool>,
 }
 
 impl Default for Appearance {
@@ -74,6 +106,52 @@ impl Default for Appearance {
         Self {
             material: Material::default(),
             title_opacity: 55,
+            theme: Theme::Host,
+            accent: None,
+            font: None,
+            text_percent: None,
+            glass: None,
+            compact_menus: None,
+            compact_items: None,
+            animations: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Host,
+    Light,
+    Dark,
+    Black,
+}
+
+impl Theme {
+    fn is_host(&self) -> bool {
+        *self == Self::Host
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct GlassAppearance {
+    pub frost: u8,
+    pub tint: u8,
+    pub refraction: u8,
+    pub saturation: u8,
+    pub surface: u8,
+}
+
+impl Default for GlassAppearance {
+    fn default() -> Self {
+        Self {
+            frost: 52,
+            tint: 50,
+            refraction: 67,
+            saturation: 62,
+            surface: 50,
         }
     }
 }
@@ -115,7 +193,7 @@ impl Default for Layout {
 
 impl Layout {
     pub fn appearance(&self) -> Appearance {
-        self.appearance.map_or_else(
+        self.appearance.clone().map_or_else(
             || Appearance {
                 material: self
                     .zones
@@ -127,6 +205,9 @@ impl Layout {
             },
             |mut appearance| {
                 appearance.title_opacity = appearance.title_opacity.min(100);
+                appearance.text_percent = appearance
+                    .text_percent
+                    .map(|percent| percent.clamp(80, 175));
                 appearance
             },
         )
@@ -275,8 +356,9 @@ mod tests {
         let appearance = Appearance {
             material: Material::Solid,
             title_opacity: 25,
+            ..Appearance::default()
         };
-        layout.appearance = Some(appearance);
+        layout.appearance = Some(appearance.clone());
         let stored = serde_json::to_value(&layout).unwrap();
         assert!(stored["zones"][1]["style"].get("material").is_none());
         let saved: Layout = serde_json::from_value(stored).unwrap();

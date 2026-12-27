@@ -11,13 +11,20 @@ cargo run --locked
 Open the RustyFences menu from its icon in the Windows system tray.
 
 - Choose **Create fence** to open a new fence. To set its size and position as you create it, choose **Draw fence…**, hold the left mouse button, and drag a rectangle. Release the button to create the fence or press Esc to cancel. You can also enter drawing mode with `rustyfences.exe --draw-fence`.
-- Drag the title bar to move a fence and the lower-right corner to resize it. Near an edge of the monitor's work area, the fence snaps to the edge and collapses to its title bar. Hover over the bar to expand it.
-- Drag one fence's title bar onto another or choose **Stack with** to combine them. Use the tabs to switch between fences. Choose **Detach active tab** to give the current tab its own window.
-- Right-click a fence to change its name, icon, or color. Open **Settings…** from the tray or a fence to choose the material and adjust **Title bar opacity** from 0% to 100%. These settings apply to every fence, including new ones. Title text and icons retain their opacity.
-- The material can follow RustyFiles or use Liquid Glass, Acrylic blur, Mica, Mica Alt, or a solid background. Liquid Glass uses RustyFiles' HyperGlass engine and falls back to Acrylic when the engine is unavailable. The title appears while the backdrop is being prepared.
+- Drag the title bar to move a fence and the lower-right corner to resize it. Near an edge of the monitor's work area, the fence snaps to the edge and collapses to its title bar. Rest the pointer on the bar briefly to expand it.
+- Drag one fence's title bar onto another or choose **Stack with** to combine them. Tabs sit in the title bar. Click a tab to switch to it, drag it outside the fence to give it its own window, or use **Detach active tab**.
+- Right-click a fence to change its name, icon, or color. **View** switches between an icon grid and a list for that fence or tab.
 - Drop a file, folder, or shortcut onto an open fence to add a reference with its own icon. Use **Remove from fence** to remove a reference, or double-click it to open the item. **Create folder fence…** opens a read-only view of a folder's current contents. Desktop icons stay on the desktop.
 
 The layout is saved to `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use a separate test directory. When launched with `RUSTYFILES_CONFIG_DIR`, RustyFences uses the `rustyfences` subdirectory of that profile.
+
+## Appearance
+
+Open **Settings…** from the tray or a fence and choose **Apply** to update all fences. The settings and context menus use the same palette, accent, and typography as the fences.
+
+- **Follow RustyFiles** uses the appearance published by the host in `look.json`, including custom theme colors. RustyFences looks for the file provided by the launcher, the test or portable add-on folder, or `%LOCALAPPDATA%\rustyfiles-addons\look.json` for a standard installation. Changes in the file appear within a few seconds. Settings shows a status when the file is unavailable.
+- Override the theme, accent, font, text size, window material, menu density, item density, or animations. Set **Title bar opacity** from 0% to 100%. The title and icons retain their opacity. The RustyFiles integration patch also exports menu density, item density, and animations.
+- Choose Liquid Glass, Acrylic blur, Mica, Mica Alt, or Solid. **Liquid Glass…** adjusts frost, tint, refraction, saturation, and surface strength or follows the RustyFiles values. Liquid Glass uses the host's HyperGlass engine with an Acrylic fallback. The title appears while the backdrop is being prepared.
 
 ## Create fence in the RustyFiles desktop menu
 

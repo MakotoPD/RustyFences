@@ -2,16 +2,64 @@
 
 1 ICON "assets/rustyfences.ico"
 
-101 DIALOGEX 0, 0, 228, 99
+101 DIALOGEX 0, 0, 358, 341
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "RustyFences Settings"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Appearance", 100, 14, 11, 330, 22, SS_CENTERIMAGE
+    LTEXT           "", 101, 14, 35, 330, 15, SS_CENTERIMAGE
+    LTEXT           "Theme", 120, 40, 58, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 110, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 60, 157, 21
+    LTEXT           "Material", 121, 40, 86, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 111, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 88, 157, 21
+    LTEXT           "Accent color", 122, 40, 114, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 112, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 116, 157, 21
+    LTEXT           "Interface font", 123, 40, 142, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 113, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 144, 157, 21
+    LTEXT           "Text size", 124, 40, 170, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 114, "msctls_trackbar32", WS_TABSTOP | 0x0010, 173, 171, 82, 22
+    RTEXT           "", 134, 258, 171, 30, 22, SS_CENTERIMAGE | SS_RIGHT
+    CONTROL         "Follow", 115, "Button", BS_OWNERDRAW | WS_TABSTOP, 294, 172, 37, 20
+    LTEXT           "Title bar opacity", 125, 40, 198, 129, 24, SS_CENTERIMAGE
+    CONTROL         "", 116, "msctls_trackbar32", WS_TABSTOP | 0x0010, 173, 199, 115, 22
+    RTEXT           "", 136, 292, 199, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    LTEXT           "Context menu density", 126, 40, 226, 130, 24, SS_CENTERIMAGE
+    CONTROL         "", 117, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 228, 157, 21
+    LTEXT           "Fence item density", 129, 40, 254, 130, 24, SS_CENTERIMAGE
+    CONTROL         "", 127, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 256, 157, 21
+    LTEXT           "Animations", 130, 40, 282, 130, 24, SS_CENTERIMAGE
+    CONTROL         "", 128, "Button", BS_OWNERDRAW | WS_TABSTOP, 174, 284, 157, 21
+    CONTROL         "Liquid Glass...", 118, "Button", BS_OWNERDRAW | WS_TABSTOP, 14, 313, 107, 21
+    CONTROL         "Apply", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 203, 313, 67, 21
+    CONTROL         "Cancel", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 276, 313, 68, 21
+END
+
+102 DIALOGEX 0, 0, 358, 229
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "RustyFences Settings"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "Material", -1, 10, 11, 64, 12
-    COMBOBOX        110, 82, 8, 136, 88, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Title bar opacity", -1, 10, 38, 67, 12
-    CONTROL         "", 111, "msctls_trackbar32", WS_TABSTOP | 0x0010, 80, 31, 106, 23
-    RTEXT           "", 112, 190, 38, 28, 12
-    DEFPUSHBUTTON   "OK", IDOK, 108, 73, 52, 16
-    PUSHBUTTON      "Cancel", IDCANCEL, 166, 73, 52, 16
+    LTEXT           "Liquid Glass", 100, 14, 11, 330, 22, SS_CENTERIMAGE
+    LTEXT           "", 101, 14, 35, 330, 15, SS_CENTERIMAGE
+    LTEXT           "Frost", 120, 40, 58, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 140, "msctls_trackbar32", WS_TABSTOP | 0x0010, 174, 59, 113, 22
+    RTEXT           "", 150, 292, 59, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    LTEXT           "Tint", 121, 40, 86, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 141, "msctls_trackbar32", WS_TABSTOP | 0x0010, 174, 87, 113, 22
+    RTEXT           "", 151, 292, 87, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    LTEXT           "Refraction", 122, 40, 114, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 142, "msctls_trackbar32", WS_TABSTOP | 0x0010, 174, 115, 113, 22
+    RTEXT           "", 152, 292, 115, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    LTEXT           "Saturation", 123, 40, 142, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 143, "msctls_trackbar32", WS_TABSTOP | 0x0010, 174, 143, 113, 22
+    RTEXT           "", 153, 292, 143, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    LTEXT           "Surface strength", 124, 40, 170, 121, 24, SS_CENTERIMAGE
+    CONTROL         "", 144, "msctls_trackbar32", WS_TABSTOP | 0x0010, 174, 171, 113, 22
+    RTEXT           "", 154, 292, 171, 36, 22, SS_CENTERIMAGE | SS_RIGHT
+    CONTROL         "Follow RustyFiles", 145, "Button", BS_OWNERDRAW | WS_TABSTOP, 14, 201, 88, 21
+    CONTROL         "Reset defaults", 146, "Button", BS_OWNERDRAW | WS_TABSTOP, 108, 201, 81, 21
+    CONTROL         "Done", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 203, 201, 67, 21
+    CONTROL         "Cancel", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 276, 201, 68, 21
 END

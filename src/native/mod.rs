@@ -1,5 +1,7 @@
+mod chrome;
 mod glass;
 mod icons;
+mod menu;
 mod settings;
 mod system;
 #[cfg(test)]
@@ -7,7 +9,10 @@ mod tests;
 mod view;
 mod window;
 
-use rustyfences::layout::{Appearance, Bounds, Icon, Layout, Material, Style, Zone, ZoneContent};
+use menu::{Mark, Row};
+use rustyfences::layout::{
+    Appearance, Bounds, Icon, ItemView, Layout, Material, Style, Zone, ZoneContent,
+};
 use rustyfences::placement::Edge;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -18,7 +23,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use system::{Look, cursor, dpi, px};
 use view::{HEADER, Hit, Scene, Tab};
-use window::{Command, Event, Row};
+use window::{Command, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -161,7 +166,6 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     if let Some(new) = look_file.refresh() {
         look = new;
     }
-    look.apply_glass();
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
@@ -206,6 +210,7 @@ struct Panel {
     progress: f32,
     open: bool,
     armed: bool,
+    hover_started: Option<Instant>,
     hover_lost: Option<Instant>,
     material: Option<(Material, bool)>,
     has_backdrop: bool,
@@ -304,6 +309,7 @@ struct Drag {
     start: POINT,
     base: Bounds,
     resize: bool,
+    tab: Option<String>,
     moved: bool,
 }
 struct Drawing {
@@ -333,6 +339,7 @@ enum Action {
     Icon(Icon),
     Color,
     ResetColor,
+    View(ItemView),
     Settings,
     Folder,
     NewFolder,
@@ -345,6 +352,7 @@ struct App {
     control: HWND,
     path: PathBuf,
     layout: Layout,
+    host_look: Look,
     look: Look,
     look_file: system::LookFile,
     panels: Vec<Panel>,
@@ -380,16 +388,20 @@ impl App {
         control: HWND,
         path: PathBuf,
         mut layout: Layout,
-        look: Look,
+        host_look: Look,
         look_file: system::LookFile,
     ) -> Self {
         let (folder_tx, folder_rx) = mpsc::channel();
         let now = Instant::now();
-        layout.appearance = Some(layout.appearance());
+        let appearance = layout.appearance();
+        let look = host_look.resolved(&appearance);
+        look.apply_glass();
+        layout.appearance = Some(appearance);
         Self {
             control,
             path,
             layout,
+            host_look,
             look,
             look_file,
             panels: Vec::new(),
@@ -479,6 +491,7 @@ impl App {
             progress: if zone.dock.is_some() { 0. } else { 1. },
             open: zone.dock.is_none(),
             armed: true,
+            hover_started: None,
             hover_lost: None,
             material: None,
             has_backdrop: false,
@@ -610,7 +623,7 @@ impl App {
             compact: panel.compact(),
             dpi: panel.dpi,
         };
-        scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown.height));
+        scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown));
         window::SCENES.with_borrow_mut(|scenes| {
             scenes.insert(panel.hwnd.0 as isize, Rc::new(scene));
         });
@@ -743,14 +756,18 @@ impl App {
             Event::TrayRestart => window::tray(self.control, true),
             Event::Tray => {
                 let rows = vec![
-                    Row::item("Create fence", Action::Create),
-                    Row::item("Draw fence…", Action::Draw),
-                    Row::item("Create folder fence…", Action::NewFolder),
+                    Row::item("Create fence", Mark::Add, Action::Create),
+                    Row::item("Draw fence…", Mark::Draw, Action::Draw),
+                    Row::item(
+                        "Create folder fence…",
+                        Mark::Icon(Icon::Folder),
+                        Action::NewFolder,
+                    ),
                     Row::Separator,
-                    Row::item("Settings…", Action::Settings),
-                    Row::item("Exit RustyFences", Action::Quit),
+                    Row::item("Settings…", Mark::Settings, Action::Settings),
+                    Row::item("Exit RustyFences", Mark::Close, Action::Quit),
                 ];
-                if let Some(action) = window::menu(self.control, cursor(), rows) {
+                if let Some(action) = self.menu(self.control, cursor(), rows) {
                     self.action(self.control, action)?;
                 }
             }
@@ -806,11 +823,11 @@ impl App {
                 self.drag_move()
             }
             Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
-                self.drag_end()?
+                self.drag_end(true)?
             }
             Event::Release(hwnd, point) => self.click(hwnd, point)?,
             Event::Cancel(hwnd) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
-                self.drag_end()?
+                self.drag_end(false)?
             }
             Event::Double(hwnd, point) => {
                 if let Some((Hit::Item(item), scene)) = self.hit(hwnd, point) {
@@ -849,7 +866,7 @@ impl App {
                             let rows = i32::from(delta) * 3 / 120;
                             *scroll = scroll
                                 .saturating_add_signed(-rows as isize)
-                                .min(scene.max_scroll(self.panels[index].shown.height));
+                                .min(scene.max_scroll(self.panels[index].shown));
                         }
                     });
                     self.draw(index);
@@ -876,15 +893,19 @@ impl App {
         let Some(index) = self.index(hwnd) else {
             return;
         };
-        let Some((hit, _)) = self.hit(hwnd, point) else {
+        let Some((hit, scene)) = self.hit(hwnd, point) else {
             return;
         };
-        if matches!(hit, Hit::Title | Hit::Resize) {
+        if matches!(hit, Hit::Title | Hit::Resize | Hit::Tab(_)) {
             self.drag = Some(Drag {
                 hwnd,
                 start: cursor(),
                 base: self.panels[index].full,
                 resize: matches!(hit, Hit::Resize),
+                tab: match hit {
+                    Hit::Tab(index) => Some(scene.tabs[index].id.clone()),
+                    _ => None,
+                },
                 moved: false,
             });
             window::capture(hwnd);
@@ -903,19 +924,19 @@ impl App {
                     .iter()
                     .enumerate()
                     .map(|(index, tab)| {
-                        Row::Checked(
+                        Row::choice(
                             tab.title.clone(),
+                            Mark::Icon(tab.icon),
                             index == scene.active,
                             Action::Tab(tab.id.clone()),
                         )
                     })
                     .collect();
-                if let Some(action) = window::menu(hwnd, cursor(), choices) {
+                if let Some(action) = self.menu(hwnd, cursor(), choices) {
                     self.action(hwnd, action)?;
                 }
                 self.anchor();
             }
-            Hit::Tab(tab) => self.action(hwnd, Action::Tab(scene.tabs[tab].id.clone()))?,
             _ => {}
         }
         Ok(())
@@ -929,6 +950,9 @@ impl App {
             return;
         }
         drag.moved = true;
+        if drag.tab.is_some() {
+            return;
+        }
         let index = self
             .panels
             .iter()
@@ -960,11 +984,24 @@ impl App {
         }
     }
 
-    fn drag_end(&mut self) -> Result<(), String> {
+    fn drag_end(&mut self, commit: bool) -> Result<(), String> {
+        self.finish_drag(cursor(), commit)
+    }
+
+    fn finish_drag(&mut self, point: POINT, commit: bool) -> Result<(), String> {
         let Some(drag) = self.drag.take() else {
             return Ok(());
         };
         window::release(drag.hwnd);
+        if let Some(tab) = drag.tab {
+            if commit && !drag.moved {
+                self.action(drag.hwnd, Action::Tab(tab))?;
+            } else if commit && !drag.base.contains(point.x, point.y) {
+                self.detach_tab_at(&tab, point)?;
+            }
+            self.anchor();
+            return Ok(());
+        }
         if !drag.moved {
             self.anchor();
             return Ok(());
@@ -972,22 +1009,24 @@ impl App {
         let Some(index) = self.index(drag.hwnd) else {
             return Ok(());
         };
-        let point = cursor();
         let id = self.panels[index].id.clone();
         let target = self
             .panels
             .iter()
             .rev()
             .find(|panel| {
-                panel.hwnd != drag.hwnd
-                    && Bounds {
+                let title = panel.compact().map_or_else(
+                    || Bounds {
                         height: panel.shown.height.min(px(HEADER, panel.dpi)),
                         ..panel.shown
-                    }
-                    .contains(point.x, point.y)
+                    },
+                    |_| panel.strip(),
+                );
+                panel.hwnd != drag.hwnd && title.contains(point.x, point.y)
             })
             .map(|panel| panel.id.clone());
-        if !drag.resize
+        if commit
+            && !drag.resize
             && let Some(target) = target
         {
             self.layout.merge(&id, &target);
@@ -1005,6 +1044,7 @@ impl App {
             panel.edge = edge;
             panel.open = edge.is_none();
             panel.armed = false;
+            panel.hover_started = None;
             panel.hover_lost = None;
             let zone = self.layout.zone_mut(&id).expect("panel owner");
             zone.bounds = panel.full;
@@ -1012,6 +1052,40 @@ impl App {
             self.draw(index);
             self.anchor();
         }
+        self.save()
+    }
+
+    fn detach_tab_at(&mut self, tab: &str, point: POINT) -> Result<(), String> {
+        let Some(stack) = self.layout.stack(tab) else {
+            return Ok(());
+        };
+        let owner = self.layout.zone(&stack.tabs[0]).expect("tab stack owner");
+        let former = owner.bounds;
+        let dock = owner.dock;
+        let was_owner = owner.id == tab;
+        let remaining = stack.tabs.iter().find(|id| id.as_str() != tab).cloned();
+        self.layout.detach(tab);
+        let area = system::work_at(point);
+        let zone = self.layout.zone_mut(tab).expect("detached tab");
+        zone.bounds = Bounds {
+            x: point.x.saturating_sub(30),
+            y: point.y.saturating_sub(12),
+            ..former
+        }
+        .fitted(area);
+        zone.dock = None;
+        if was_owner && let Some(remaining) = remaining {
+            let zone = self.layout.zone_mut(&remaining).expect("remaining tab");
+            zone.bounds = former;
+            zone.dock = dock;
+            // Recreate this panel at the detached tab's new location.
+            if let Some(index) = self.panels.iter().position(|panel| panel.id == tab) {
+                let mut panel = self.panels.remove(index);
+                panel.backdrop = None;
+                window::destroy(panel.hwnd, true);
+            }
+        }
+        self.reconcile()?;
         self.save()
     }
 
@@ -1026,16 +1100,21 @@ impl App {
         let mut rows = Vec::new();
         if let Hit::Item(item) = hit {
             let path = scene.paths[item].clone();
-            rows.push(Row::item("Open", Action::Open(path.clone())));
+            rows.push(Row::item("Open", Mark::Open, Action::Open(path.clone())));
             if !scene.folder {
-                rows.push(Row::item("Remove from fence", Action::RemoveItem(path)));
+                rows.push(Row::item(
+                    "Remove from fence",
+                    Mark::Remove,
+                    Action::RemoveItem(path),
+                ));
             }
             rows.push(Row::Separator);
         }
         rows.extend([
-            Row::item("Rename…", Action::Rename),
+            Row::item("Rename…", Mark::Edit, Action::Rename),
             Row::group(
                 "Icon",
+                Mark::Icon(Icon::Grid),
                 [
                     Icon::Grid,
                     Icon::Folder,
@@ -1046,8 +1125,9 @@ impl App {
                 ]
                 .into_iter()
                 .map(|icon| {
-                    Row::Checked(
-                        view::icon_label(icon).into(),
+                    Row::choice(
+                        view::icon_label(icon),
+                        Mark::Icon(icon),
                         style.icon == icon,
                         Action::Icon(icon),
                     )
@@ -1056,42 +1136,69 @@ impl App {
             ),
             Row::group(
                 "Color",
+                Mark::Color,
                 vec![
-                    Row::item("Choose color…", Action::Color),
-                    Row::item("Use RustyFiles accent", Action::ResetColor),
+                    Row::item("Choose color…", Mark::Color, Action::Color),
+                    Row::item("Use RustyFiles accent", Mark::Reset, Action::ResetColor),
+                ],
+            ),
+            Row::group(
+                "View",
+                Mark::Icon(Icon::Grid),
+                vec![
+                    Row::choice(
+                        "Icon grid",
+                        Mark::Icon(Icon::Grid),
+                        style.item_view == ItemView::Grid,
+                        Action::View(ItemView::Grid),
+                    ),
+                    Row::choice(
+                        "List",
+                        Mark::Sort,
+                        style.item_view == ItemView::List,
+                        Action::View(ItemView::List),
+                    ),
                 ],
             ),
         ]);
         if scene.tabs.len() > 1 {
-            rows.push(Row::item("Detach active tab", Action::Detach));
+            rows.push(Row::item("Detach active tab", Mark::Open, Action::Detach));
         }
         let other: Vec<_> = self
             .panels
             .iter()
             .filter(|panel| panel.hwnd != hwnd)
             .filter_map(|panel| {
-                self.layout
-                    .zone(self.active(&panel.id))
-                    .map(|zone| Row::item(zone.title.clone(), Action::Merge(panel.id.clone())))
+                self.layout.zone(self.active(&panel.id)).map(|zone| {
+                    Row::item(
+                        zone.title.clone(),
+                        Mark::Icon(zone.style.icon),
+                        Action::Merge(panel.id.clone()),
+                    )
+                })
             })
             .collect();
         if !other.is_empty() {
-            rows.push(Row::group("Stack with", other));
+            rows.push(Row::group("Stack with", Mark::Stack, other));
         }
         if scene.folder || scene.paths.is_empty() {
-            rows.push(Row::item("Choose folder…", Action::Folder));
+            rows.push(Row::item(
+                "Choose folder…",
+                Mark::Icon(Icon::Folder),
+                Action::Folder,
+            ));
         }
         if !scene.folder && scene.paths.len() > 1 {
-            rows.push(Row::item("Sort by name", Action::Sort));
+            rows.push(Row::item("Sort by name", Mark::Sort, Action::Sort));
         }
         rows.extend([
             Row::Separator,
-            Row::item("Create fence", Action::Create),
-            Row::item("Draw fence…", Action::Draw),
-            Row::item("Settings…", Action::Settings),
-            Row::item("Remove fence", Action::Remove),
+            Row::item("Create fence", Mark::Add, Action::Create),
+            Row::item("Draw fence…", Mark::Draw, Action::Draw),
+            Row::item("Settings…", Mark::Settings, Action::Settings),
+            Row::item("Remove fence", Mark::Remove, Action::Remove),
         ]);
-        if let Some(action) = window::menu(self.panels[index].hwnd, point, rows) {
+        if let Some(action) = self.menu(self.panels[index].hwnd, point, rows) {
             if matches!(action, Action::Create) {
                 self.command(Command::Create(point))?;
             } else {
@@ -1101,12 +1208,32 @@ impl App {
         Ok(())
     }
 
+    fn menu<T>(&self, owner: HWND, point: POINT, rows: Vec<Row<T>>) -> Option<T> {
+        let appearance = self.layout.appearance();
+        menu::open(
+            owner,
+            point,
+            rows,
+            &self.look,
+            self.look.material(appearance.material) == Material::LiquidGlass,
+        )
+    }
+
     fn action(&mut self, hwnd: HWND, action: Action) -> Result<(), String> {
         match action {
             Action::Create => return self.new_fence(cursor(), None, None, true),
             Action::Draw => return self.command(Command::Draw),
             Action::Settings => {
-                if let Some(appearance) = settings::open(hwnd, self.layout.appearance())? {
+                if let Some(look) = self.look_file.refresh() {
+                    self.host_look = look;
+                    self.refresh_look();
+                }
+                if let Some(appearance) = settings::open(
+                    hwnd,
+                    self.layout.appearance(),
+                    &self.host_look,
+                    self.look_file.available(),
+                )? {
                     self.apply_appearance(appearance)?;
                 }
                 return Ok(());
@@ -1179,6 +1306,12 @@ impl App {
                     }
                 }
                 Action::ResetColor => zone.style.color = None,
+                Action::View(view) => {
+                    if zone.style.item_view != view {
+                        zone.style.item_view = view;
+                        self.scroll.remove(&active);
+                    }
+                }
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
@@ -1208,11 +1341,20 @@ impl App {
     }
 
     fn apply_appearance(&mut self, appearance: Appearance) -> Result<(), String> {
+        let material = appearance.material;
         self.layout.appearance = Some(appearance);
+        self.refresh_look();
+        let material = self.look.material(material);
         for index in 0..self.panels.len() {
+            self.panels[index].sync_material(material, self.look.dark());
             self.draw(index);
         }
         self.save()
+    }
+
+    fn refresh_look(&mut self) {
+        self.look = self.host_look.resolved(&self.layout.appearance());
+        self.look.apply_glass();
     }
 
     fn refresh_display(&mut self) {
@@ -1263,8 +1405,8 @@ impl App {
         if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
             self.last_refresh = now;
             if let Some(look) = self.look_file.refresh() {
-                self.look = look;
-                self.look.apply_glass();
+                self.host_look = look;
+                self.refresh_look();
                 refresh = true;
             }
             self.refresh_folders();
@@ -1294,6 +1436,7 @@ impl App {
     fn tick_panels(&mut self, now: Instant, time: f32, point: POINT, under: HWND, refresh: bool) {
         let material = self.look.material(self.layout.appearance().material);
         let dark = self.look.dark();
+        let animate = self.look.animations();
         for index in 0..self.panels.len() {
             let panel = &mut self.panels[index];
             if self
@@ -1312,8 +1455,13 @@ impl App {
                 if !strip.contains(point.x, point.y) {
                     panel.armed = true;
                 }
-                if on_title && panel.armed {
-                    panel.open = true;
+                if on_title && panel.armed && !panel.open {
+                    let start = panel.hover_started.get_or_insert(now);
+                    if now.duration_since(*start) >= Duration::from_millis(140) {
+                        panel.open = true;
+                    }
+                } else {
+                    panel.hover_started = None;
                 }
                 if hovered && panel.open {
                     panel.hover_lost = None;
@@ -1324,7 +1472,11 @@ impl App {
                     }
                 }
                 let goal = if panel.open { 1. } else { 0. };
-                panel.progress += (goal - panel.progress).clamp(-time / 0.15, time / 0.15);
+                if animate {
+                    panel.progress += (goal - panel.progress).clamp(-time / 0.15, time / 0.15);
+                } else {
+                    panel.progress = goal;
+                }
             }
             let next = tween(panel.strip(), panel.full, panel.progress);
             let changed = next != panel.shown;

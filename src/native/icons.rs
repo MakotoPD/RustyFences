@@ -8,7 +8,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
 use windows::core::PCWSTR;
 
@@ -48,7 +48,7 @@ impl Cache {
                         FILE_FLAGS_AND_ATTRIBUTES(0),
                         Some(&mut info),
                         size_of::<SHFILEINFOW>() as u32,
-                        SHGFI_ICON | SHGFI_SMALLICON,
+                        SHGFI_ICON,
                     )
                 };
                 let icon = (icon != 0 && !info.hIcon.is_invalid())
@@ -193,7 +193,7 @@ pub fn draw_grip(dc: HDC, area: Bounds, ink: [u8; 3]) {
     draw_symbol(dc, area, ink, &[&[(5, 20), (20, 5)], &[(13, 20), (20, 13)]]);
 }
 
-fn draw_symbol(dc: HDC, area: Bounds, ink: [u8; 3], strokes: &[&[(i32, i32)]]) {
+pub fn draw_symbol(dc: HDC, area: Bounds, ink: [u8; 3], strokes: &[&[(i32, i32)]]) {
     // SAFETY: The temporary pen is selected only during painting and is restored and released
     // before leaving. Polyline copies the points from its length-bounded slice.
     unsafe {

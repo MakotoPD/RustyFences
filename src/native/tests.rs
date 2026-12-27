@@ -4,6 +4,28 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW,
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, SetThreadDesktop,
 };
+use windows::Win32::UI::Controls::TBM_SETPOS;
+
+unsafe extern "system" fn change_opacity(owner: HWND, _: u32, timer: usize, _: u32) {
+    // SAFETY: This timer runs inside our test desktop's modal loop. Its only matching dialog
+    // and child trackbar belong to this thread. All messages carry integers or window handles.
+    unsafe {
+        let Ok(dialog) = FindWindowW(w!("#32770"), w!("RustyFences Settings")) else {
+            return;
+        };
+        let _ = KillTimer(Some(owner), timer);
+        if let Ok(slider) = GetDlgItem(Some(dialog), 116) {
+            SendMessageW(slider, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(31)));
+            SendMessageW(
+                dialog,
+                WM_HSCROLL,
+                Some(WPARAM(0)),
+                Some(LPARAM(slider.0 as isize)),
+            );
+        }
+        let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0));
+    }
+}
 
 #[test]
 fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
@@ -111,15 +133,21 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(app.drawing.is_none());
         assert_eq!(app.panels.len(), 2);
 
-        let appearance = Appearance { material: Material::Solid, title_opacity: 25 };
-        app.apply_appearance(appearance).unwrap();
+        let appearance = Appearance { material: Material::Solid, title_opacity: 25, ..Appearance::default() };
+        // SAFETY: The timer is scoped to the test-owned controller on the private desktop.
+        unsafe {
+            assert_ne!(SetTimer(Some(ctrl), 42, 16, Some(change_opacity)), 0);
+        }
+        let selected = settings::open(ctrl, appearance, &app.host_look, false).unwrap().unwrap();
+        assert_eq!(selected.title_opacity, 31);
+        app.apply_appearance(selected.clone()).unwrap();
         let now = Instant::now();
         app.tick_panels(now, 0.016, POINT::default(), HWND::default(), false);
         for panel in &app.panels {
-            assert_eq!(window::scene(panel.hwnd).unwrap().title_opacity, 25);
+            assert_eq!(window::scene(panel.hwnd).unwrap().title_opacity, 31);
             assert_eq!(panel.material.map(|(material, _)| material), Some(Material::Solid));
         }
-        assert_eq!(system::load(&file).unwrap().appearance(), appearance);
+        assert_eq!(system::load(&file).unwrap().appearance(), selected);
 
         let panel = &app.panels[1];
         assert_eq!(panel.edge, Some(Edge::Top));
@@ -132,6 +160,9 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let now = Instant::now();
         app.tick_panels(now, 0.2, p, HWND::default(), false);
         assert_eq!(app.panels[1].shown, collapsed);
+        app.tick_panels(now, 0.2, p, second, false);
+        assert_eq!(app.panels[1].shown, collapsed);
+        let now = now + Duration::from_millis(150);
         app.tick_panels(now, 0.2, p, second, false);
         assert_eq!(app.panels[1].shown, expanded);
         assert_eq!(view::client(second).height, expanded.height);
@@ -146,7 +177,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.panels[1].shown, collapsed);
 
         let target = app.panels[1].id.clone();
-        app.action(first, Action::Merge(target)).unwrap();
+        app.action(first, Action::Merge(target.clone())).unwrap();
         assert_eq!(app.panels.len(), 1);
         app.action(second, Action::Icon(Icon::Star)).unwrap();
         let saved = system::load(&file).unwrap();
@@ -154,9 +185,20 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let active = &saved.stacks[0].active;
         assert_eq!(saved.zone(active).unwrap().style.icon, Icon::Star);
         assert_eq!(fs::read_to_string(&source).unwrap(), "a file in the test profile");
-        app.action(second, Action::Detach).unwrap();
+        let drop_at = POINT { x: expanded.right() + 70, y: expanded.bottom() + 70 };
+        app.drag = Some(Drag {
+            hwnd: second,
+            start: p,
+            base: expanded,
+            resize: false,
+            tab: Some(target.clone()),
+            moved: true,
+        });
+        app.finish_drag(drop_at, true).unwrap();
         assert!(system::load(&file).unwrap().stacks.is_empty());
         assert_eq!(app.panels.len(), 2);
+        assert_eq!(app.layout.zone(&target).unwrap().dock, None);
+        assert_eq!(app.layout.zone(active).unwrap().bounds, expanded);
         drop(app);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();

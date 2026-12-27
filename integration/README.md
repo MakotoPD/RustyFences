@@ -1,6 +1,6 @@
 # Test the RustyFiles desktop menu
 
-The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`. It uses the built-in add-on launcher, which passes the `look.json` path, language, and theme to RustyFences. [RustyFiles license](RustyFiles-LICENSE.txt)
+The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`. It uses the built-in add-on launcher, which passes the `look.json` path, language, and theme to RustyFences. The patch also exports menu density, item density, and animation preferences in that file. [RustyFiles license](RustyFiles-LICENSE.txt)
 
 On a Windows test profile, open PowerShell in the RustyFences repository. Build the add-on and set up an isolated RustyFiles profile.
 
@@ -29,3 +29,5 @@ cargo +1.100.1 run --locked -p rf-app --bin rustyfiles -- --desktop-preview
 ```
 
 Right-click an empty area of the scratch desktop preview, choose **Create fence**, and check that the fence appears above the preview at the initial right-click position. To repeat the check with the classic menu, set `always_classic = true` in the `[menu]` section of the test profile's `settings.toml` and restart the preview. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.
+
+Open **Settings…** in RustyFences and keep the relevant options set to **Follow RustyFiles**. Change the theme, accent, text size, or material in the scratch RustyFiles profile, then check the fence and reopen its context menu. Menu and item density and animations follow the patched build when the matching RustyFences options are set to follow.
