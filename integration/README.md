@@ -10,6 +10,8 @@ $patch = (Resolve-Path .\integration\rustyfiles-create-fence.patch).Path
 $exe = (Resolve-Path .\target\release\rustyfences.exe).Path
 $env:RUSTYFILES_CONFIG_DIR = Join-Path ([IO.Path]::GetTempPath()) "RustyFences-$([guid]::NewGuid())"
 $env:RUSTYFILES_MULTI_INSTANCE = '1'
+$env:RUSTYFILES_DESKTOP_DIR = Join-Path $env:RUSTYFILES_CONFIG_DIR 'scratch-desktop'
+New-Item -ItemType Directory -Path $env:RUSTYFILES_DESKTOP_DIR -Force | Out-Null
 $addon = Join-Path $env:RUSTYFILES_CONFIG_DIR 'addons\rustyfences'
 New-Item -ItemType Directory -Path (Join-Path $addon '0.1.0') -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $addon '0.1.0\rustyfences.exe')
@@ -23,7 +25,7 @@ In a separate RustyFiles clone, check out the target revision, apply the patch, 
 git checkout --detach 4954e13e36f225ff53e177824320cee0c21837e3
 git apply --check $patch
 git apply $patch
-cargo +1.100.1 run --locked -p rf-app --bin rustyfiles
+cargo +1.100.1 run --locked -p rf-app --bin rustyfiles -- --desktop-preview
 ```
 
-Enable the RustyFiles desktop in the test profile. Right-click an empty area, choose **Create fence**, and check where the fence appears. Enable the classic context menu in Settings and repeat the check. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.
+Right-click an empty area of the scratch desktop preview, choose **Create fence**, and check that the fence appears above the preview at the initial right-click position. To repeat the check with the classic menu, set `always_classic = true` in the `[menu]` section of the test profile's `settings.toml` and restart the preview. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.

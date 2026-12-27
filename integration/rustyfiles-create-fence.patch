@@ -1,8 +1,54 @@
+diff --git a/crates/rf-app/src/shell/desktop/input.rs b/crates/rf-app/src/shell/desktop/input.rs
+index 9609f6b..5f55c24 100644
+--- a/crates/rf-app/src/shell/desktop/input.rs
++++ b/crates/rf-app/src/shell/desktop/input.rs
+@@ -111,7 +111,7 @@ impl DesktopView {
+                 // (a menu opened from the keyboard has no pointer position: an older right click's point is not its "here")
+                 this.menu_at.clear();
+                 if this.sel.selected.is_empty() {
+-                    this.show_background_menu(window, cx);
++                    this.show_background_menu(window.mouse_position(), window, cx);
+                 } else {
+                     this.show_item_menu(window, cx);
+                 }
+@@ -346,7 +346,7 @@ impl DesktopView {
+         cx.notify();
+     }
+ 
+-    pub(super) fn on_background_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++    pub(super) fn on_background_right(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+         // The press did not activate the cover (see activation.rs). There is no marquee or drag to wait for with this button: as in
+         // Explorer the desktop comes forward with its menu, so the menu and what it starts (Paste, New) act here and not in the
+         // program that had the keyboard.
+@@ -367,9 +367,8 @@ impl DesktopView {
+             self.sel.clear();
+         }
+         // "New" and "Paste" from this menu mean "here"
+-        let m = window.mouse_position();
+-        self.menu_at.set(self.map.to_canvas(f32::from(m.x), f32::from(m.y)), std::time::Instant::now());
+-        self.show_background_menu(window, cx);
++        self.menu_at.set(self.map.to_canvas(f32::from(position.x), f32::from(position.y)), std::time::Instant::now());
++        self.show_background_menu(position, window, cx);
+         cx.notify();
+     }
+ 
 diff --git a/crates/rf-app/src/shell/desktop/menus.rs b/crates/rf-app/src/shell/desktop/menus.rs
-index 043f1f9..3ee7e8a 100644
+index 043f1f9..a705468 100644
 --- a/crates/rf-app/src/shell/desktop/menus.rs
 +++ b/crates/rf-app/src/shell/desktop/menus.rs
-@@ -121,6 +121,13 @@ const DESKTOP_MENU_DISPLAY: u32 = 2;
+@@ -16,8 +16,9 @@ use rf_core::desktop::items::{ItemId, Origin};
+ use rf_core::desktop::store::SortName;
+ use rf_win::ctxmenu::{ExtraItem, ExtraSub, MenuOutcome, ShellItem, ShellTarget, SubMark, SubRow};
+ use rf_win::fileops::Transfer;
+-use windows::Win32::Foundation::POINT;
+-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
++use windows::Win32::Foundation::{HANDLE, HWND, POINT};
++use windows::Win32::Graphics::Gdi::ClientToScreen;
++use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetPropW};
+ 
+ use super::menupoint::Via;
+ use super::menu_plan::{BgCmd, BgCtx, ItemCmd, ItemCtx, Row, SORT_ORDER, ViewCmd, background_menu, item_menu, item_quick, more_prefix, size_hint, sort_choice, sort_hint, view_menu};
+@@ -121,6 +122,13 @@ const DESKTOP_MENU_DISPLAY: u32 = 2;
  const DESKTOP_MENU_PERSONALIZE: u32 = 3;
  const DESKTOP_MENU_OPEN_IN_RF: u32 = 4;
  const DESKTOP_MENU_PASTE: u32 = 5;
@@ -16,14 +62,27 @@ index 043f1f9..3ee7e8a 100644
  /// The rows of the classic menu's View and Sort by: this plus the row's place in `classic_subs`' list.
  const DESKTOP_MENU_LAYOUT: u32 = 100;
  
-@@ -315,8 +322,22 @@ impl DesktopView {
+@@ -314,9 +322,34 @@ impl DesktopView {
+ 
      /// The menu of the empty desktop, at the pointer. WHICH commands it holds, and in which groups, is `menu_plan::background_menu`'s
      /// (tested; it follows Windows 11's own menu); this draws them.
-     pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        let me = cx.entity().downgrade();
-+        let position = window.mouse_position();
-+        let point = cursor();
-+        let read_only = self.read_only();
+-    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++    pub(super) fn show_background_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+         let me = cx.entity().downgrade();
++        let scale = window.scale_factor();
++        let mut screen = POINT { x: (f32::from(position.x) * scale).round() as i32, y: (f32::from(position.y) * scale).round() as i32 };
++        let hwnd = HWND(crate::look::window::hwnd_of(window) as *mut _);
++        // Use the event coordinates because the pointer can move before the menu opens.
++        // SAFETY: hwnd belongs to this desktop view and screen is writable for the call.
++        let point = if unsafe { ClientToScreen(hwnd, &mut screen) }.as_bool() { (screen.x, screen.y) } else { cursor() };
++        if self.cover.is_none() && self.is_scratch() && let Some(profile) = std::env::var_os("RUSTYFILES_CONFIG_DIR") {
++            // Both processes derive the same property from the inherited profile path.
++            let key = profile.to_string_lossy().to_lowercase().bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
++            let property = format!("rustyfiles.ScratchDesktopPreview.{key:016x}").encode_utf16().chain([0]).collect::<Vec<_>>();
++            // SAFETY: The property name is null-terminated and hwnd is our own scratch preview.
++            let _ = unsafe { SetPropW(hwnd, windows::core::PCWSTR(property.as_ptr()), Some(HANDLE(std::ptr::dangling_mut()))) };
++        }
+         let read_only = self.read_only();
 +        let lookup = cx.background_spawn(async move { if read_only { None } else { crate::addons::program("rustyfences") } });
 +        cx.spawn_in(window, async move |_, cx| {
 +            let fence = lookup.await;
@@ -33,13 +92,13 @@ index 043f1f9..3ee7e8a 100644
 +    }
 +
 +    fn show_resolved_background_menu(&mut self, position: Point<Pixels>, fence_at: (i32, i32), fence: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-         let me = cx.entity().downgrade();
-         let read_only = self.read_only();
++        let me = cx.entity().downgrade();
++        let read_only = self.read_only();
 +        let fence = fence.filter(|_| !read_only);
          let (size, room, sort, align, auto) = {
              let st = self.store.get();
              (st.icon_size_step(), st.room, st.sort, st.align_to_grid, st.auto_arrange)
-@@ -340,14 +361,17 @@ impl DesktopView {
+@@ -340,14 +373,17 @@ impl DesktopView {
          let menu_set = &cx.global::<crate::settings::Settings>().menu;
          if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) && !read_only {
              if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
@@ -59,7 +118,7 @@ index 043f1f9..3ee7e8a 100644
                  let (subs, does) = classic_subs(&ctx, &LayoutNow { size, room, sort: sort.key, descending: sort.descending, align, auto, shown });
                  let (tx, rx) = oneshot::channel();
                  rf_win::sta::run_menu(move |owner| {
-@@ -362,6 +386,7 @@ impl DesktopView {
+@@ -362,6 +398,7 @@ impl DesktopView {
                      let _ = me.update_in(cx, |v, window, cx| match outcome {
                          Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_REFRESH))) => v.refresh(cx),
                          Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_PASTE))) => v.paste(Via::Menu, window, cx),
@@ -67,7 +126,7 @@ index 043f1f9..3ee7e8a 100644
                          Ok(Some(MenuOutcome::Custom(id))) if id >= DESKTOP_MENU_LAYOUT => {
                              if let Some(&cmd) = does.get((id - DESKTOP_MENU_LAYOUT) as usize) {
                                  v.run_layout(cmd, cx);
-@@ -413,7 +438,7 @@ impl DesktopView {
+@@ -413,7 +450,7 @@ impl DesktopView {
              })
              .collect();
  
@@ -76,7 +135,7 @@ index 043f1f9..3ee7e8a 100644
              .into_iter()
              .map(|row| match row {
                  Row::Sep => Item::Separator,
-@@ -442,8 +467,12 @@ impl DesktopView {
+@@ -442,8 +479,12 @@ impl DesktopView {
                  .enabled(enabled),
              })
              .collect();
@@ -90,3 +149,16 @@ index 043f1f9..3ee7e8a 100644
          let own = more_prefix(&ctx);
          match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
              Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
+diff --git a/crates/rf-app/src/shell/desktop/view.rs b/crates/rf-app/src/shell/desktop/view.rs
+index 51614c8..3b1be19 100644
+--- a/crates/rf-app/src/shell/desktop/view.rs
++++ b/crates/rf-app/src/shell/desktop/view.rs
+@@ -1664,7 +1664,7 @@ impl Render for DesktopView {
+         let area = if live_wallpaper { area } else { area.bg(p.card_bg) };
+         let area = area
+             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.on_background_down(ev, window, cx)))
+-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.on_background_right(window, cx)))
++            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.on_background_right(ev.position, window, cx)))
+             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.on_wheel(ev, cx)))
+             .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.on_external_move(ev, cx)))
+             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.on_external_drop_background(paths, window, cx)))
