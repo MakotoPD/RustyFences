@@ -24,6 +24,7 @@ use windows::core::{PCWSTR, Ref, implement, w};
 const TRAY: u32 = WM_APP + 1;
 const WAKE: u32 = WM_APP + 2;
 const IPC: usize = 0x5246_454e;
+const APP_ICON: usize = 1;
 const FENCE: PCWSTR = w!("RustyFences.Fence");
 const DRAW: PCWSTR = w!("RustyFences.Draw");
 
@@ -238,6 +239,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
     // The string pointers are null-terminated and Win32 copies class names at registration.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let icon = application_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))?;
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 3] = [
             (
@@ -254,6 +256,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
                 lpfnWndProc: procedure,
                 hInstance: instance.into(),
                 lpszClassName: name,
+                hIcon: icon,
                 hCursor: LoadCursorW(None, pointer)?,
                 style,
                 ..Default::default()
@@ -264,6 +267,23 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn application_icon(width: i32, height: i32) -> windows::core::Result<HICON> {
+    // SAFETY: APP_ICON is a resource identifier encoded as MAKEINTRESOURCEW, not an address.
+    // The returned icon is shared by the module and stays valid while it is loaded.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        LoadImageW(
+            Some(instance.into()),
+            PCWSTR(APP_ICON as *const u16),
+            IMAGE_ICON,
+            width,
+            height,
+            LR_SHARED,
+        )
+        .map(|handle| HICON(handle.0))
+    }
 }
 
 fn create(class: PCWSTR, style: WINDOW_EX_STYLE, area: Bounds) -> windows::core::Result<HWND> {
@@ -350,7 +370,12 @@ pub fn tray(hwnd: HWND, add: bool) {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: if add {
+                application_icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+                    .unwrap_or_default()
+            } else {
+                HICON::default()
+            },
             ..Default::default()
         };
         let title = wide("RustyFences");
