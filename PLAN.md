@@ -1,27 +1,27 @@
-# Plan dodatku do organizacji pulpitu
+# RustyFences roadmap
 
-## Pierwsza wersja
+## First version
 
-- Strefy Windows z zapisywanym położeniem i wyglądem. Przy krawędzi strefa zwija się do paska tytułu i rozwija się po najechaniu.
-- Zestawy kart z zachowaniem zawartości, ikony, koloru i materiału każdej strefy.
-- Ręczne grupowanie odnośników oraz portale folderów w trybie odczytu. Przeciąganie do grupy dopisuje referencje w układzie.
-- Tworzenie w punkcie kliknięcia przez pozycję w rozwijanym menu RustyFiles. Tryb Draw fence z zasobnika pozwala wskazać prostokąt lewym przyciskiem.
-- Osobny proces dodatku, zapis w profilu użytkownika i pakiet ZIP x64. [Dokumentacja dodatków RustyFiles](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md).
+- Windows desktop fences with saved positions and appearance. At a monitor edge, a fence collapses to its title bar and expands on hover.
+- Tab stacks that preserve each fence's contents, icon, color, and material.
+- Manual groups of references and read-only folder portals. Dropping an item onto a group adds a reference to the layout.
+- A RustyFiles desktop menu command that creates a fence at the click position. The **Draw fence** tray command creates a fence from a rectangle drawn with the left mouse button.
+- A separate add-on process, a layout stored in the user's profile, and an x64 ZIP package. [RustyFiles add-on documentation](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
 
-## Przed zgłoszeniem do katalogu
+## Before submitting to the catalog
 
-1. Na profilu testowym Windows sprawdź menu w zmodyfikowanym RustyFiles, przeciąganie odnośników z pulpitu, zachowanie po `Win+D` oraz po restarcie powłoki. Sprawdź zmianę DPI, monitor po lewej i odłączenie monitora.
-2. Sprawdź materiały systemowe na realnych oknach. RustyFiles oczekuje także obsługi HyperGlass i jego ustawień przy zgłoszeniu do katalogu.
-3. Ustal licencję dodatku. Wydanie z tagu dostarczy paczkę z publicznego CI. Manifest katalogu wymaga adresu pliku ZIP, SHA-256 i rozmiaru.
+1. Use a Windows test profile to try the patched RustyFiles menu, dragging references from the desktop, `Win+D`, and restarting the shell. Check DPI changes, a monitor to the left of the primary display, and disconnecting a monitor.
+2. Verify Windows materials on screen. Catalog submissions also require support for HyperGlass and its settings.
+3. Choose a license for the add-on. Public CI builds the package from a tag. The catalog manifest requires the ZIP URL, SHA-256, and file size.
 
-## Otwarte decyzje
+## Open decisions
 
-- Czy ikony przypisane do grupy mają znikać z powierzchni pulpitu RustyFiles? Jeśli tak, można rozszerzyć renderowanie ikon po stronie RustyFiles. Jakakolwiek zmiana atrybutów plików lub uprawnień wspólnego pulpitu wymaga odwracalnego działania i osobnej decyzji.
-- Jak ma działać przeciąganie między grupami, na pulpit i do portali? Zmiany położenia plików wymagają uzgodnienia, także w razie kolizji nazw.
+- Should RustyFiles hide icons that belong to a group? Its desktop could apply this in its icon rendering. Changes to file attributes or shared desktop permissions require a separate decision and a way to undo them.
+- How should dragging between groups, out onto the desktop, or into a portal work? Agree on when files may move and how to handle name conflicts.
 
-## Kod
+## Code
 
-- `src/layout.rs` zawiera model stref, kart, stylów i członkostwa.
-- `src/placement.rs` oblicza dosunięcie do krawędzi monitora oraz obszar paska zwiniętej strefy.
-- `src/native/` zawiera okna, integrację z pulpitem, przeciąganie OLE, ustawienia i obsługę przygotowanego polecenia z menu.
-- `integration/` zawiera poprawkę RustyFiles i instrukcję testu.
+- `src/layout.rs` defines fences, tab stacks, styles, and membership.
+- `src/placement.rs` calculates monitor-edge snapping and the bounds of a collapsed fence.
+- `src/native/` implements the windows, desktop integration, OLE drag and drop, settings, and the menu command handler.
+- `integration/` contains the RustyFiles patch and test setup.

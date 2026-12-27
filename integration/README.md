@@ -1,8 +1,8 @@
-# Test menu w RustyFiles
+# Test the RustyFiles desktop menu
 
-Poprawkę przygotowano dla rewizji `4954e13e36f225ff53e177824320cee0c21837e3` RustyFiles. Korzysta ona z wbudowanego mechanizmu uruchamiania dodatków, który przekazuje RustyFences ścieżkę do `look.json`, język i motyw. [Licencja RustyFiles](RustyFiles-LICENSE.txt).
+The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`. It uses the built-in add-on launcher, which passes the `look.json` path, language, and theme to RustyFences. [RustyFiles license](RustyFiles-LICENSE.txt)
 
-Na testowym profilu Windows, w PowerShellu otwartym w katalogu RustyFences, zbuduj dodatek i przygotuj profil RustyFiles:
+On a Windows test profile, open PowerShell in the RustyFences repository. Build the add-on and set up an isolated RustyFiles profile.
 
 ```powershell
 cargo build --locked --release
@@ -17,13 +17,13 @@ Copy-Item -LiteralPath $exe -Destination (Join-Path $addon '0.1.0\rustyfences.ex
     Set-Content -LiteralPath (Join-Path $addon 'installed.json') -Encoding utf8NoBOM
 ```
 
-W osobnym klonie RustyFiles użyj tej rewizji i zastosuj poprawkę.
+In a separate RustyFiles clone, check out the target revision, apply the patch, and run RustyFiles. Use Rust 1.100.1 or later for the RustyFiles checkout.
 
 ```powershell
 git checkout --detach 4954e13e36f225ff53e177824320cee0c21837e3
 git apply --check $patch
 git apply $patch
-cargo run --locked -p rf-app --bin rustyfiles
+cargo +1.100.1 run --locked -p rf-app --bin rustyfiles
 ```
 
-Włącz pulpit RustyFiles w testowym profilu. Kliknij prawym przyciskiem puste miejsce, wybierz **Create fence** i sprawdź pozycję strefy. Włącz klasyczne menu w ustawieniach i powtórz próbę. W profilu bez pliku `installed.json` menu powinno pominąć tę pozycję. Zasobnik RustyFences i `--draw-fence` działają także z publicznym, niezmodyfikowanym wydaniem RustyFiles.
+Enable the RustyFiles desktop in the test profile. Right-click an empty area, choose **Create fence**, and check where the fence appears. Enable the classic context menu in Settings and repeat the check. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.
