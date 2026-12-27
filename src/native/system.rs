@@ -247,6 +247,30 @@ pub struct Look {
     pub text_percent: u32,
     accent: String,
     colors: Palette,
+    glass: Option<GlassPreferences>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+struct GlassPreferences {
+    frost: f32,
+    tint: f32,
+    refraction: f32,
+    saturation: f32,
+    surface: u8,
+}
+
+impl Default for GlassPreferences {
+    fn default() -> Self {
+        let defaults = rf_glass::LookParams::DEFAULT;
+        Self {
+            frost: defaults.frost,
+            tint: defaults.tint,
+            refraction: defaults.refraction,
+            saturation: defaults.saturation,
+            surface: 50,
+        }
+    }
 }
 
 impl Default for Look {
@@ -258,6 +282,7 @@ impl Default for Look {
             text_percent: 100,
             accent: String::new(),
             colors: Palette::default(),
+            glass: None,
         }
     }
 }
@@ -312,11 +337,27 @@ impl Look {
             Material::Host => match self.material.as_str() {
                 "mica" => Material::Glass,
                 "mica_alt" => Material::MicaAlt,
-                "acrylic" | "glass" => Material::Blur,
+                "acrylic" => Material::Blur,
+                "glass" => Material::LiquidGlass,
                 _ => Material::Solid,
             },
             choice => choice,
         }
+    }
+
+    pub fn apply_glass(&self) {
+        let preferences = self.glass.clone().unwrap_or_default();
+        rf_glass::set_look(rf_glass::LookParams {
+            frost: preferences.frost,
+            tint: preferences.tint,
+            refraction: preferences.refraction,
+            saturation: preferences.saturation,
+        });
+    }
+
+    pub fn glass_alpha(&self) -> u8 {
+        let surface = self.glass.as_ref().map_or(50, |look| look.surface.min(100));
+        1 + (u16::from(surface) * 144 / 100) as u8
     }
 }
 
@@ -390,7 +431,20 @@ pub fn place(hwnd: HWND, b: Bounds) {
     }
 }
 
-pub fn sync_desktop(fences: &[HWND]) {
+pub fn scratch_preview_property() -> Option<Vec<u16>> {
+    let profile = std::env::var_os("RUSTYFILES_CONFIG_DIR")?;
+    // Same property name as the RustyFiles patch, scoped to the inherited profile path.
+    let key = profile
+        .to_string_lossy()
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    Some(wide(format!("rustyfiles.ScratchDesktopPreview.{key:016x}")))
+}
+
+pub fn sync_desktop(fences: &[HWND], scratch_preview: Option<&[u16]>) {
     if fences.is_empty() {
         return;
     }
@@ -409,7 +463,7 @@ pub fn sync_desktop(fences: &[HWND]) {
 
     let mut windows: Vec<HWND> = Vec::new();
     // SAFETY: EnumWindows retains no pointer. The other APIs inspect the enumerated handles
-    // and only change the z-order of our own fences.
+    // and only change the z-order of our own fences. The optional profile property is null-terminated.
     unsafe {
         for &hwnd in fences {
             if IsIconic(hwnd).as_bool() {
@@ -421,6 +475,8 @@ pub fn sync_desktop(fences: &[HWND]) {
         let desktop = windows.iter().position(|&hwnd| {
             hwnd == shell
                 || !GetPropW(hwnd, w!("rustyfiles.DesktopCover")).is_invalid()
+                || scratch_preview
+                    .is_some_and(|property| !GetPropW(hwnd, PCWSTR(property.as_ptr())).is_invalid())
                 || FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok()
         });
         let Some(desktop) = desktop else { return };
@@ -456,12 +512,7 @@ pub fn sync_desktop(fences: &[HWND]) {
                     .position(|&h| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0)
                     .unwrap_or(desktop)
             });
-        if first <= desktop
-            && windows[first..desktop].len() == fences.len()
-            && windows[first..desktop]
-                .iter()
-                .all(|hwnd| fences.contains(hwnd))
-        {
+        if first <= desktop && &windows[first..desktop] == fences {
             return;
         }
         for &hwnd in fences {

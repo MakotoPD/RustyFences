@@ -10,7 +10,7 @@ use std::process::ExitCode;
 #[cfg(windows)]
 mod native;
 
-const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y>] [--theme <theme>] [--lang <code>]\n       rustyfences check-config <layout.json>";
+const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y> | --draw-fence | --settings] [--theme <theme>] [--lang <code>]\n       rustyfences check-config <layout.json>";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();

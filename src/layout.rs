@@ -12,6 +12,8 @@ pub struct Layout {
     pub zones: Vec<Zone>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stacks: Vec<Stack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<Appearance>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,7 +58,24 @@ pub struct Stack {
 pub struct Style {
     pub icon: Icon,
     pub color: Option<[u8; 3]>,
+    #[serde(rename = "material", skip_serializing)]
+    pub legacy_material: Material,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
     pub material: Material,
+    pub title_opacity: u8,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            material: Material::default(),
+            title_opacity: 55,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -80,6 +99,7 @@ pub enum Material {
     Glass,
     MicaAlt,
     Blur,
+    LiquidGlass,
 }
 
 impl Default for Layout {
@@ -88,11 +108,30 @@ impl Default for Layout {
             version: LAYOUT_VERSION,
             zones: Vec::new(),
             stacks: Vec::new(),
+            appearance: None,
         }
     }
 }
 
 impl Layout {
+    pub fn appearance(&self) -> Appearance {
+        self.appearance.map_or_else(
+            || Appearance {
+                material: self
+                    .zones
+                    .iter()
+                    .map(|zone| zone.style.legacy_material)
+                    .find(|&material| material != Material::Host)
+                    .unwrap_or_default(),
+                ..Appearance::default()
+            },
+            |mut appearance| {
+                appearance.title_opacity = appearance.title_opacity.min(100);
+                appearance
+            },
+        )
+    }
+
     pub fn zone(&self, id: &str) -> Option<&Zone> {
         self.zones.iter().find(|zone| zone.id == id)
     }
@@ -226,7 +265,23 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, ZoneContent};
+    use super::{Appearance, Layout, Material, ZoneContent};
+
+    #[test]
+    fn existing_material_is_migrated_into_shared_appearance() {
+        let mut layout = sample();
+        layout.zones[1].style.legacy_material = Material::LiquidGlass;
+        assert_eq!(layout.appearance().material, Material::LiquidGlass);
+        let appearance = Appearance {
+            material: Material::Solid,
+            title_opacity: 25,
+        };
+        layout.appearance = Some(appearance);
+        let stored = serde_json::to_value(&layout).unwrap();
+        assert!(stored["zones"][1]["style"].get("material").is_none());
+        let saved: Layout = serde_json::from_value(stored).unwrap();
+        assert_eq!(saved.appearance(), appearance);
+    }
 
     fn sample() -> Layout {
         serde_json::from_str(include_str!("../examples/layout.json")).expect("valid example JSON")

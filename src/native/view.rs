@@ -1,4 +1,7 @@
-use super::system::{Look, bounds, color, px, rect, wide};
+use super::{
+    icons,
+    system::{Look, bounds, color, px, rect, wide},
+};
 use rustyfences::layout::{Bounds, Icon, Style};
 use rustyfences::placement::Edge;
 use std::path::PathBuf;
@@ -10,15 +13,16 @@ use windows::core::PCWSTR;
 pub const HEADER: u32 = 36;
 const TAB_BAR: u32 = 30;
 const ROW: u32 = 30;
+pub const GLASS_KEY: [u8; 3] = [1, 254, 1];
 
-pub fn icon_label(icon: Icon) -> (&'static str, &'static str) {
+pub fn icon_label(icon: Icon) -> &'static str {
     match icon {
-        Icon::Grid => ("▦", "Grid"),
-        Icon::Folder => ("▰", "Folder"),
-        Icon::Star => ("★", "Star"),
-        Icon::Work => ("◆", "Work"),
-        Icon::Archive => ("▤", "Archive"),
-        Icon::Music => ("♫", "Music"),
+        Icon::Grid => "Grid",
+        Icon::Folder => "Folder",
+        Icon::Star => "Star",
+        Icon::Work => "Work",
+        Icon::Archive => "Archive",
+        Icon::Music => "Music",
     }
 }
 
@@ -40,6 +44,9 @@ pub struct Scene {
     pub style: Style,
     pub look: Look,
     pub backdrop: bool,
+    pub glass: bool,
+    pub layered: bool,
+    pub title_opacity: u8,
     pub compact: Option<Edge>,
     pub dpi: u32,
 }
@@ -56,6 +63,38 @@ pub enum Hit {
 }
 
 impl Scene {
+    pub fn body_color(&self) -> [u8; 3] {
+        let surface = self.look.surface();
+        self.style
+            .color
+            .map(|rgb| mix(surface, rgb, 24))
+            .unwrap_or(surface)
+    }
+
+    pub fn accent(&self) -> [u8; 3] {
+        self.style.color.unwrap_or_else(|| self.look.accent())
+    }
+
+    pub fn title_color(&self) -> [u8; 3] {
+        mix(
+            self.look.surface(),
+            self.accent(),
+            if self.style.color.is_some() { 71 } else { 22 },
+        )
+    }
+
+    pub fn title_ink(&self) -> [u8; 3] {
+        contrast(mix(
+            self.body_color(),
+            self.title_color(),
+            u16::from(self.title_opacity),
+        ))
+    }
+
+    pub fn vertical_title(&self) -> bool {
+        matches!(self.compact, Some(Edge::Left | Edge::Right))
+    }
+
     fn tab_range(&self, width: u32) -> (usize, usize, u32) {
         let open = px(29, self.dpi).min(width);
         let pitch = px(112, self.dpi);
@@ -199,7 +238,7 @@ impl Text<'_> {
                 let _ = TextOutW(
                     self.dc,
                     area.width as i32 - px(8, self.dpi) as i32,
-                    px(8, self.dpi) as i32,
+                    px(31, self.dpi) as i32,
                     &content,
                 );
             }
@@ -255,32 +294,38 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
         dpi: scene.dpi,
     };
     let selected = &scene.tabs[scene.active];
-    let accent = scene.style.color.unwrap_or_else(|| scene.look.accent());
+    let accent = scene.accent();
     let surface = scene.look.surface();
-    let body = scene
-        .style
-        .color
-        .map(|rgb| mix(surface, rgb, 24))
-        .unwrap_or(surface);
-    let header = mix(
-        surface,
-        accent,
-        if scene.style.color.is_some() { 71 } else { 22 },
-    );
-    let ink = contrast(header);
-    let title = format!("{}  {}", icon_label(selected.icon).0, selected.title);
-    if matches!(scene.compact, Some(Edge::Left | Edge::Right)) {
+    let body = scene.body_color();
+    let (header, ink, rail) = if scene.layered {
+        // Render a grayscale coverage mask so title text and icons retain their own opacity.
+        ([0, 0, 0], [255, 255, 255], [255, 255, 255])
+    } else {
+        (
+            mix(body, scene.title_color(), u16::from(scene.title_opacity)),
+            scene.title_ink(),
+            accent,
+        )
+    };
+    if scene.vertical_title() {
         fill(dc, b, header);
-        text.vertical(b, &title, ink);
+        icons::draw_preset(dc, block(p(9), p(8), p(18), p(18)), selected.icon, ink);
+        text.vertical(b, &selected.title, ink);
         return;
     }
     let heading = p(HEADER).min(b.height);
-    fill(dc, b, if scene.backdrop { [0, 0, 0] } else { body });
+    fill(dc, b, if scene.backdrop { GLASS_KEY } else { body });
     fill(dc, block(0, 0, b.width, heading), header);
-    fill(dc, block(0, 0, p(3), heading), accent);
+    fill(dc, block(0, 0, p(3), heading), rail);
+    icons::draw_preset(
+        dc,
+        block(p(11), heading.saturating_sub(p(17)) / 2, p(17), p(17)),
+        selected.icon,
+        ink,
+    );
     text.draw(
-        block(p(12), 0, b.width.saturating_sub(p(47)), heading),
-        &title,
+        block(p(36), 0, b.width.saturating_sub(p(69)), heading),
+        &selected.title,
         ink,
         true,
     );
@@ -311,9 +356,15 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                     accent,
                 );
             }
+            icons::draw_preset(
+                dc,
+                block(x + p(8), heading + (p(TAB_BAR) - p(14)) / 2, p(14), p(14)),
+                tab.icon,
+                scene.look.text(),
+            );
             text.draw(
-                block(x + p(9), heading, pitch.saturating_sub(p(14)), p(TAB_BAR)),
-                &format!("{}  {}", icon_label(tab.icon).0, tab.title),
+                block(x + p(29), heading, pitch.saturating_sub(p(35)), p(TAB_BAR)),
+                &tab.title,
                 scene.look.text(),
                 start + index == scene.active,
             );
@@ -373,9 +424,14 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                     },
                 );
             }
-            text.draw(block(p(15), y, p(16), p(ROW)), "▪", scene.look.text(), true);
+            icons::draw_file(
+                dc,
+                block(p(14), y + (p(ROW) - p(18)) / 2, p(18), p(18)),
+                path,
+                scene.look.text(),
+            );
             text.draw(
-                block(p(31), y, b.width.saturating_sub(p(46)), p(ROW)),
+                block(p(39), y, b.width.saturating_sub(p(55)), p(ROW)),
                 &label,
                 scene.look.text(),
                 false,
@@ -383,16 +439,15 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
         }
     }
     let resize = p(17);
-    text.draw(
+    icons::draw_grip(
+        dc,
         block(
             b.width.saturating_sub(resize),
             b.height.saturating_sub(resize),
             resize,
             resize,
         ),
-        "◢",
         scene.look.muted(),
-        false,
     );
     fill(
         dc,

@@ -1,15 +1,19 @@
+mod glass;
+mod icons;
+mod settings;
 mod system;
 #[cfg(test)]
 mod tests;
 mod view;
 mod window;
 
-use rustyfences::layout::{Bounds, Icon, Layout, Material, Style, Zone, ZoneContent};
+use rustyfences::layout::{Appearance, Bounds, Icon, Layout, Material, Style, Zone, ZoneContent};
 use rustyfences::placement::Edge;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use system::{Look, cursor, dpi, px};
@@ -82,6 +86,7 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
                 });
             }
             Some("--draw-fence") => command = Command::Draw,
+            Some("--settings") => command = Command::Settings,
             Some("--theme") => {
                 if let Some(theme) = args.next().and_then(|arg| arg.to_str())
                     && matches!(theme, "light" | "dark" | "black")
@@ -156,6 +161,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     if let Some(new) = look_file.refresh() {
         look = new;
     }
+    look.apply_glass();
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
@@ -203,9 +209,81 @@ struct Panel {
     hover_lost: Option<Instant>,
     material: Option<(Material, bool)>,
     has_backdrop: bool,
+    backdrop: Option<glass::Backdrop>,
+    glass_failed: bool,
+    layered: bool,
 }
 
 impl Panel {
+    fn place(&self) {
+        system::place(self.hwnd, self.shown);
+        if let Some(glass) = &self.backdrop {
+            system::place(glass.hwnd(), self.shown);
+        }
+    }
+
+    fn update_material(&mut self, material: Material, dark: bool) {
+        if !self.layered || self.material == Some((material, dark)) {
+            return;
+        }
+        let previous = self.material;
+        self.material = Some((material, dark));
+        if previous.is_some_and(|(previous, _)| previous == material)
+            && let Some(backdrop) = &self.backdrop
+        {
+            backdrop.update(dark, self.dpi);
+            return;
+        }
+        self.backdrop = None;
+        self.has_backdrop = false;
+        if material == Material::LiquidGlass && !self.glass_failed {
+            if let Some(glass) =
+                glass::Backdrop::new(self.hwnd, self.shown, material, dark, self.dpi)
+            {
+                self.backdrop = Some(glass);
+                return;
+            }
+            self.glass_failed = true;
+        }
+        let fallback = if material == Material::LiquidGlass {
+            Material::Blur
+        } else {
+            material
+        };
+        self.backdrop = glass::Backdrop::new(self.hwnd, self.shown, fallback, dark, self.dpi);
+        self.has_backdrop = self.backdrop.is_some();
+        if material != Material::LiquidGlass {
+            self.glass_failed = false;
+        }
+    }
+
+    fn sync_material(&mut self, material: Material, dark: bool) -> bool {
+        let previous = self.material;
+        let ready = self.has_backdrop;
+        let failed = self
+            .backdrop
+            .as_ref()
+            .is_some_and(|backdrop| backdrop.failed());
+        if failed {
+            self.glass_failed = true;
+            self.material = None;
+        }
+        self.update_material(material, dark);
+        self.has_backdrop = self
+            .backdrop
+            .as_ref()
+            .is_some_and(|backdrop| backdrop.ready());
+        failed || previous != self.material || ready != self.has_backdrop
+    }
+
+    fn use_gdi(&mut self) {
+        self.backdrop = None;
+        self.has_backdrop = false;
+        self.layered = false;
+        glass::discard_bitmap(self.hwnd);
+        window::no_layer(self.hwnd);
+    }
+
     fn compact(&self) -> Option<Edge> {
         if self.progress < 0.27 {
             self.edge
@@ -255,7 +333,7 @@ enum Action {
     Icon(Icon),
     Color,
     ResetColor,
-    Material(Material),
+    Settings,
     Folder,
     NewFolder,
     Open(PathBuf),
@@ -288,7 +366,8 @@ impl Drop for App {
         if let Some(drawing) = self.drawing.take() {
             window::destroy(drawing.hwnd, false);
         }
-        for panel in &self.panels {
+        for panel in &mut self.panels {
+            panel.backdrop = None;
             window::destroy(panel.hwnd, true);
         }
         window::tray(self.control, false);
@@ -300,12 +379,13 @@ impl App {
     fn new(
         control: HWND,
         path: PathBuf,
-        layout: Layout,
+        mut layout: Layout,
         look: Look,
         look_file: system::LookFile,
     ) -> Self {
         let (folder_tx, folder_rx) = mpsc::channel();
         let now = Instant::now();
+        layout.appearance = Some(layout.appearance());
         Self {
             control,
             path,
@@ -346,7 +426,7 @@ impl App {
     }
 
     fn reconcile(&mut self) -> Result<(), String> {
-        let owners: HashSet<_> = self
+        let owners: Vec<_> = self
             .layout
             .zones
             .iter()
@@ -355,62 +435,88 @@ impl App {
                     .stack(&zone.id)
                     .is_none_or(|stack| stack.tabs[0] == zone.id)
             })
-            .map(|zone| zone.id.as_str())
+            .map(|zone| zone.id.clone())
             .collect();
-        self.panels.retain(|panel| {
-            let keep = owners.contains(panel.id.as_str());
+        self.panels.retain_mut(|panel| {
+            let keep = owners.contains(&panel.id);
             if !keep {
+                panel.backdrop = None;
                 window::destroy(panel.hwnd, true);
             }
             keep
         });
-        for zone in &self.layout.zones {
-            if !owners.contains(zone.id.as_str())
-                || self.panels.iter().any(|panel| panel.id == zone.id)
-            {
-                continue;
+        for owner in owners {
+            if !self.panels.iter().any(|panel| panel.id == owner) {
+                self.add_panel(&owner)?;
             }
-            let area = system::work_for(zone.bounds);
-            let full = place_zone(zone.bounds, zone.dock, area, 96);
-            let hwnd = window::fence(full).map_err(|error| error.to_string())?;
-            let dpi = dpi(hwnd);
-            let full = place_zone(zone.bounds, zone.dock, area, dpi);
-            let shown = zone
-                .dock
-                .map(|edge| edge.strip(full, px(HEADER, dpi), px(174, dpi)))
-                .unwrap_or(full);
-            self.panels.push(Panel {
-                id: zone.id.clone(),
-                hwnd,
-                full,
-                shown,
-                edge: zone.dock,
-                dpi,
-                progress: if zone.dock.is_some() { 0. } else { 1. },
-                open: zone.dock.is_none(),
-                armed: true,
-                hover_lost: None,
-                material: None,
-                has_backdrop: false,
-            });
-            system::place(hwnd, shown);
         }
         for index in 0..self.panels.len() {
-            let hwnd = self.panels[index].hwnd;
             self.draw(index);
-            // SAFETY: hwnd is a fence on this thread. Showing it does not activate it.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
         }
         self.anchor();
         self.refresh_folders();
         Ok(())
     }
 
+    fn add_panel(&mut self, owner: &str) -> Result<(), String> {
+        let zone = self.layout.zone(owner).expect("panel owner");
+        let area = system::work_for(zone.bounds);
+        let full = place_zone(zone.bounds, zone.dock, area, 96);
+        let hwnd = window::fence(full).map_err(|error| error.to_string())?;
+        let dpi = dpi(hwnd);
+        let full = place_zone(zone.bounds, zone.dock, area, dpi);
+        let shown = zone
+            .dock
+            .map(|edge| edge.strip(full, px(HEADER, dpi), px(174, dpi)))
+            .unwrap_or(full);
+        self.panels.push(Panel {
+            id: zone.id.clone(),
+            hwnd,
+            full,
+            shown,
+            edge: zone.dock,
+            dpi,
+            progress: if zone.dock.is_some() { 0. } else { 1. },
+            open: zone.dock.is_none(),
+            armed: true,
+            hover_lost: None,
+            material: None,
+            has_backdrop: false,
+            backdrop: None,
+            glass_failed: false,
+            layered: true,
+        });
+        system::place(hwnd, shown);
+        let index = self.panels.len() - 1;
+        self.draw(index);
+        let scene = window::scene(hwnd).expect("first frame scene");
+        let client = view::client(hwnd);
+        let software = glass::paint(hwnd, client, &scene).is_err();
+        if software {
+            self.panels[index].use_gdi();
+            self.draw(index);
+        }
+        // SAFETY: hwnd belongs to this UI thread. The first layered frame was submitted
+        // while hidden, before showing the window or starting a companion backdrop.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if software {
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+            }
+        }
+        Ok(())
+    }
+
     fn anchor(&self) {
-        let windows: Vec<_> = self.panels.iter().map(|panel| panel.hwnd).collect();
-        system::sync_desktop(&windows);
+        let windows: Vec<_> = self
+            .panels
+            .iter()
+            .flat_map(|panel| {
+                std::iter::once(panel.hwnd)
+                    .chain(panel.backdrop.as_ref().map(glass::Backdrop::hwnd))
+            })
+            .collect();
+        system::sync_desktop(&windows, system::scratch_preview_property().as_deref());
     }
 
     fn refresh_folders(&mut self) {
@@ -483,12 +589,7 @@ impl App {
             },
         };
         let look = self.look.clone();
-        let (material, dark) = (look.material(style.material), look.dark());
-        let panel = &mut self.panels[index];
-        if panel.material != Some((material, dark)) {
-            panel.has_backdrop = system::backdrop(panel.hwnd, material, dark);
-            panel.material = Some((material, dark));
-        }
+        let panel = &self.panels[index];
         let mut scene = Scene {
             tabs,
             active: selected,
@@ -499,12 +600,19 @@ impl App {
             style,
             look,
             backdrop: panel.has_backdrop,
+            glass: panel.has_backdrop
+                && panel
+                    .backdrop
+                    .as_ref()
+                    .is_some_and(|surface| surface.liquid()),
+            layered: panel.layered,
+            title_opacity: self.layout.appearance().title_opacity,
             compact: panel.compact(),
             dpi: panel.dpi,
         };
         scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown.height));
         window::SCENES.with_borrow_mut(|scenes| {
-            scenes.insert(panel.hwnd.0 as isize, scene);
+            scenes.insert(panel.hwnd.0 as isize, Rc::new(scene));
         });
         window::repaint(panel.hwnd);
     }
@@ -517,6 +625,7 @@ impl App {
             Command::Open => Ok(()),
             Command::Create(point) => self.new_fence(point, None, None, false),
             Command::Draw => self.start_drawing(),
+            Command::Settings => self.action(self.control, Action::Settings),
         }
     }
 
@@ -566,7 +675,7 @@ impl App {
             |path| ZoneContent::Folder { path },
         );
         self.layout.zones.push(Zone {
-            id,
+            id: id.clone(),
             title,
             bounds,
             dock,
@@ -574,7 +683,12 @@ impl App {
             style: Style::default(),
         });
         self.next_id += 1;
-        self.reconcile()?;
+        if let Err(error) = self.add_panel(&id) {
+            self.layout.remove(&id);
+            return Err(error);
+        }
+        self.anchor();
+        self.refresh_folders();
         self.save()
     }
 
@@ -633,6 +747,7 @@ impl App {
                     Row::item("Draw fence…", Action::Draw),
                     Row::item("Create folder fence…", Action::NewFolder),
                     Row::Separator,
+                    Row::item("Settings…", Action::Settings),
                     Row::item("Exit RustyFences", Action::Quit),
                 ];
                 if let Some(action) = window::menu(self.control, cursor(), rows) {
@@ -741,13 +856,19 @@ impl App {
                 }
             }
             Event::Refresh => self.refresh_display(),
+            Event::GlassPaintFailed(hwnd) => {
+                if let Some(index) = self.index(hwnd) {
+                    self.panels[index].use_gdi();
+                    self.draw(index);
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn hit(&self, hwnd: HWND, point: POINT) -> Option<(Hit, Scene)> {
-        let scene = window::SCENES.with_borrow(|scenes| scenes.get(&(hwnd.0 as isize)).cloned())?;
+    fn hit(&self, hwnd: HWND, point: POINT) -> Option<(Hit, Rc<Scene>)> {
+        let scene = window::scene(hwnd)?;
         Some((scene.hit(view::client(hwnd), point.x, point.y), scene))
     }
 
@@ -779,10 +900,14 @@ impl App {
             Hit::Tabs => {
                 let choices = scene
                     .tabs
-                    .into_iter()
+                    .iter()
                     .enumerate()
                     .map(|(index, tab)| {
-                        Row::Checked(tab.title, index == scene.active, Action::Tab(tab.id))
+                        Row::Checked(
+                            tab.title.clone(),
+                            index == scene.active,
+                            Action::Tab(tab.id.clone()),
+                        )
                     })
                     .collect();
                 if let Some(action) = window::menu(hwnd, cursor(), choices) {
@@ -829,7 +954,7 @@ impl App {
         let compact = panel.edge.take().is_some();
         panel.full = next;
         panel.shown = next;
-        system::place(panel.hwnd, next);
+        panel.place();
         if compact {
             self.draw(index);
         }
@@ -922,7 +1047,7 @@ impl App {
                 .into_iter()
                 .map(|icon| {
                     Row::Checked(
-                        view::icon_label(icon).1.into(),
+                        view::icon_label(icon).into(),
                         style.icon == icon,
                         Action::Icon(icon),
                     )
@@ -935,25 +1060,6 @@ impl App {
                     Row::item("Choose color…", Action::Color),
                     Row::item("Use RustyFiles accent", Action::ResetColor),
                 ],
-            ),
-            Row::group(
-                "Material",
-                [
-                    ("Follow RustyFiles", Material::Host),
-                    ("Solid", Material::Solid),
-                    ("Glass (Mica)", Material::Glass),
-                    ("Glass (Mica Alt)", Material::MicaAlt),
-                    ("Blur (Acrylic)", Material::Blur),
-                ]
-                .into_iter()
-                .map(|(name, material)| {
-                    Row::Checked(
-                        name.into(),
-                        style.material == material,
-                        Action::Material(material),
-                    )
-                })
-                .collect(),
             ),
         ]);
         if scene.tabs.len() > 1 {
@@ -982,6 +1088,7 @@ impl App {
             Row::Separator,
             Row::item("Create fence", Action::Create),
             Row::item("Draw fence…", Action::Draw),
+            Row::item("Settings…", Action::Settings),
             Row::item("Remove fence", Action::Remove),
         ]);
         if let Some(action) = window::menu(self.panels[index].hwnd, point, rows) {
@@ -998,6 +1105,12 @@ impl App {
         match action {
             Action::Create => return self.new_fence(cursor(), None, None, true),
             Action::Draw => return self.command(Command::Draw),
+            Action::Settings => {
+                if let Some(appearance) = settings::open(hwnd, self.layout.appearance())? {
+                    self.apply_appearance(appearance)?;
+                }
+                return Ok(());
+            }
             Action::Quit => {
                 if self.dirty {
                     self.save()?;
@@ -1066,7 +1179,6 @@ impl App {
                     }
                 }
                 Action::ResetColor => zone.style.color = None,
-                Action::Material(material) => zone.style.material = material,
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
@@ -1095,11 +1207,24 @@ impl App {
         self.save()
     }
 
+    fn apply_appearance(&mut self, appearance: Appearance) -> Result<(), String> {
+        self.layout.appearance = Some(appearance);
+        for index in 0..self.panels.len() {
+            self.draw(index);
+        }
+        self.save()
+    }
+
     fn refresh_display(&mut self) {
         for index in 0..self.panels.len() {
             let panel = &mut self.panels[index];
-            panel.material = None;
-            panel.dpi = dpi(panel.hwnd);
+            let dpi = dpi(panel.hwnd);
+            if panel.dpi != dpi
+                && let Some(backdrop) = &panel.backdrop
+            {
+                backdrop.update(self.look.dark(), dpi);
+            }
+            panel.dpi = dpi;
             if self
                 .drag
                 .as_ref()
@@ -1134,11 +1259,12 @@ impl App {
             self.last_desktop = now;
             self.anchor();
         }
-        let mut refresh = false;
+        let mut refresh = icons::collect();
         if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
             self.last_refresh = now;
             if let Some(look) = self.look_file.refresh() {
                 self.look = look;
+                self.look.apply_glass();
                 refresh = true;
             }
             self.refresh_folders();
@@ -1166,6 +1292,8 @@ impl App {
     }
 
     fn tick_panels(&mut self, now: Instant, time: f32, point: POINT, under: HWND, refresh: bool) {
+        let material = self.look.material(self.layout.appearance().material);
+        let dark = self.look.dark();
         for index in 0..self.panels.len() {
             let panel = &mut self.panels[index];
             if self
@@ -1175,6 +1303,7 @@ impl App {
             {
                 continue;
             }
+            let material_changed = panel.sync_material(material, dark);
             let hovered = under == panel.hwnd && panel.shown.contains(point.x, point.y);
             let previous = panel.compact();
             if panel.edge.is_some() {
@@ -1201,9 +1330,10 @@ impl App {
             let changed = next != panel.shown;
             if changed {
                 panel.shown = next;
-                system::place(panel.hwnd, next);
+                panel.place();
             }
             if refresh
+                || material_changed
                 || previous != panel.compact()
                 || changed && matches!(panel.progress, 0. | 1.)
             {

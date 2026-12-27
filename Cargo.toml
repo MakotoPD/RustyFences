@@ -12,6 +12,7 @@ serde_json = "1"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "4954e13e36f225ff53e177824320cee0c21837e3" }
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",

@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
@@ -27,12 +28,14 @@ const IPC: usize = 0x5246_454e;
 const APP_ICON: usize = 1;
 const FENCE: PCWSTR = w!("RustyFences.Fence");
 const DRAW: PCWSTR = w!("RustyFences.Draw");
+const GLASS: PCWSTR = w!("RustyFences.GlassBackdrop");
 
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     Open,
     Create(POINT),
     Draw,
+    Settings,
 }
 
 pub enum Event {
@@ -50,13 +53,18 @@ pub enum Event {
     Cancel(HWND),
     Drop(HWND, Vec<PathBuf>),
     Refresh,
+    GlassPaintFailed(HWND),
 }
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
-    pub static SCENES: RefCell<HashMap<isize, Scene>> = RefCell::new(HashMap::new());
+    pub static SCENES: RefCell<HashMap<isize, Rc<Scene>>> = RefCell::new(HashMap::new());
     pub static DRAW_BOX: Cell<Option<Bounds>> = const { Cell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn scene(hwnd: HWND) -> Option<Rc<Scene>> {
+    SCENES.with_borrow(|scenes| scenes.get(&(hwnd.0 as isize)).cloned())
 }
 
 fn queue(event: Event) {
@@ -123,6 +131,7 @@ pub fn send(hwnd: HWND, command: Command) -> bool {
         Command::Open => [0, 0, 0],
         Command::Create(p) => [1, p.x, p.y],
         Command::Draw => [2, 0, 0],
+        Command::Settings => [3, 0, 0],
     };
     let data = COPYDATASTRUCT {
         dwData: IPC,
@@ -168,6 +177,7 @@ unsafe extern "system" fn control_proc(
                 0 => Command::Open,
                 1 => Command::Create(POINT { x, y }),
                 2 => Command::Draw,
+                3 => Command::Settings,
                 _ => return LRESULT(0),
             };
             queue(Event::Command(command));
@@ -197,9 +207,15 @@ unsafe extern "system" fn surface_proc(
     match message {
         WM_PAINT => view::paint(hwnd, |dc, b| {
             // Clone out of the thread-local before invoking GDI.
-            let scene = SCENES.with_borrow(|scenes| scenes.get(&(hwnd.0 as isize)).cloned());
-            if let Some(scene) = scene {
-                view::paint_fence(dc, b, &scene);
+            if let Some(scene) = scene(hwnd) {
+                if scene.layered {
+                    if let Err(error) = super::glass::paint(hwnd, b, &scene) {
+                        eprintln!("RustyFences: glass foreground: {error}");
+                        queue(Event::GlassPaintFailed(hwnd));
+                    }
+                } else {
+                    view::paint_fence(dc, b, &scene);
+                }
             } else {
                 view::fill(dc, b, [16, 23, 38]);
                 if let Some(area) = DRAW_BOX.get() {
@@ -234,6 +250,25 @@ unsafe extern "system" fn surface_proc(
     LRESULT(0)
 }
 
+unsafe extern "system" fn backdrop_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_CLOSE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            view::paint(hwnd, |dc, b| view::fill(dc, b, [0, 0, 0]));
+            LRESULT(0)
+        }
+        // SAFETY: Pass the original window procedure arguments through unchanged.
+        _ => unsafe { DefWindowProcW(hwnd, message, wp, lp) },
+    }
+}
+
 pub fn register(control: &[u16]) -> windows::core::Result<()> {
     // SAFETY: GetModuleHandle supplies our instance and the registered callbacks are static.
     // The string pointers are null-terminated and Win32 copies class names at registration.
@@ -241,7 +276,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
         let instance = GetModuleHandleW(None)?;
         let icon = application_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))?;
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 3] = [
+        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 4] = [
             (
                 PCWSTR(control.as_ptr()),
                 Some(control_proc),
@@ -250,6 +285,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
             ),
             (FENCE, Some(surface_proc), CS_DBLCLKS, IDC_ARROW),
             (DRAW, Some(surface_proc), WNDCLASS_STYLES(0), IDC_CROSS),
+            (GLASS, Some(backdrop_proc), WNDCLASS_STYLES(0), IDC_ARROW),
         ];
         for (name, procedure, style, pointer) in classes {
             if RegisterClassW(&WNDCLASSW {
@@ -306,6 +342,35 @@ fn create(class: PCWSTR, style: WINDOW_EX_STYLE, area: Bounds) -> windows::core:
     }
 }
 
+pub fn glass_surface(area: Bounds) -> windows::core::Result<HWND> {
+    create(
+        GLASS,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+        area,
+    )
+}
+
+pub fn composition_surface(area: Bounds) -> windows::core::Result<HWND> {
+    create(
+        GLASS,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+        area,
+    )
+}
+
+pub fn no_layer(hwnd: HWND) {
+    // SAFETY: The caller owns the live foreground window. Repaint after changing its layered style.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_LAYERED.0 as isize;
+        let next = style & !bit;
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            repaint(hwnd);
+        }
+    }
+}
+
 pub fn controller(class: &[u16]) -> windows::core::Result<HWND> {
     create(
         PCWSTR(class.as_ptr()),
@@ -320,7 +385,11 @@ pub fn controller(class: &[u16]) -> windows::core::Result<HWND> {
 }
 
 pub fn fence(area: Bounds) -> windows::core::Result<HWND> {
-    let hwnd = create(FENCE, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, area)?;
+    let hwnd = create(
+        FENCE,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        area,
+    )?;
     let target: IDropTarget = FenceDrop {
         hwnd,
         supported: Cell::new(false),
@@ -349,6 +418,9 @@ pub fn overlay(area: Bounds) -> windows::core::Result<HWND> {
 }
 
 pub fn destroy(hwnd: HWND, fence: bool) {
+    if fence {
+        super::glass::discard_bitmap(hwnd);
+    }
     // SAFETY: Our UI thread created these windows and revokes OLE before destroying each fence.
     unsafe {
         if fence {

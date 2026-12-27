@@ -62,6 +62,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.handle(window::next().unwrap()).unwrap();
         assert_eq!(app.panels.len(), 1);
         let first = app.panels[0].hwnd;
+        assert!(glass::has_frame(first), "first frame submitted before returning to the pump");
         let source = directory.join("test-file.txt");
         fs::write(&source, "a file in the test profile").unwrap();
         app.handle(Event::Drop(first, vec![source.clone(), source.clone()]))
@@ -109,6 +110,16 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         .unwrap();
         assert!(app.drawing.is_none());
         assert_eq!(app.panels.len(), 2);
+
+        let appearance = Appearance { material: Material::Solid, title_opacity: 25 };
+        app.apply_appearance(appearance).unwrap();
+        let now = Instant::now();
+        app.tick_panels(now, 0.016, POINT::default(), HWND::default(), false);
+        for panel in &app.panels {
+            assert_eq!(window::scene(panel.hwnd).unwrap().title_opacity, 25);
+            assert_eq!(panel.material.map(|(material, _)| material), Some(Material::Solid));
+        }
+        assert_eq!(system::load(&file).unwrap().appearance(), appearance);
 
         let panel = &app.panels[1];
         assert_eq!(panel.edge, Some(Edge::Top));
