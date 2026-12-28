@@ -111,7 +111,12 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(app.drawing.is_none());
         assert_eq!(app.panels.len(), 2);
 
-        let appearance = Appearance { material: Material::Solid, title_opacity: 25, ..Appearance::default() };
+        let appearance = Appearance {
+            material: Material::Solid,
+            title_opacity: 25,
+            animations: Some(true),
+            ..Appearance::default()
+        };
         app.apply_appearance(appearance.clone()).unwrap();
         let now = Instant::now();
         app.tick_panels(now, 0.016, POINT::default(), HWND::default(), false);
