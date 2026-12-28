@@ -197,6 +197,41 @@ impl Bounds {
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, edge)| edge)
     }
+
+    pub fn snap_center(mut self, area: Self, threshold: u32) -> Self {
+        let x = area.x + (area.width as i32 - self.width as i32) / 2;
+        let y = area.y + (area.height as i32 - self.height as i32) / 2;
+        if self.x.abs_diff(x) <= threshold {
+            self.x = x;
+        }
+        if self.y.abs_diff(y) <= threshold {
+            self.y = y;
+        }
+        self
+    }
+
+    pub fn snap_work_area(mut self, area: Self, threshold: u32, resize: bool) -> Self {
+        if resize {
+            if self.right().abs_diff(area.right()) <= threshold {
+                self.width = area.right().saturating_sub(self.x).max(1) as u32;
+            }
+            if self.bottom().abs_diff(area.bottom()) <= threshold {
+                self.height = area.bottom().saturating_sub(self.y).max(1) as u32;
+            }
+        } else {
+            if self.x.abs_diff(area.x) <= threshold {
+                self.x = area.x;
+            } else if self.right().abs_diff(area.right()) <= threshold {
+                self.x = area.right().saturating_sub_unsigned(self.width);
+            }
+            if self.y.abs_diff(area.y) <= threshold {
+                self.y = area.y;
+            } else if self.bottom().abs_diff(area.bottom()) <= threshold {
+                self.y = area.bottom().saturating_sub_unsigned(self.height);
+            }
+        }
+        self
+    }
 }
 
 impl Edge {

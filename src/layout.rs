@@ -39,6 +39,8 @@ pub struct Zone {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rolled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dock_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<[u8; 16]>,
@@ -89,6 +91,8 @@ impl Stack {
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub icon: Icon,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_title_icon: bool,
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "ItemView::is_grid")]
     pub item_view: ItemView,
@@ -164,6 +168,38 @@ pub struct Appearance {
     pub hide_file_names: bool,
     #[serde(skip_serializing_if = "is_true")]
     pub desktop_double_click: bool,
+    #[serde(skip_serializing_if = "Snapping::is_default")]
+    pub snapping: Snapping,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Snapping {
+    pub monitor_edges: bool,
+    pub other_fences: bool,
+    pub center_lines: bool,
+    pub resize_cells: bool,
+    pub distance: u32,
+    pub gap: u32,
+}
+
+impl Snapping {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Snapping {
+    fn default() -> Self {
+        Self {
+            monitor_edges: true,
+            other_fences: true,
+            center_lines: true,
+            resize_cells: false,
+            distance: 18,
+            gap: 8,
+        }
+    }
 }
 
 impl Default for Appearance {
@@ -181,6 +217,7 @@ impl Default for Appearance {
             animations: None,
             hide_file_names: false,
             desktop_double_click: true,
+            snapping: Snapping::default(),
         }
     }
 }
@@ -366,10 +403,11 @@ impl Layout {
         };
         let mut stack = self.stacks.remove(index);
         let owner = self.zone(stack.owner()).expect("validated stack");
-        let (bounds, dock, rolled, locked, desktop, keep_visible) = (
+        let (bounds, dock, rolled, dock_open, locked, desktop, keep_visible) = (
             owner.bounds,
             owner.dock,
             owner.rolled,
+            owner.dock_open,
             owner.locked,
             owner.desktop,
             owner.keep_visible,
@@ -380,6 +418,7 @@ impl Layout {
             next.bounds = bounds;
             next.dock = dock;
             next.rolled = rolled;
+            next.dock_open = dock_open;
             next.locked = locked;
             next.desktop = desktop;
             next.keep_visible = keep_visible;
@@ -389,6 +428,7 @@ impl Layout {
             zone.bounds.x = bounds.x.saturating_add(32);
             zone.bounds.y = bounds.y.saturating_add(52);
             zone.dock = None;
+            zone.dock_open = false;
         }
         if stack.active == id {
             stack.active.clone_from(&stack.tabs[0]);

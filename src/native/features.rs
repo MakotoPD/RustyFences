@@ -113,6 +113,7 @@ impl App {
             window::Key::Undo => self.undo(),
             window::Key::Redo => self.redo(),
             window::Key::Filter => self.action(hwnd, Action::Filter),
+            window::Key::Rename => self.action(hwnd, Action::Rename),
             window::Key::Back => self.action(hwnd, Action::Navigate(Navigate::Back)),
             window::Key::Forward => self.action(hwnd, Action::Navigate(Navigate::Forward)),
             window::Key::Up => self.action(hwnd, Action::Navigate(Navigate::Up)),

@@ -292,14 +292,13 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
         view::fill(mask.dc, area, [0; 3]);
     }
     let images = view::paint_fence(bitmap.dc, mask.map(|mask| mask.dc), area, scene);
-    let wash = premultiplied(
-        scene.style.color.unwrap_or_else(|| scene.look.surface()),
-        if scene.glass {
-            scene.look.glass_alpha()
-        } else {
-            1
-        },
-    );
+    let wash_color = scene.style.color.unwrap_or_else(|| scene.look.surface());
+    let wash_alpha = if scene.glass {
+        scene.look.glass_alpha()
+    } else {
+        1
+    };
+    let wash = premultiplied(wash_color, wash_alpha);
     let [r, g, b] = view::GLASS_KEY;
     let key = u32::from_le_bytes([b, g, r, 0]);
     let width = area.width as usize;
@@ -313,23 +312,40 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(bitmap.bits, width * height);
         let label_mask = mask.map(|mask| std::slice::from_raw_parts(mask.bits, width * height));
-        let title = scene.title_color();
+        let (title, alpha) = if scene.backdrop {
+            (wash_color, wash_alpha)
+        } else {
+            (scene.title_color(), 255)
+        };
         let ink = scene.title_ink();
         let label_ink = if scene.paths.is_empty() || scene.note.is_some() {
             scene.look.muted()
         } else {
             scene.look.text()
         };
-        let alpha = ((u16::from(scene.title_opacity) * 255 + 50) / 100).max(1) as u8;
         let vertical = scene.vertical_title();
         let heading = system::px(view::HEADER, scene.dpi) as usize;
+        let pill = scene.active_pill(area.width);
+        let highlight = scene.title_highlight(area.width, area.height);
+        let pill_strength = if scene.look.dark() { 43. } else { 148. };
+        let hover_strength =
+            (if scene.look.dark() { 62. } else { 190. }) * f32::from(scene.title_opacity) / 100.;
+        let hover_radius = system::px(8, scene.dpi) as f32;
+        let title_base = premultiplied(title, alpha);
         for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
             let dy = radius.saturating_sub(y.min(height - 1 - y));
             let is_title = vertical || y < heading;
             for (x, pixel) in row.iter_mut().enumerate() {
                 let dx = radius.saturating_sub(x.min(width - 1 - x));
                 let mut value = if is_title {
-                    title_pixel(title, ink, alpha, *pixel as u8)
+                    let shade = coverage(pill, x, y, f32::MAX) * pill_strength;
+                    let shade =
+                        shade.max(coverage(highlight, x, y, hover_radius) * hover_strength) as u8;
+                    if shade > 0 {
+                        over_ink(over_ink(title_base, [255; 3], shade), ink, *pixel as u8)
+                    } else {
+                        title_pixel(title, ink, alpha, *pixel as u8)
+                    }
                 } else if *pixel & 0x00ff_ffff == key {
                     wash
                 } else {
@@ -358,6 +374,18 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
         }
         images.blend(pixels, width, height);
     }
+}
+
+fn coverage(area: Option<Bounds>, x: usize, y: usize, radius: f32) -> f32 {
+    let Some(area) = area.filter(|rect| rect.contains(x as i32, y as i32)) else {
+        return 0.;
+    };
+    let radius = radius.min(area.height.min(area.width) as f32 / 2.);
+    let x = x as f32 + 0.5;
+    let y = y as f32 + 0.5;
+    let dx = x - x.clamp(area.x as f32 + radius, area.right() as f32 - radius);
+    let dy = y - y.clamp(area.y as f32 + radius, area.bottom() as f32 - radius);
+    (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.)
 }
 
 fn over_ink(base: u32, [r, g, b]: [u8; 3], coverage: u8) -> u32 {

@@ -6,6 +6,7 @@ mod icons;
 mod interface;
 mod menu;
 mod pdf_thumbnail;
+mod rename;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -42,7 +43,6 @@ pub use pdf_thumbnail::run as pdf_thumbnail;
 
 const MIN_WIDTH: u32 = 210;
 const MIN_HEIGHT: u32 = 120;
-const DOCK_DISTANCE: u32 = 18;
 
 struct Ole;
 impl Drop for Ole {
@@ -230,6 +230,8 @@ struct Panel {
     shown: Bounds,
     edge: Option<Edge>,
     rolled: bool,
+    dock_open: bool,
+    title_hot: bool,
     dpi: u32,
     progress: f32,
     open: bool,
@@ -328,8 +330,16 @@ impl Panel {
     }
 
     fn roll_edge(&self) -> Option<Edge> {
+        if self.progress < 1. {
+            return self.edge.or(Some(Edge::Top));
+        }
+        self.foldable_edge()
+    }
+
+    fn foldable_edge(&self) -> Option<Edge> {
         self.edge
-            .or((self.rolled || self.progress < 1.).then_some(Edge::Top))
+            .filter(|_| !self.dock_open)
+            .or(self.rolled.then_some(Edge::Top))
     }
 }
 
@@ -391,6 +401,7 @@ enum Action {
     Tab(String),
     CustomIcon,
     AutoIcon,
+    NoIcon,
     Color,
     ResetColor,
     View(ItemView),
@@ -457,6 +468,8 @@ struct App {
     drag: Option<Drag>,
     reference_drag: Option<ReferenceDrag>,
     drawing: Option<Drawing>,
+    editor: Option<rename::Editor>,
+    header_press: Option<(HWND, Hit)>,
     last_tick: Instant,
     frame_clock: Option<frame_clock::Clock>,
     frame_pending: bool,
@@ -471,6 +484,7 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.editor.take();
         self.frame_clock.take();
         if let Some(drawing) = self.drawing.take() {
             window::destroy(drawing.hwnd, false);
@@ -527,6 +541,8 @@ impl App {
             drag: None,
             reference_drag: None,
             drawing: None,
+            editor: None,
+            header_press: None,
             last_tick: now,
             frame_clock: None,
             frame_pending: false,
@@ -589,6 +605,7 @@ impl App {
     }
 
     fn recreate_panels(&mut self) -> Result<(), String> {
+        self.editor.take();
         self.drag = None;
         self.reference_drag = None;
         for mut panel in self.panels.drain(..) {
@@ -685,7 +702,10 @@ impl App {
         let hwnd = window::fence(full).map_err(|error| error.to_string())?;
         let dpi = dpi(hwnd);
         let full = place_zone(zone.bounds, zone.dock, area, dpi);
-        let edge = zone.dock.or(zone.rolled.then_some(Edge::Top));
+        let edge = zone
+            .dock
+            .filter(|_| !zone.dock_open)
+            .or(zone.rolled.then_some(Edge::Top));
         let shown = edge
             .map(|edge| edge.strip(full, px(HEADER, dpi), px(174, dpi)))
             .unwrap_or(full);
@@ -696,6 +716,8 @@ impl App {
             shown,
             edge: zone.dock,
             rolled: zone.rolled,
+            dock_open: zone.dock_open,
+            title_hot: false,
             dpi,
             progress: if edge.is_some() { 0. } else { 1. },
             open: edge.is_none(),
@@ -850,16 +872,17 @@ impl App {
                 id: zone.id.clone(),
                 title: zone.title.clone(),
                 icon: zone.style.icon,
-                image: zone
-                    .title_icon
-                    .clone()
-                    .or_else(|| match &zone.content {
+                image: zone.title_icon.clone().or_else(|| {
+                    if !zone.style.auto_title_icon {
+                        return None;
+                    }
+                    match &zone.content {
                         ZoneContent::Group { items } => items.first().cloned(),
                         ZoneContent::Folder { path } => Some(path.clone()),
                         ZoneContent::Smart { search } => Some(search.root.clone()),
                         _ => None,
-                    })
-                    .or_else(|| std::env::current_exe().ok()),
+                    }
+                }),
                 custom_picture: zone.title_icon.is_some(),
                 accepts_files: matches!(zone.content, ZoneContent::Group { .. }),
             })
@@ -1021,15 +1044,19 @@ impl App {
             layered: panel.layered,
             title_opacity: appearance.title_opacity,
             show_names,
-            full: panel.roll_edge().is_some().then_some(panel.full),
+            full: (panel.roll_edge().is_some()
+                && !self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == panel.hwnd && drag.resize))
+            .then_some(panel.full),
             compact: panel.compact(),
+            title_hot: panel.title_hot,
+            can_pin: panel.foldable_edge().is_some(),
             dpi: panel.dpi,
         };
         scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown));
-        window::SCENES.with_borrow_mut(|scenes| {
-            scenes.insert(panel.hwnd.0 as isize, Rc::new(scene));
-        });
-        window::repaint(panel.hwnd);
+        window::show_scene(panel.hwnd, scene);
     }
 
     fn command(&mut self, command: Command) -> Result<(), String> {
@@ -1111,8 +1138,16 @@ impl App {
         });
         let title = title.unwrap_or_else(|| format!("Fence {}", self.next_id));
         let bounds = place_zone(bounds, None, area, 96);
-        let dock = if !centered {
-            bounds.snapped(area, DOCK_DISTANCE)
+        let snapping = self
+            .layout
+            .appearance
+            .as_ref()
+            .map_or_else(Default::default, |a| a.snapping);
+        let dock = if !centered && snapping.monitor_edges {
+            bounds.snapped(
+                area,
+                px(snapping.distance.clamp(1, 48), system::dpi_at(point)),
+            )
         } else {
             None
         };
@@ -1122,6 +1157,7 @@ impl App {
             bounds,
             dock,
             rolled: false,
+            dock_open: false,
             locked: false,
             desktop: None,
             keep_visible: false,
@@ -1291,10 +1327,12 @@ impl App {
             }
             Event::Press(hwnd, point) => self.press(hwnd, point),
             Event::Move(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
-                self.drag_move()
+                self.drag_to(cursor())
             }
             Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
-                self.drag_end(true)?
+                let point = cursor();
+                self.drag_to(point);
+                self.finish_drag(point, true)?;
             }
             Event::Release(hwnd, _)
                 if self
@@ -1323,12 +1361,15 @@ impl App {
                         Hit::Item(item) => {
                             self.action(hwnd, Action::Open(scene.paths[item].clone()))?
                         }
-                        Hit::Title => self.action(hwnd, Action::Roll)?,
+                        Hit::Title | Hit::Tab(_) => self.action(hwnd, Action::Roll)?,
                         Hit::Resize => self.action(hwnd, Action::Fit)?,
                         Hit::Note(_) | Hit::Body
                             if matches!(scene.widget, Some(Widget::Note(_))) =>
                         {
                             self.action(hwnd, Action::EditNote)?
+                        }
+                        Hit::Body if scene.portal.as_ref().is_some_and(|portal| portal.up) => {
+                            self.action(hwnd, Action::Navigate(Navigate::Up))?;
                         }
                         _ => {}
                     }
@@ -1337,6 +1378,28 @@ impl App {
             Event::Context(hwnd, point) => {
                 self.context(hwnd, point)?;
                 self.anchor();
+            }
+            Event::FinishName(popup, commit)
+                if self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.popup == popup) =>
+            {
+                let editor = self.editor.take().expect("active title editor");
+                let index = self.index(editor.owner);
+                let title = commit
+                    .then(|| editor.text())
+                    .filter(|title| !title.is_empty());
+                if let Some(title) = title
+                    && let Some(zone) = self.layout.zone_mut(&editor.tab)
+                    && title != zone.title
+                {
+                    zone.title = title;
+                    if let Some(index) = index {
+                        self.draw(index);
+                    }
+                    self.save()?;
+                }
             }
             Event::Drop(hwnd, target, paths) => {
                 if let Some(index) = self.index(hwnd) {
@@ -1401,6 +1464,7 @@ impl App {
             return;
         };
         window::focus(hwnd);
+        self.header_press = matches!(hit, Hit::Sort | Hit::Roll | Hit::Tabs).then_some((hwnd, hit));
         if !scene.folder
             && let Hit::Item(item) = hit
         {
@@ -1470,12 +1534,20 @@ impl App {
     }
 
     fn click(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+        let header_press = self.header_press.take();
         let Some((hit, scene)) = self.hit(hwnd, point) else {
             return Ok(());
         };
+        let header_click = header_press == Some((hwnd, hit));
         match hit {
-            Hit::Menu => self.context(hwnd, cursor())?,
-            Hit::Tabs => {
+            Hit::Sort if header_click => {
+                if let Some(action) = self.menu(hwnd, cursor(), Self::sort_rows(scene.style)) {
+                    self.action(hwnd, action)?;
+                }
+                self.anchor();
+            }
+            Hit::Roll if header_click => self.action(hwnd, Action::Roll)?,
+            Hit::Tabs if header_click => {
                 let choices = scene
                     .tabs
                     .iter()
@@ -1510,25 +1582,25 @@ impl App {
         Ok(())
     }
 
-    fn drag_move(&mut self) {
+    fn drag_to(&mut self, point: POINT) {
         let Some(drag) = &mut self.drag else { return };
-        let point = cursor();
         let (dx, dy) = (point.x - drag.start.x, point.y - drag.start.y);
         if !drag.moved && dx.abs().max(dy.abs()) < 4 {
             return;
         }
         drag.moved = true;
+        let (dragged, resize) = (drag.hwnd, drag.resize);
         if drag.tab.is_some() {
             return;
         }
         let index = self
             .panels
             .iter()
-            .position(|panel| panel.hwnd == drag.hwnd)
+            .position(|panel| panel.hwnd == dragged)
             .expect("dragged panel");
         let panel = &self.panels[index];
         let mut next = drag.base;
-        if drag.resize {
+        if resize {
             next.width = next
                 .width
                 .saturating_add_signed(dx)
@@ -1542,28 +1614,56 @@ impl App {
             next.y += dy;
         }
         if !features::override_snap() {
-            next = rustyfences::placement::snap_neighbors(
-                next,
-                self.panels
-                    .iter()
-                    .filter(|other| other.hwnd != drag.hwnd)
-                    .map(|other| other.shown),
-                px(11, panel.dpi),
-                px(8, panel.dpi) as i32,
-                drag.resize,
-            );
+            let snapping = self
+                .layout
+                .appearance
+                .as_ref()
+                .map_or_else(Default::default, |a| a.snapping);
+            let threshold = px(snapping.distance.clamp(1, 48), panel.dpi);
+            let area = system::work_for(next);
+            if snapping.resize_cells
+                && resize
+                && let Some(scene) = window::scene(panel.hwnd)
+            {
+                next = scene.snap_to_cells(next);
+            }
+            if snapping.other_fences {
+                next = rustyfences::placement::snap_neighbors(
+                    next,
+                    self.panels
+                        .iter()
+                        .filter(|other| other.hwnd != dragged && self.is_visible(&other.id))
+                        .map(|other| other.shown),
+                    threshold,
+                    px(snapping.gap.min(32), panel.dpi) as i32,
+                    resize,
+                );
+            }
+            if snapping.center_lines && !resize {
+                next = next.snap_center(area, threshold);
+            }
+            if snapping.monitor_edges {
+                next = next.snap_work_area(area, threshold, resize);
+            }
             next.width = next.width.max(px(MIN_WIDTH, panel.dpi));
             next.height = next.height.max(px(MIN_HEIGHT, panel.dpi));
         }
         let panel = &mut self.panels[index];
+        if panel.shown == next && panel.open && panel.edge.is_none() {
+            return;
+        }
         panel.open = true;
         panel.progress = 1.;
-        let compact = panel.edge.take().is_some();
+        let reset_canvas = window::scene(panel.hwnd)
+            .is_some_and(|scene| scene.compact.is_some() || resize && scene.full.is_some());
+        panel.edge = None;
         panel.full = next;
         panel.shown = next;
         panel.place();
-        if compact {
+        if reset_canvas {
             self.draw(index);
+        } else if resize {
+            window::repaint(panel.hwnd);
         }
     }
 
@@ -1610,6 +1710,18 @@ impl App {
             return Ok(());
         };
         let id = self.panels[index].id.clone();
+        if !commit {
+            let zone = self.layout.zone(&id).expect("panel owner");
+            let panel = &mut self.panels[index];
+            panel.full = drag.base;
+            panel.edge = zone.dock;
+            panel.open = true;
+            panel.shown = panel.full;
+            panel.place();
+            self.draw(index);
+            self.anchor();
+            return Ok(());
+        }
         let target = self.drop_target(drag.hwnd, point);
         if commit
             && !drag.resize
@@ -1625,18 +1737,27 @@ impl App {
                 system::work_at(point)
             };
             let fitted = place_zone(panel.full, None, area, panel.dpi);
-            let edge = (!features::override_snap())
-                .then(|| fitted.snapped(area, px(DOCK_DISTANCE, panel.dpi)))
+            let snapping = self
+                .layout
+                .appearance
+                .as_ref()
+                .map_or_else(Default::default, |a| a.snapping);
+            let edge = (snapping.monitor_edges && !features::override_snap())
+                .then(|| fitted.snapped(area, px(snapping.distance.clamp(1, 48), panel.dpi)))
                 .flatten();
             panel.full = edge.map(|edge| edge.anchor(fitted, area)).unwrap_or(fitted);
             panel.edge = edge;
-            panel.open = panel.roll_edge().is_none();
             panel.armed = false;
             panel.hover_started = None;
             panel.hover_lost = None;
             let zone = self.layout.zone_mut(&id).expect("panel owner");
             zone.bounds = panel.full;
+            if zone.dock != edge {
+                zone.dock_open = false;
+                panel.dock_open = false;
+            }
             zone.dock = edge;
+            panel.open = panel.foldable_edge().is_none();
             self.draw(index);
             self.anchor();
         }
@@ -1707,6 +1828,7 @@ impl App {
         let Some((hit, scene)) = self.hit(hwnd, window::local(hwnd, point)) else {
             return Ok(());
         };
+        window::focus(hwnd);
         let style = scene.style;
         let mut rows = Vec::new();
         if let Hit::Item(item) = hit {
@@ -1780,17 +1902,15 @@ impl App {
             rows.push(Row::Separator);
         }
         let panel = &self.panels[index];
-        if panel.edge.is_none() {
-            rows.push(Row::item(
-                if panel.rolled {
-                    "Keep expanded"
-                } else {
-                    "Roll up"
-                },
-                Mark::Draw,
-                Action::Roll,
-            ));
-        }
+        rows.push(Row::item(
+            if panel.foldable_edge().is_some() {
+                "Keep expanded"
+            } else {
+                "Roll up"
+            },
+            Mark::Draw,
+            Action::Roll,
+        ));
         rows.push(Row::choice(
             "Lock position and size",
             Mark::Draw,
@@ -1859,6 +1979,7 @@ impl App {
                         Mark::Reset,
                         Action::AutoIcon,
                     ),
+                    Row::item("No icon", Mark::Reset, Action::NoIcon),
                 ],
             ),
             Row::group(
@@ -1950,25 +2071,7 @@ impl App {
             ));
         }
         if scene.widget.is_none() {
-            let mut sorts: Vec<_> = [
-                ("Default order", SortOrder::Manual),
-                ("Name", SortOrder::Name),
-                ("Type", SortOrder::Type),
-                ("Size", SortOrder::Size),
-                ("Date", SortOrder::Date),
-            ]
-            .into_iter()
-            .map(|(label, sort)| {
-                Row::choice(label, Mark::Sort, style.sort == sort, Action::Sort(sort))
-            })
-            .collect();
-            sorts.push(Row::choice(
-                "Reverse order",
-                Mark::Sort,
-                style.reverse,
-                Action::ReverseSort,
-            ));
-            rows.push(Row::group("Sort by", Mark::Sort, sorts));
+            rows.push(Row::group("Sort by", Mark::Sort, Self::sort_rows(style)));
         }
         if !scene.folder {
             rows.push(Row::item("Add sorting rule…", Mark::Sort, Action::NewRule));
@@ -1997,6 +2100,26 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn sort_rows(style: Style) -> Vec<Row<Action>> {
+        let mut sorts: Vec<_> = [
+            ("Default order", SortOrder::Manual),
+            ("Name", SortOrder::Name),
+            ("Type", SortOrder::Type),
+            ("Size", SortOrder::Size),
+            ("Date", SortOrder::Date),
+        ]
+        .into_iter()
+        .map(|(label, sort)| Row::choice(label, Mark::Sort, style.sort == sort, Action::Sort(sort)))
+        .collect();
+        sorts.push(Row::choice(
+            "Reverse order",
+            Mark::Sort,
+            style.reverse,
+            Action::ReverseSort,
+        ));
+        sorts
     }
 
     fn smart_menu() -> Row<Action> {
@@ -2131,6 +2254,22 @@ impl App {
         let owner = self.panels[index].id.clone();
         let active = self.active(&owner).to_owned();
         match action {
+            Action::Rename => {
+                self.editor.take();
+                let panel = &mut self.panels[index];
+                panel.open = true;
+                panel.progress = 1.;
+                panel.shown = panel.full;
+                panel.hover_lost = None;
+                panel.place();
+                self.draw(index);
+                let scene = window::scene(hwnd).expect("fence title");
+                self.editor = Some(
+                    rename::Editor::open(hwnd, self.panels[index].shown, &scene)
+                        .map_err(|error| error.to_string())?,
+                );
+                return Ok(());
+            }
             Action::Filter => {
                 let initial = self.filters.get(&active).cloned().unwrap_or_default();
                 if let Some(text) = interface::text(
@@ -2157,14 +2296,18 @@ impl App {
             Action::Roll => {
                 let panel = &mut self.panels[index];
                 if panel.edge.is_some() {
-                    return Ok(());
+                    panel.dock_open = !panel.dock_open;
+                    panel.rolled = false;
+                } else {
+                    panel.rolled = !panel.rolled;
                 }
-                panel.rolled = !panel.rolled;
-                panel.open = !panel.rolled;
+                panel.open = panel.foldable_edge().is_none();
                 panel.armed = false;
                 panel.hover_started = None;
                 panel.hover_lost = None;
-                self.layout.zone_mut(&owner).expect("panel owner").rolled = panel.rolled;
+                let zone = self.layout.zone_mut(&owner).expect("panel owner");
+                zone.rolled = panel.rolled;
+                zone.dock_open = panel.dock_open;
                 self.draw(index);
                 return self.save();
             }
@@ -2257,17 +2400,15 @@ impl App {
         } else {
             let zone = self.layout.zone_mut(&active).expect("active zone");
             match action {
-                Action::Rename => {
-                    if let Some(title) = window::rename(hwnd, &zone.title) {
-                        zone.title = title;
-                    }
-                }
                 Action::CustomIcon => {
                     if let Some(path) = system::pick_icon(hwnd) {
                         zone.title_icon = Some(path);
                     }
                 }
-                Action::AutoIcon => zone.title_icon = None,
+                Action::AutoIcon | Action::NoIcon => {
+                    zone.title_icon = None;
+                    zone.style.auto_title_icon = matches!(action, Action::AutoIcon);
+                }
                 Action::Color => {
                     if let Some(color) = system::pick_color(
                         hwnd,
@@ -2453,11 +2594,19 @@ impl App {
                 .drag
                 .as_ref()
                 .is_some_and(|drag| drag.hwnd == panel.hwnd)
+                || self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.owner == panel.hwnd)
             {
                 continue;
             }
             let material_changed = panel.sync_material(material, dark);
             let hovered = under == panel.hwnd && panel.shown.contains(point.x, point.y);
+            let title_hot = hovered
+                && (panel.compact().is_some()
+                    || point.y < panel.shown.y + px(HEADER, panel.dpi) as i32);
+            let title_changed = title_hot != std::mem::replace(&mut panel.title_hot, title_hot);
             let previous = panel.compact();
             if panel.roll_edge().is_some() {
                 let strip = panel.strip();
@@ -2465,7 +2614,9 @@ impl App {
                 if !strip.contains(point.x, point.y) {
                     panel.armed = true;
                 }
-                if on_title && panel.armed && !panel.open {
+                if panel.foldable_edge().is_none() {
+                    panel.open = true;
+                } else if on_title && panel.armed && !panel.open {
                     let start = panel.hover_started.get_or_insert(now);
                     if now.duration_since(*start) >= Duration::from_millis(140) {
                         panel.open = true;
@@ -2473,7 +2624,7 @@ impl App {
                 } else {
                     panel.hover_started = None;
                 }
-                if hovered && panel.open {
+                if panel.foldable_edge().is_none() || hovered && panel.open {
                     panel.hover_lost = None;
                 } else if panel.open {
                     let lost = panel.hover_lost.get_or_insert(now);
@@ -2483,7 +2634,7 @@ impl App {
                 }
                 let goal = if panel.open { 1. } else { 0. };
                 if animate {
-                    panel.progress += (goal - panel.progress).clamp(-time / 0.15, time / 0.15);
+                    panel.progress += (goal - panel.progress).clamp(-time / 0.24, time / 0.28);
                 } else {
                     panel.progress = goal;
                 }
@@ -2498,6 +2649,7 @@ impl App {
             }
             if refresh
                 || material_changed
+                || title_changed
                 || previous != panel.compact()
                 || changed && matches!(panel.progress, 0. | 1.)
             {

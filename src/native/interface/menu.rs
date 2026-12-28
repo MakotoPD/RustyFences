@@ -11,12 +11,21 @@ use rf_ui::{
     tokens::{self, icon, radius},
     v_flex,
 };
-use std::{sync::mpsc::Sender, time::Duration};
-use windows::Win32::Foundation::POINT;
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, mpsc::Sender},
+    time::{Duration, Instant},
+};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Entry {
     Action(String, Mark, bool, usize),
-    Group(String, Mark, Vec<Entry>),
+    Group(String, Mark, Arc<[Entry]>),
     Separator,
 }
 
@@ -30,7 +39,7 @@ impl Entry {
                     Self::Action(label, mark, checked, id)
                 }
                 Row::Group(label, mark, rows) => {
-                    Self::Group(label, mark, Self::collect(rows, actions))
+                    Self::Group(label, mark, Self::collect(rows, actions).into())
                 }
                 Row::Separator => Self::Separator,
             })
@@ -53,7 +62,133 @@ pub fn show(
     liquid: bool,
     reply: Sender<usize>,
 ) {
-    let popup = surface::popup(&look, liquid);
+    let session = Rc::new(Session {
+        popup: surface::popup(&look, liquid),
+        look,
+        levels: RefCell::new(Vec::new()),
+        reply: RefCell::new(Some(reply)),
+    });
+    open_level(app, session.clone(), rows.into(), at, None);
+    if session.levels.borrow().is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    app.spawn(async move |cx| {
+        let mut last_buttons = buttons();
+        let mut was_active = false;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(12))
+                .await;
+            let current = buttons();
+            let pressed = current & !last_buttons != 0;
+            last_buttons = current;
+            if !cx.update(|app| {
+                if session.reply.borrow().is_none() {
+                    return false;
+                }
+                let point = system::cursor();
+                // SAFETY: This only reads the foreground window handle.
+                let foreground = unsafe { GetForegroundWindow() };
+                let levels = session.levels.borrow();
+                let active = levels.iter().any(|level| level.hwnd == foreground);
+                let outside = pressed
+                    && !levels.iter().any(|level| {
+                        screen_rect(level.hwnd).is_some_and(|rect| {
+                            rect.left <= point.x
+                                && point.x < rect.right
+                                && rect.top <= point.y
+                                && point.y < rect.bottom
+                        })
+                    });
+                let lost = levels
+                    .first()
+                    .is_none_or(|root| screen_rect(root.hwnd).is_none());
+                drop(levels);
+                was_active |= active;
+                if lost
+                    || outside
+                    || !active && (was_active || started.elapsed() > Duration::from_millis(240))
+                {
+                    session.finish(None, app);
+                    return false;
+                }
+                true
+            }) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+#[derive(Clone, Copy)]
+struct Level {
+    handle: WindowHandle<MenuView>,
+    hwnd: HWND,
+    parent_row: Option<usize>,
+}
+
+struct Session {
+    look: Look,
+    popup: rf_ui::look::Popup,
+    levels: RefCell<Vec<Level>>,
+    reply: RefCell<Option<Sender<usize>>>,
+}
+
+impl Session {
+    fn trim(&self, count: usize, app: &mut App) {
+        let closed = {
+            let mut levels = self.levels.borrow_mut();
+            let count = count.min(levels.len());
+            levels.split_off(count)
+        };
+        for level in closed.into_iter().rev() {
+            let _ = level
+                .handle
+                .update(app, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn finish(self: &Rc<Self>, choice: Option<usize>, app: &mut App) {
+        let reply = self.reply.borrow_mut().take();
+        let session = self.clone();
+        app.defer(move |app| {
+            session.trim(0, app);
+            if let (Some(reply), Some(choice)) = (reply, choice) {
+                let _ = reply.send(choice);
+            }
+        });
+    }
+}
+
+fn buttons() -> u8 {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        .enumerate()
+        .fold(0, |mask, (i, button)| {
+            // SAFETY: Read the current state of only the three pointer buttons.
+            mask | (u8::from(unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0) << i)
+        })
+}
+
+fn screen_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: The output lives through the call. A closed window returns an error.
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some(rect)
+}
+
+fn open_level(
+    app: &mut App,
+    session: Rc<Session>,
+    rows: Arc<[Entry]>,
+    at: POINT,
+    parent: Option<(RECT, usize)>,
+) {
+    let look = &session.look;
+    let popup = session.popup;
+    let depth = session.levels.borrow().len();
     let width = rows
         .iter()
         .map(|row| row.label().chars().count())
@@ -63,14 +198,26 @@ pub fn show(
     let area = system::work_at(at);
     let scale = system::dpi_at(at) as f32 / 96.;
     let max_height = (area.height as f32 / scale - 12.).max(40.);
-    let height = height(&rows, &look, popup.glass()).min(max_height);
-    let x = if at.x as f32 + width * scale > area.right() as f32 {
-        at.x as f32 - width * scale
+    let height = height(&rows, look, popup.glass()).min(max_height);
+    let width_px = width * scale;
+    let height_px = height * scale;
+    let x = if let Some((parent, _)) = parent {
+        // Adjacent to the parent with a small overlap so the pointer can cross the seam.
+        let right = parent.right as f32 - 2. * scale;
+        if right + width_px <= area.right() as f32 {
+            right
+        } else {
+            parent.left as f32 - width_px + 2. * scale
+        }
+    } else if at.x as f32 + width_px > area.right() as f32 {
+        at.x as f32 - width_px
     } else {
         at.x as f32
     };
-    let y = if at.y as f32 + height * scale > area.bottom() as f32 {
-        at.y as f32 - height * scale
+    let y = if parent.is_some() {
+        (at.y as f32 - 6. * scale).min(area.bottom() as f32 - height_px)
+    } else if at.y as f32 + height_px > area.bottom() as f32 {
+        at.y as f32 - height_px
     } else {
         at.y as f32
     };
@@ -81,12 +228,13 @@ pub fn show(
         ),
         size(px(width), px(height)),
     );
-    let _ = app.open_window_sync(
+    let state = session.clone();
+    let opened = app.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             kind: WindowKind::PopUp,
-            focus: true,
+            focus: parent.is_none(),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -96,22 +244,27 @@ pub fn show(
         },
         move |window, cx| {
             let hwnd = surface::hwnd(window);
+            let native = HWND(hwnd as *mut _);
+            let look = &state.look;
             surface::style(hwnd, look.dark(), true);
+            if depth > 0 {
+                // SAFETY: GPUI created this popup on this thread. Keep parent keyboard focus
+                // while the secondary window still receives mouse events.
+                unsafe {
+                    let style = GetWindowLongPtrW(native, GWL_EXSTYLE);
+                    SetWindowLongPtrW(native, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+                }
+            }
             window.set_rem_size(px(16. * f32::from(look.text_percent) / 100.));
             let glass = popup
                 .glass()
                 .then(|| surface::Glass::start(hwnd, look.dark()))
                 .flatten();
-            cx.new(|cx| {
+            cx.new(|cx: &mut Context<MenuView>| {
                 let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                let active = cx.observe_window_activation(window, |this: &mut MenuView, w, _| {
-                    if w.is_window_active() {
-                        this.was_active = true;
-                    } else if this.was_active {
-                        w.remove_window();
-                    }
-                });
+                if depth == 0 {
+                    focus.focus(window, cx);
+                }
                 let watch = glass.is_some().then(|| {
                     cx.spawn_in(window, async |view, cx| {
                         loop {
@@ -140,22 +293,28 @@ pub fn show(
                 });
                 MenuView {
                     rows,
-                    path: Vec::new(),
-                    look,
-                    popup,
+                    session: state.clone(),
+                    depth,
                     glass,
-                    reply,
                     selected: None,
-                    width,
-                    max_height,
+                    hover: None,
+                    hovered: None,
+                    scroll: ScrollHandle::new(),
                     focus,
-                    was_active: window.is_window_active(),
-                    _active: active,
                     _watch: watch,
                 }
             })
         },
     );
+    if let Ok(handle) = opened
+        && let Ok(hwnd) = handle.update(app, |_, window, _| HWND(surface::hwnd(window) as *mut _))
+    {
+        session.levels.borrow_mut().push(Level {
+            handle,
+            hwnd,
+            parent_row: parent.map(|(_, row)| row),
+        });
+    }
 }
 
 fn row_height(look: &Look, liquid: bool) -> f32 {
@@ -183,76 +342,120 @@ fn height(rows: &[Entry], look: &Look, liquid: bool) -> f32 {
 }
 
 struct MenuView {
-    rows: Vec<Entry>,
-    path: Vec<usize>,
-    look: Look,
-    popup: rf_ui::look::Popup,
+    rows: Arc<[Entry]>,
+    session: Rc<Session>,
+    depth: usize,
     glass: Option<surface::Glass>,
-    reply: Sender<usize>,
     selected: Option<usize>,
-    width: f32,
-    max_height: f32,
+    hover: Option<Task<()>>,
+    hovered: Option<usize>,
+    scroll: ScrollHandle,
     focus: FocusHandle,
-    was_active: bool,
-    _active: Subscription,
     _watch: Option<Task<()>>,
 }
 
 impl MenuView {
-    fn rows(&self) -> &[Entry] {
-        let mut rows = self.rows.as_slice();
-        for &index in &self.path {
-            if let Entry::Group(_, _, sub) = &rows[index] {
-                rows = sub;
-            }
+    fn open_child(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .session
+            .levels
+            .borrow()
+            .get(self.depth + 1)
+            .is_some_and(|level| level.parent_row == Some(index))
+        {
+            return;
         }
-        rows
-    }
-
-    fn choice(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index == usize::MAX {
-            self.path.pop();
-        } else {
-            match self.rows().get(index) {
-                Some(Entry::Action(_, _, _, id)) => {
-                    let _ = self.reply.send(*id);
-                    window.remove_window();
-                    return;
-                }
-                Some(Entry::Group(..)) => self.path.push(index),
-                _ => return,
-            }
+        self.session.trim(self.depth + 1, cx);
+        if let Some(Entry::Group(_, _, rows)) = self.rows.get(index)
+            && let Some(parent) = screen_rect(HWND(surface::hwnd(window) as *mut _))
+        {
+            let rh = row_height(&self.session.look, self.session.popup.glass());
+            let offset = self.rows[..index]
+                .iter()
+                .map(|row| {
+                    if matches!(row, Entry::Separator) {
+                        9.
+                    } else {
+                        rh
+                    }
+                })
+                .sum::<f32>();
+            let scale = system::dpi_at(POINT {
+                x: parent.left + 5,
+                y: parent.top + 5,
+            }) as f32
+                / 96.;
+            let y = parent.top
+                + ((6. + offset + f32::from(self.scroll.offset().y)) * scale).round() as i32;
+            let point = POINT {
+                x: parent.left + 5,
+                y: y.clamp(parent.top, parent.bottom - 1),
+            };
+            open_level(
+                cx,
+                self.session.clone(),
+                rows.clone(),
+                point,
+                Some((parent, index)),
+            );
         }
-        self.selected = None;
-        let mut height = height(self.rows(), &self.look, self.popup.glass());
-        if !self.path.is_empty() {
-            height += row_height(&self.look, self.popup.glass());
-        }
-        window.resize(size(px(self.width), px(height.min(self.max_height))));
         cx.notify();
     }
 
-    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.rows();
-        match event.keystroke.key.as_str() {
-            "escape" => window.remove_window(),
-            "left" if !self.path.is_empty() => self.choice(usize::MAX, window, cx),
+    fn choice(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rows.get(index) {
+            Some(Entry::Action(_, _, _, id)) => self.session.finish(Some(*id), cx),
+            Some(Entry::Group(..)) => self.open_child(index, window, cx),
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match key {
             key @ ("right" | "enter") => {
                 if let Some(i) = self.selected
-                    && (key == "enter" || matches!(self.rows().get(i), Some(Entry::Group(..))))
+                    && (key == "enter" || matches!(self.rows.get(i), Some(Entry::Group(..))))
                 {
                     self.choice(i, window, cx);
                 }
             }
-            key @ ("up" | "down") if !rows.is_empty() => {
-                let len = rows.len();
+            key @ ("up" | "down") if !self.rows.is_empty() => {
+                let len = self.rows.len();
                 let start = self
                     .selected
                     .unwrap_or(if key == "up" { 0 } else { len - 1 });
                 self.selected = (1..=len)
                     .map(|step| (start + if key == "up" { len - step } else { step }) % len)
-                    .find(|i| !matches!(rows[*i], Entry::Separator));
+                    .find(|i| !matches!(self.rows[*i], Entry::Separator));
                 cx.notify();
+            }
+            _ => (),
+        }
+    }
+
+    fn route_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let (count, last) = {
+            let levels = self.session.levels.borrow();
+            (levels.len(), levels.last().copied())
+        };
+        match key {
+            "escape" => self.session.finish(None, cx),
+            "left" if count > 1 => {
+                let session = self.session.clone();
+                cx.defer(move |cx| session.trim(count - 1, cx));
+            }
+            "up" | "down" | "right" | "enter" => {
+                if count > 1
+                    && self.depth == 0
+                    && let Some(last) = last
+                {
+                    let _ = last
+                        .handle
+                        .update(cx, |view, window, cx| view.key(key, window, cx));
+                } else {
+                    self.key(key, window, cx);
+                }
             }
             _ => return,
         }
@@ -262,10 +465,18 @@ impl MenuView {
 
 impl Render for MenuView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = surface::Palette::from(&self.look);
-        let liquid = self.popup.glass();
-        let font = font(self.look.font.clone());
-        let mut items = v_flex()
+        let look = &self.session.look;
+        let p = surface::Palette::from(look);
+        let popup = self.session.popup;
+        let liquid = popup.glass();
+        let font = font(look.font.clone());
+        let open = self
+            .session
+            .levels
+            .borrow()
+            .get(self.depth + 1)
+            .and_then(|next| next.parent_row);
+        let items = v_flex()
             .p(px(6.))
             .size_full()
             .rounded(if liquid {
@@ -274,17 +485,18 @@ impl Render for MenuView {
                 radius::MEDIUM
             })
             .bg(surface::popup_fill(
-                &self.look,
-                self.popup,
+                look,
+                popup,
                 self.glass.as_ref().is_some_and(surface::Glass::ready),
             ))
             .font(font)
             .text_color(p.text)
             .id("fence-menu")
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .role(Role::Menu)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key));
+            .on_key_down(cx.listener(Self::route_key));
         let make_row = |index: usize, label: &str, mark: Mark, checked: bool, submenu: bool| {
             let glyph = if checked {
                 IconName::Check
@@ -296,13 +508,13 @@ impl Render for MenuView {
                 .id(("item", index))
                 .role(Role::MenuItem)
                 .w_full()
-                .h(px(row_height(&self.look, liquid)))
+                .h(px(row_height(look, liquid)))
                 .min_w_0()
                 .flex_shrink_0()
                 .px_2()
                 .gap_2()
                 .rounded(if liquid { radius::PILL } else { radius::SMALL })
-                .bg(if self.selected == Some(index) {
+                .bg(if self.selected == Some(index) || open == Some(index) {
                     p.hover
                 } else {
                     transparent_black()
@@ -327,11 +539,27 @@ impl Render for MenuView {
                         .text_color(p.muted)
                 }))
                 .on_click(cx.listener(move |view, _, window, cx| view.choice(index, window, cx)))
+                .on_hover(cx.listener(move |view, on: &bool, window, cx| {
+                    if *on {
+                        view.hovered = Some(index);
+                        view.hover = Some(cx.spawn_in(window, async move |view, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(145))
+                                .await;
+                            let _ = view.update_in(cx, |view, window, cx| {
+                                if view.hovered == Some(index) {
+                                    view.selected = Some(index);
+                                    view.open_child(index, window, cx);
+                                }
+                            });
+                        }));
+                    } else if view.hovered == Some(index) {
+                        view.hovered = None;
+                        view.hover = None;
+                    }
+                }))
         };
-        if !self.path.is_empty() {
-            items = items.child(make_row(usize::MAX, "Back", Mark::Back, false, false));
-        }
-        items.children(self.rows().iter().enumerate().map(|(i, entry)| {
+        items.children(self.rows.iter().enumerate().map(|(i, entry)| {
             match entry {
                 Entry::Action(label, mark, checked, _) => {
                     make_row(i, label, *mark, *checked, false).into_any_element()
@@ -350,4 +578,63 @@ impl Render for MenuView {
             }
         }))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_cascade() {
+    let (result, observed) = std::sync::mpsc::channel();
+    gpui_platform::application()
+        .with_assets(rf_ui::IconAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |app| {
+            let look = Look::default();
+            let (reply, cancelled) = std::sync::mpsc::channel();
+            let session = Rc::new(Session {
+                popup: surface::popup(&look, false),
+                look,
+                levels: RefCell::new(Vec::new()),
+                reply: RefCell::new(Some(reply)),
+            });
+            let at = POINT { x: 120, y: 120 };
+            open_level(
+                app,
+                session.clone(),
+                vec![Entry::Group(
+                    "View".into(),
+                    Mark::Sort,
+                    vec![Entry::Action("Icons".into(), Mark::Sort, false, 1)].into(),
+                )]
+                .into(),
+                at,
+                None,
+            );
+            let root = session.levels.borrow()[0];
+            root.handle
+                .update(app, |view, window, cx| view.open_child(0, window, cx))
+                .unwrap();
+            let child = session.levels.borrow()[1];
+            let (parent, next) = (
+                screen_rect(root.hwnd).unwrap(),
+                screen_rect(child.hwnd).unwrap(),
+            );
+            assert_ne!(root.hwnd, child.hwnd);
+            let overlap = next.right.min(parent.right) - next.left.max(parent.left);
+            assert!(overlap < 25);
+            session.finish(None, app);
+            app.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                cx.update(|app| {
+                    let _ = result.send(
+                        session.levels.borrow().is_empty()
+                            && cancelled.try_recv()
+                                == Err(std::sync::mpsc::TryRecvError::Disconnected),
+                    );
+                    app.quit();
+                });
+            })
+            .detach();
+        });
+    assert_eq!(observed.try_recv(), Ok(true));
 }

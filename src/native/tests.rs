@@ -62,6 +62,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.panels.len(), 1);
         let first = app.panels[0].hwnd;
         assert!(glass::has_frame(first), "first frame submitted before returning to the pump");
+        assert!(window::scene(first).unwrap().tabs[0].image.is_none());
         let source = directory.join("test-file.txt");
         fs::write(&source, "a file in the test profile").unwrap();
         app.handle(Event::Drop(first, None, vec![source.clone(), source.clone()]))
@@ -134,17 +135,29 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.tick_panels(now, 0.2, p, second, false);
         assert_eq!(app.panels[1].shown, collapsed);
         let now = now + Duration::from_millis(150);
-        app.tick_panels(now, 0.2, p, second, false);
+        app.tick_panels(now, 0.10, p, second, false);
+        assert!((collapsed.height..expanded.height).contains(&app.panels[1].shown.height));
+        app.tick_panels(now + Duration::from_millis(190), 0.19, p, second, false);
         assert_eq!(app.panels[1].shown, expanded);
         assert_eq!(view::client(second).height, expanded.height);
-        app.tick_panels(now, 0.2, p, HWND::default(), false);
+        let now = now + Duration::from_millis(200);
+        app.tick_panels(now, 0.05, p, HWND::default(), false);
         app.tick_panels(
             now + Duration::from_millis(250),
-            0.2,
+            0.25,
             p,
             HWND::default(),
             false,
         );
+        assert_eq!(app.panels[1].shown, collapsed);
+
+        app.action(second, Action::Roll).unwrap();
+        let now = now + Duration::from_millis(500);
+        app.tick_panels(now, 0.29, p, HWND::default(), false);
+        assert_eq!(app.panels[1].shown, expanded);
+        assert!(system::load(&file).unwrap().zones[1].dock_open);
+        app.action(second, Action::Roll).unwrap();
+        app.tick_panels(now + Duration::from_millis(250), 0.25, p, HWND::default(), false);
         assert_eq!(app.panels[1].shown, collapsed);
 
         let target = app.panels[1].id.clone();
@@ -224,6 +237,27 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
 
         let keep = app.panels.iter().find(|panel| panel.id == portal_id).unwrap().hwnd;
         let hide = app.panels.iter().find(|panel| panel.id == target).unwrap().hwnd;
+        app.action(keep, Action::Rename).unwrap();
+        let popup = app.editor.as_ref().unwrap().popup;
+        // SAFETY: The popup owns exactly one live EDIT control on this test thread.
+        unsafe {
+            let edit = GetWindow(popup, GW_CHILD).unwrap();
+            let value = system::wide("Renamed inline");
+            SetWindowTextW(edit, PCWSTR(value.as_ptr())).unwrap();
+        }
+        app.handle(Event::FinishName(popup, true)).unwrap();
+        assert_eq!(system::load(&file).unwrap().zone(&portal_id).unwrap().title, "Renamed inline");
+
+        let panel = app.panels.iter().find(|panel| panel.hwnd == keep).unwrap();
+        let full = panel.full;
+        let start = POINT { x: full.right() - 3, y: full.bottom() - 3 };
+        app.drag = Some(Drag { hwnd: keep, start, base: full, resize: true, tab: None, moved: false });
+        app.drag_to(POINT { x: start.x + 82, y: start.y + 38 });
+        assert!(view::client(keep).width > full.width);
+        assert_eq!(system::load(&file).unwrap().zone(&portal_id).unwrap().bounds, full);
+        app.finish_drag(start, false).unwrap();
+        assert_eq!(view::client(keep).width, full.width);
+
         app.action(keep, Action::KeepVisible).unwrap();
         app.set_hidden(true);
         // SAFETY: Both handles belong to live windows on this private desktop.
@@ -242,6 +276,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         fs::remove_file(preview).unwrap();
         fs::remove_dir(nested).unwrap();
         fs::remove_dir(directory).unwrap();
+        interface::test_cascade();
     })
     .join();
     // SAFETY: The thread has exited and closed its windows, and this handle is owned by the test.

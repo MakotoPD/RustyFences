@@ -14,7 +14,6 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -58,6 +57,7 @@ pub enum Event {
     Zoom(HWND, i16),
     Key(HWND, Key),
     Cancel(HWND),
+    FinishName(HWND, bool),
     Drop(HWND, Option<String>, Vec<PathBuf>),
     Refresh,
     GlassPaintFailed(HWND),
@@ -72,6 +72,7 @@ pub enum Key {
     Back,
     Forward,
     Up,
+    Rename,
 }
 
 thread_local! {
@@ -85,16 +86,40 @@ pub fn scene(hwnd: HWND) -> Option<Rc<Scene>> {
     SCENES.with_borrow(|scenes| scenes.get(&(hwnd.0 as isize)).cloned())
 }
 
+pub fn show_scene(hwnd: HWND, scene: Scene) {
+    let scene = Rc::new(scene);
+    let previous = SCENES.with_borrow_mut(|scenes| scenes.insert(hwnd.0 as isize, scene.clone()));
+    let title = &scene.tabs[scene.active].title;
+    if previous.is_none_or(|old| &old.tabs[old.active].title != title) {
+        let title = wide(title);
+        // SAFETY: The fence is owned by this thread, and the title is null-terminated.
+        unsafe {
+            let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+        }
+    }
+    repaint(hwnd);
+}
+
 fn queue(event: Event) {
     EVENTS.with_borrow_mut(|events| {
         if matches!((&event, events.back()), (Event::Tick, Some(Event::Tick))) {
             return;
+        }
+        if let Event::Move(hwnd, _) = &event
+            && matches!(events.back(), Some(Event::Move(previous, _)) if previous == hwnd)
+        {
+            events.pop_back();
         }
         events.push_back(event);
     });
 }
 pub fn next() -> Option<Event> {
     EVENTS.with_borrow_mut(VecDeque::pop_front)
+}
+
+pub fn finish_name(popup: HWND, commit: bool) {
+    queue(Event::FinishName(popup, commit));
+    wake(popup);
 }
 
 fn wake(hwnd: HWND) {
@@ -279,6 +304,25 @@ unsafe extern "system" fn surface_proc(
         }),
         WM_ERASEBKGND => return LRESULT(1),
         WM_NCCALCSIZE => return LRESULT(0),
+        WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 => {
+            if let Some(scene) = scene(hwnd) {
+                let point = local(hwnd, cursor());
+                if matches!(
+                    scene.hit(view::client(hwnd), point.x, point.y),
+                    view::Hit::Resize
+                ) {
+                    // SAFETY: IDC_SIZENWSE names a shared system cursor, owned by Windows.
+                    unsafe {
+                        if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
+                            SetCursor(Some(cursor));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            // SAFETY: Defer all other cursor hit targets to the registered class cursor.
+            return unsafe { DefWindowProcW(hwnd, message, wp, lp) };
+        }
         WM_MOUSEACTIVATE
             if SCENES.with_borrow(|scenes| scenes.contains_key(&(hwnd.0 as isize))) =>
         {
@@ -311,10 +355,12 @@ unsafe extern "system" fn surface_proc(
                 (VK_Z, true, _) => Some(if held(VK_SHIFT) { Key::Redo } else { Key::Undo }),
                 (VK_Y, true, _) => Some(Key::Redo),
                 (VK_F, true, _) => Some(Key::Filter),
+                (VK_F2, false, false) => Some(Key::Rename),
                 (VK_TAB, true, _) => Some(Key::Cycle(held(VK_SHIFT))),
                 (VK_LEFT, _, true) => Some(Key::Back),
                 (VK_RIGHT, _, true) => Some(Key::Forward),
                 (VK_UP, _, true) => Some(Key::Up),
+                (VK_BACK, false, false) => Some(Key::Up),
                 _ => None,
             };
             if let Some(key) = key {
@@ -356,7 +402,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
         let instance = GetModuleHandleW(None)?;
         let icon = application_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))?;
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 4] = [
+        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 5] = [
             (
                 PCWSTR(control.as_ptr()),
                 Some(control_proc),
@@ -366,6 +412,12 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
             (FENCE, Some(surface_proc), CS_DBLCLKS, IDC_ARROW),
             (DRAW, Some(surface_proc), WNDCLASS_STYLES(0), IDC_CROSS),
             (GLASS, Some(backdrop_proc), WNDCLASS_STYLES(0), IDC_ARROW),
+            (
+                super::rename::CLASS,
+                Some(super::rename::popup_proc),
+                WNDCLASS_STYLES(0),
+                IDC_IBEAM,
+            ),
         ];
         for (name, procedure, style, pointer) in classes {
             if RegisterClassW(&WNDCLASSW {
@@ -660,93 +712,4 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         }
         Ok(())
     }
-}
-
-pub fn rename(owner: HWND, current: &str) -> Option<String> {
-    const DWLP_USER: WINDOW_LONG_PTR_INDEX =
-        WINDOW_LONG_PTR_INDEX((size_of::<LRESULT>() + size_of::<DLGPROC>()) as i32);
-    fn string(buffer: &mut Vec<u16>, value: &str) {
-        buffer.extend(wide(value));
-    }
-    let mut template = vec![0x00c0, 0x80c8, 0, 0, 3, 0, 0, 212, 52, 0, 0];
-    string(&mut template, "Rename fence");
-    template.push(9);
-    string(&mut template, "Segoe UI");
-    for (style, x, y, width, id, class, label) in [
-        (0x5081_0080u32, 7, 7, 198, 100, 0x81, ""),
-        (0x5001_0001, 98, 29, 51, 1, 0x80, "OK"),
-        (0x5001_0000, 154, 29, 51, 2, 0x80, "Cancel"),
-    ] {
-        if template.len() % 2 != 0 {
-            template.push(0);
-        }
-        template.extend([
-            style as u16,
-            (style >> 16) as u16,
-            0,
-            0,
-            x,
-            y,
-            width,
-            14,
-            id,
-            0xffff,
-            class,
-        ]);
-        string(&mut template, label);
-        template.push(0);
-    }
-    // Vec<u32> guarantees the DWORD alignment required by DialogBoxIndirectParamW.
-    let aligned: Vec<u32> = template
-        .chunks(2)
-        .map(|w| w[0] as u32 | ((w.get(1).copied().unwrap_or(0) as u32) << 16))
-        .collect();
-    let mut value = current.to_owned();
-
-    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-        // SAFETY: This synchronous dialog retains the pointer to its caller's String only
-        // until EndDialog; all string buffers used by the controls are valid UTF-16.
-        unsafe {
-            match msg {
-                WM_INITDIALOG => {
-                    SetWindowLongPtrW(hwnd, DWLP_USER, lp.0);
-                    let value = &*(lp.0 as *const String);
-                    let text = wide(value);
-                    let _ = SetDlgItemTextW(hwnd, 100, PCWSTR(text.as_ptr()));
-                    if let Ok(edit) = GetDlgItem(Some(hwnd), 100) {
-                        let _ = SetFocus(Some(edit));
-                        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-                    }
-                    0
-                }
-                WM_COMMAND if wp.0 as u16 == 1 => {
-                    let mut text = [0u16; 256];
-                    let len = GetDlgItemTextW(hwnd, 100, &mut text) as usize;
-                    let name = String::from_utf16_lossy(&text[..len]);
-                    if !name.trim().is_empty() {
-                        let value = &mut *(GetWindowLongPtrW(hwnd, DWLP_USER) as *mut String);
-                        *value = name.trim().to_owned();
-                        let _ = EndDialog(hwnd, 1);
-                    }
-                    1
-                }
-                WM_CLOSE | WM_COMMAND if msg == WM_CLOSE || wp.0 as u16 == 2 => {
-                    let _ = EndDialog(hwnd, 0);
-                    1
-                }
-                _ => 0,
-            }
-        }
-    }
-    // SAFETY: The aligned Win32 template and writable result stay alive throughout the modal call.
-    let result = unsafe {
-        DialogBoxIndirectParamW(
-            Some(GetModuleHandleW(None).ok()?.into()),
-            aligned.as_ptr().cast(),
-            Some(owner),
-            Some(proc),
-            LPARAM((&raw mut value) as isize),
-        )
-    };
-    (result == 1).then_some(value)
 }

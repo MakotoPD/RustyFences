@@ -3,6 +3,9 @@ mod menu;
 mod settings;
 mod surface;
 
+#[cfg(test)]
+pub(crate) use menu::test_cascade;
+
 use super::system::Look;
 use gpui::{App, QuitMode};
 use rustyfences::layout::Appearance;

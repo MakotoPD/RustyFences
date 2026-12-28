@@ -41,3 +41,4 @@
 | Portal navigation, smart fences, automatic rules | `crates/app/src/app/portals.rs`, `crates/core/src/smart.rs`, `crates/core/src/rules.rs` |
 | Docking and desktop overlays | `crates/app/src/fence_window/snap.rs`, `crates/app/src/peek.rs`, `crates/app/src/desktop_peek.rs` |
 | Search, undo, and virtual desktops | `crates/app/src/peek_search.rs`, `crates/app/src/app/undo.rs`, `crates/core/src/vdesk.rs`, `crates/platform/src/wallpaper.rs` |
+| Title editing, live resize, and menus | `crates/app/src/rename.rs`, `crates/app/src/fence_window/handler/nc.rs`, `crates/app/src/app/menus.rs` |

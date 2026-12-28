@@ -53,7 +53,24 @@ enum Choice {
     Motion,
     Names,
     QuickHide,
+    SnapEdges,
+    SnapFences,
+    SnapCenter,
+    SnapCells,
+    SnapDistance,
+    SnapGap,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Appearance,
+    Glass,
+    Snapping,
+}
+
+const ON_OFF: [(bool, &str); 2] = [(false, "Off"), (true, "On")];
+const SNAP_DISTANCES: [(u32, &str); 4] = [(8, "8 px"), (12, "12 px"), (18, "18 px"), (28, "28 px")];
+const SNAP_GAPS: [(u32, &str); 4] = [(0, "0 px"), (4, "4 px"), (8, "8 px"), (16, "16 px")];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
@@ -126,7 +143,7 @@ pub fn show(
                 draft,
                 available,
                 reply,
-                glass_page: false,
+                page: Page::Appearance,
                 expanded: None,
                 glass,
                 fallback,
@@ -143,7 +160,7 @@ struct SettingsView {
     draft: Appearance,
     available: bool,
     reply: Sender<Appearance>,
-    glass_page: bool,
+    page: Page,
     expanded: Option<Choice>,
     glass: Option<surface::Glass>,
     fallback: WindowBackgroundAppearance,
@@ -173,6 +190,7 @@ impl SettingsView {
             title_opacity: self.draft.title_opacity,
             hide_file_names: self.draft.hide_file_names,
             desktop_double_click: self.draft.desktop_double_click,
+            snapping: self.draft.snapping,
             ..Appearance::default()
         };
         self.expanded = None;
@@ -193,10 +211,13 @@ impl SettingsView {
             Choice::Items => names(&DENSITY, self.draft.compact_items),
             Choice::Motion => names(&MOTION, self.draft.animations),
             Choice::Names => names(&NAMES, self.draft.hide_file_names),
-            Choice::QuickHide => names(
-                &[(false, "Off"), (true, "On")],
-                self.draft.desktop_double_click,
-            ),
+            Choice::QuickHide => names(&ON_OFF, self.draft.desktop_double_click),
+            Choice::SnapEdges => names(&ON_OFF, self.draft.snapping.monitor_edges),
+            Choice::SnapFences => names(&ON_OFF, self.draft.snapping.other_fences),
+            Choice::SnapCenter => names(&ON_OFF, self.draft.snapping.center_lines),
+            Choice::SnapCells => names(&ON_OFF, self.draft.snapping.resize_cells),
+            Choice::SnapDistance => names(&SNAP_DISTANCES, self.draft.snapping.distance),
+            Choice::SnapGap => names(&SNAP_GAPS, self.draft.snapping.gap),
         }
     }
 
@@ -209,6 +230,12 @@ impl SettingsView {
             Choice::Motion => self.draft.animations = MOTION[index].0,
             Choice::Names => self.draft.hide_file_names = NAMES[index].0,
             Choice::QuickHide => self.draft.desktop_double_click = index == 1,
+            Choice::SnapEdges => self.draft.snapping.monitor_edges = index == 1,
+            Choice::SnapFences => self.draft.snapping.other_fences = index == 1,
+            Choice::SnapCenter => self.draft.snapping.center_lines = index == 1,
+            Choice::SnapCells => self.draft.snapping.resize_cells = index == 1,
+            Choice::SnapDistance => self.draft.snapping.distance = SNAP_DISTANCES[index].0,
+            Choice::SnapGap => self.draft.snapping.gap = SNAP_GAPS[index].0,
         }
         self.expanded = None;
         self.update_look(window, cx);
@@ -506,20 +533,21 @@ impl Render for SettingsView {
             .gap_2()
             .children(
                 [
-                    (false, I::Palette, "Appearance"),
-                    (true, I::Sparkles, "Liquid Glass"),
+                    (Page::Appearance, I::Palette, "Appearance"),
+                    (Page::Glass, I::Sparkles, "Liquid Glass"),
+                    (Page::Snapping, I::LayoutGrid, "Snapping"),
                 ]
                 .into_iter()
-                .map(|(glass, glyph, label)| {
+                .map(|(page, glyph, label)| {
                     h_flex()
-                        .id(("page", usize::from(glass)))
+                        .id(("page", page as usize))
                         .role(Role::Button)
                         .rounded(radius::SMALL)
                         .px_3()
                         .py_2()
                         .gap_2()
                         .cursor_pointer()
-                        .bg(if self.glass_page == glass {
+                        .bg(if self.page == page {
                             p.pressed
                         } else {
                             transparent_black()
@@ -528,14 +556,16 @@ impl Render for SettingsView {
                         .child(Icon::new(glyph).size(icon::MD))
                         .child(typography::BODY.apply(div()).child(label))
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.glass_page = glass;
+                            view.page = page;
                             view.expanded = None;
                             view.scroll.set_offset(Point::default());
                             cx.notify();
                         }))
                 }),
             );
-        let status = if self.glass_page {
+        let status = if self.page == Page::Snapping {
+            "Hold Alt while dragging to bypass snapping"
+        } else if self.page == Page::Glass {
             if self.draft.glass.is_none() {
                 "Following RustyFiles glass values where available"
             } else {
@@ -546,7 +576,15 @@ impl Render for SettingsView {
         } else {
             "This profile has not published a RustyFiles appearance"
         };
-        let reset = if self.glass_page {
+        let reset = if self.page == Page::Snapping {
+            button("reset-snapping", "Reset snapping", p, false).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.draft.snapping = Default::default();
+                    view.expanded = None;
+                    cx.notify();
+                },
+            ))
+        } else if self.page == Page::Glass {
             button("follow", "Follow RustyFiles values", p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.draft.glass = None;
@@ -557,7 +595,23 @@ impl Render for SettingsView {
             button("follow", "Use RustyFiles appearance", p, false)
                 .on_click(cx.listener(|view, _, w, cx| view.follow(w, cx)))
         };
-        let cards = if self.glass_page {
+        let cards = if self.page == Page::Snapping {
+            [
+                (Choice::SnapEdges, I::Monitor, "Monitor edges"),
+                (Choice::SnapFences, I::Layers, "Neighboring fences"),
+                (Choice::SnapCenter, I::LayoutGrid, "Monitor center lines"),
+                (
+                    Choice::SnapCells,
+                    I::LayoutGrid,
+                    "Resize to whole rows and columns",
+                ),
+                (Choice::SnapDistance, I::Monitor, "Snap distance"),
+                (Choice::SnapGap, I::Layers, "Gap between fences"),
+            ]
+            .into_iter()
+            .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
+            .collect()
+        } else if self.page == Page::Glass {
             self.glass_cards(&look, p, cx)
         } else {
             let accent = button(
@@ -639,10 +693,10 @@ impl Render for SettingsView {
             .track_scroll(&self.scroll)
             .p_4()
             .gap_2()
-            .child(typography::TITLE.apply(div()).child(if self.glass_page {
-                "Liquid Glass"
-            } else {
-                "Appearance"
+            .child(typography::TITLE.apply(div()).child(match self.page {
+                Page::Appearance => "Appearance",
+                Page::Glass => "Liquid Glass",
+                Page::Snapping => "Snapping",
             }))
             .child(
                 typography::BODY

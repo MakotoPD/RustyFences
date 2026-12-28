@@ -59,13 +59,16 @@ pub struct Scene {
     pub show_names: bool,
     pub full: Option<Bounds>,
     pub compact: Option<Edge>,
+    pub title_hot: bool,
+    pub can_pin: bool,
     pub dpi: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Title,
-    Menu,
+    Sort,
+    Roll,
     Tabs,
     Tab(usize),
     Back,
@@ -91,19 +94,20 @@ impl Scene {
     }
 
     pub fn title_color(&self) -> [u8; 3] {
-        mix(
-            self.look.surface(),
-            self.accent(),
-            if self.style.color.is_some() { 58 } else { 12 },
-        )
+        self.body_color()
     }
 
     pub fn title_ink(&self) -> [u8; 3] {
-        contrast(mix(
-            self.body_color(),
+        contrast(self.title_color())
+    }
+
+    fn title_hover_color(&self) -> [u8; 3] {
+        let base = if self.look.dark() { 24 } else { 82 };
+        mix(
             self.title_color(),
-            u16::from(self.title_opacity),
-        ))
+            [255; 3],
+            base * u16::from(self.title_opacity) / 100,
+        )
     }
 
     pub fn vertical_title(&self) -> bool {
@@ -111,7 +115,7 @@ impl Scene {
     }
 
     fn tab_range(&self, width: u32) -> (usize, Vec<(f32, f32)>) {
-        let room = width.saturating_sub(px(82, self.dpi));
+        let room = width.saturating_sub(px(84, self.dpi));
         let count = ((room / px(68, self.dpi)).max(1) as usize).min(self.tabs.len());
         let start = (self.active / count) * count;
         let end = (start + count).min(self.tabs.len());
@@ -122,18 +126,77 @@ impl Scene {
                     .look
                     .text_px(7, self.dpi)
                     .saturating_mul(tab.title.chars().count() as u32);
-                (estimate + px(36, self.dpi)).clamp(px(68, self.dpi), px(156, self.dpi)) as f32
+                let padding = if tab.image.is_some() { 42 } else { 22 };
+                (estimate + px(padding, self.dpi)).clamp(px(54, self.dpi), px(178, self.dpi)) as f32
             })
             .collect();
         (
             start,
             tab_rects(
                 &natural,
-                px(25, self.dpi) as f32,
+                px(10, self.dpi) as f32,
                 px(4, self.dpi) as f32,
                 room as f32,
             ),
         )
+    }
+
+    fn tab_caption(&self, x: u32, pitch: u32, icon: bool) -> Bounds {
+        let p = |n| px(n, self.dpi);
+        let inset = p(if icon { 29 } else { 11 });
+        block(x + inset, 0, pitch.saturating_sub(inset + p(9)), p(HEADER))
+    }
+
+    pub fn title_caption(&self, width: u32) -> Bounds {
+        let p = |n| px(n, self.dpi);
+        let icon = self.tabs[self.active].image.is_some();
+        if self.tabs.len() > 1 && self.compact.is_none() {
+            let (start, slots) = self.tab_range(width);
+            let (x, pitch) = slots[self.active - start];
+            self.tab_caption(x.round() as u32, pitch.round() as u32, icon)
+        } else {
+            let inset = p(if icon { 36 } else { 13 });
+            block(inset, 0, width.saturating_sub(inset + p(76)), p(HEADER))
+        }
+    }
+
+    pub fn active_pill(&self, width: u32) -> Option<Bounds> {
+        if self.tabs.len() < 2 || self.compact.is_some() {
+            return None;
+        }
+        let (start, slots) = self.tab_range(width);
+        let (left, pitch) = slots[self.active - start];
+        let pad = px(5, self.dpi);
+        Some(block(
+            left.round() as u32,
+            pad,
+            pitch.round() as u32,
+            px(HEADER, self.dpi) - pad * 2,
+        ))
+    }
+
+    pub fn title_highlight(&self, width: u32, height: u32) -> Option<Bounds> {
+        (self.title_hot || self.compact.is_some())
+            .then(|| {
+                let pad = px(4, self.dpi);
+                block(
+                    pad,
+                    pad,
+                    width.saturating_sub(pad * 2),
+                    height
+                        .min(if self.vertical_title() {
+                            height
+                        } else {
+                            px(HEADER, self.dpi)
+                        })
+                        .saturating_sub(pad * 2),
+                )
+            })
+            .filter(|bounds| bounds.width > 0 && bounds.height > 0)
+    }
+
+    fn overflow_tabs(&self, width: u32) -> bool {
+        self.tabs.len() > 1 && self.tab_range(width).1.len() < self.tabs.len()
     }
 
     pub fn insertion_slot(&self, width: u32, x: i32) -> usize {
@@ -162,22 +225,32 @@ impl Scene {
         px(height, self.dpi).max(self.look.text_px(14, self.dpi) + px(4, self.dpi))
     }
 
-    fn item_grid(&self, width: u32) -> ItemGrid {
-        let p = |d| px(d, self.dpi);
-        let icon = self
-            .style
+    fn grid_pitch(&self, icon: u32) -> u32 {
+        px(
+            (icon + 23).max(if self.look.compact_items { 75 } else { 89 }),
+            self.dpi,
+        )
+    }
+
+    fn icon_size(&self) -> u32 {
+        self.style
             .icon_size
             .map(u32::from)
             .unwrap_or(if self.look.compact_items { 40 } else { 48 })
-            .clamp(24, 96);
+            .clamp(24, 96)
+    }
+
+    fn item_grid(&self, width: u32) -> ItemGrid {
+        let p = |d| px(d, self.dpi);
+        let icon = self.icon_size();
         match self.style.item_view {
             ItemView::Grid => ItemGrid::new(
                 width,
                 p(9),
-                p((icon + 23).max(if self.look.compact_items { 75 } else { 89 })),
+                self.grid_pitch(icon),
                 if self.show_names {
                     p(if self.look.compact_items { 63 } else { 74 })
-                        .max(p(icon + 10) + self.look.text_px(16, self.dpi))
+                        .max(p(icon + 10) + self.look.text_px(17, self.dpi) * 2)
                 } else {
                     p(icon + 10)
                 },
@@ -188,12 +261,41 @@ impl Scene {
         }
     }
 
+    pub fn snap_to_cells(&self, mut bounds: Bounds) -> Bounds {
+        if self.widget.is_some() {
+            return bounds;
+        }
+        let grid = self.item_grid(bounds.width);
+        let round = |value: u32, fixed: u32, pitch: u32| {
+            let steps = ((value.saturating_sub(fixed) + pitch / 2) / pitch).max(1);
+            fixed + steps * pitch
+        };
+        if self.style.item_view == ItemView::Grid {
+            bounds.width = round(
+                bounds.width,
+                grid.inset * 2,
+                self.grid_pitch(self.icon_size()),
+            );
+        }
+        bounds.height = round(
+            bounds.height,
+            self.item_top() + px(4, self.dpi),
+            grid.height,
+        );
+        bounds
+    }
+
     pub fn hit(&self, b: Bounds, x: i32, y: i32) -> Hit {
         if x < 0 || y < 0 {
             return Hit::Body;
         }
         let (x, y) = (x as u32, y as u32);
         if self.compact.is_some() {
+            if self.vertical_title() && y >= b.height.saturating_sub(px(26, self.dpi))
+                || !self.vertical_title() && x >= b.width.saturating_sub(px(34, self.dpi))
+            {
+                return Hit::Roll;
+            }
             return Hit::Title;
         }
         let grip = px(16, self.dpi);
@@ -201,13 +303,18 @@ impl Scene {
             return Hit::Resize;
         }
         if y < px(HEADER, self.dpi) {
-            if x >= b.width.saturating_sub(px(32, self.dpi)) {
-                return Hit::Menu;
-            }
-            if self.tabs.len() > 1 {
-                if x >= b.width.saturating_sub(px(57, self.dpi)) {
+            if self.title_hot {
+                if x >= b.width.saturating_sub(px(32, self.dpi)) {
+                    return Hit::Roll;
+                }
+                if self.widget.is_none() && x >= b.width.saturating_sub(px(57, self.dpi)) {
+                    return Hit::Sort;
+                }
+                if self.overflow_tabs(b.width) && x >= b.width.saturating_sub(px(81, self.dpi)) {
                     return Hit::Tabs;
                 }
+            }
+            if self.tabs.len() > 1 {
                 let (start, rects) = self.tab_range(b.width);
                 if let Some(i) = rects
                     .iter()
@@ -234,7 +341,7 @@ impl Scene {
         }
         let grid = self.item_grid(b.width);
         if let Some(index) = grid.at(x, y, self.item_top()) {
-            let item = self.scroll * grid.columns as usize + index;
+            let item = self.scroll.min(self.max_scroll(b)) * grid.columns as usize + index;
             if item < self.paths.len() {
                 return Hit::Item(item);
             }
@@ -324,6 +431,27 @@ pub fn fill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
     }
 }
 
+fn fill_pill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
+    // SAFETY: The brush and region belong to this paint call and are deleted after use.
+    unsafe {
+        let brush = CreateSolidBrush(color(rgb));
+        let diameter = area.height.min(area.width) as i32;
+        let region = CreateRoundRectRgn(
+            area.x,
+            area.y,
+            area.right(),
+            area.bottom(),
+            diameter,
+            diameter,
+        );
+        if !region.is_invalid() && !brush.is_invalid() {
+            let _ = FillRgn(dc, region, brush);
+        }
+        let _ = DeleteObject(region.into());
+        let _ = DeleteObject(brush.into());
+    }
+}
+
 struct Text<'a> {
     dc: HDC,
     look: &'a Look,
@@ -358,11 +486,27 @@ impl Text<'_> {
         });
     }
 
-    fn vertical(&self, area: Bounds, value: &str, rgb: [u8; 3]) {
+    fn file_name(&self, area: Bounds, value: &str, rgb: [u8; 3]) {
+        self.with_font(rgb, false, 0, || {
+            let mut r = rect(area);
+            let mut text: Vec<u16> = value.encode_utf16().collect();
+            // SAFETY: DrawTextW uses this writable rectangle and length-bounded text.
+            unsafe {
+                DrawTextW(
+                    self.dc,
+                    &mut text,
+                    &mut r,
+                    DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        });
+    }
+
+    fn vertical(&self, area: Bounds, value: &str, rgb: [u8; 3], has_icon: bool) {
         self.with_font(rgb, true, 2700, || {
             let content: Vec<_> = value
                 .chars()
-                .take((area.height / px(8, self.dpi)).saturating_sub(2) as usize)
+                .take((area.height.saturating_sub(px(68, self.dpi)) / px(8, self.dpi)) as usize)
                 .collect::<String>()
                 .encode_utf16()
                 .collect();
@@ -371,7 +515,7 @@ impl Text<'_> {
                 let _ = TextOutW(
                     self.dc,
                     area.width as i32 - px(8, self.dpi) as i32,
-                    px(31, self.dpi) as i32,
+                    px(if has_icon { 31 } else { 12 }, self.dpi) as i32,
                     &content,
                 );
             }
@@ -441,18 +585,19 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     let selected = &scene.tabs[scene.active];
     let accent = scene.accent();
     let body = scene.body_color();
-    let (header, ink, rail) = if scene.layered {
+    let (header, ink) = if scene.layered {
         // Render a grayscale coverage mask so title text and icons retain their own opacity.
-        ([0, 0, 0], [255, 255, 255], [255, 255, 255])
+        ([0, 0, 0], [255, 255, 255])
     } else {
-        (
-            mix(body, scene.title_color(), u16::from(scene.title_opacity)),
-            scene.title_ink(),
-            accent,
-        )
+        (scene.title_color(), scene.title_ink())
     };
     if scene.vertical_title() {
         fill(dc, b, header);
+        if !scene.layered
+            && let Some(highlight) = scene.title_highlight(b.width, b.height)
+        {
+            fill_pill(dc, highlight, scene.title_hover_color());
+        }
         if let Some(path) = &selected.image {
             images.add(
                 block(p(9), p(8), p(18), p(18)),
@@ -460,12 +605,35 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 selected.custom_picture,
             );
         }
-        text.vertical(b, &selected.title, ink);
+        text.vertical(b, &selected.title, ink, selected.image.is_some());
+        text.draw_aligned(
+            block(0, b.height.saturating_sub(p(47)), b.width, p(18)),
+            &scene.paths.len().to_string(),
+            ink,
+            false,
+            DT_CENTER,
+        );
+        text.draw_aligned(
+            block(0, b.height.saturating_sub(p(26)), b.width, p(22)),
+            if scene.compact == Some(Edge::Left) {
+                "›"
+            } else {
+                "‹"
+            },
+            ink,
+            false,
+            DT_CENTER,
+        );
         return images;
     }
     let heading = p(HEADER).min(b.height);
     fill(dc, b, if scene.backdrop { GLASS_KEY } else { body });
     fill(dc, block(0, 0, b.width, heading), header);
+    if !scene.layered
+        && let Some(highlight) = scene.title_highlight(b.width, heading)
+    {
+        fill_pill(dc, highlight, scene.title_hover_color());
+    }
     if scene.tabs.len() == 1 || scene.compact.is_some() {
         if let Some(path) = &selected.image {
             images.add(
@@ -474,14 +642,16 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 selected.custom_picture,
             );
         }
-        text.draw(
-            block(p(36), 0, b.width.saturating_sub(p(69)), heading),
-            &selected.title,
-            ink,
-            true,
-        );
+        text.draw(scene.title_caption(b.width), &selected.title, ink, true);
     }
     if scene.compact.is_some() {
+        text.draw_aligned(
+            block(b.width.saturating_sub(p(68)), 0, p(34), heading),
+            &scene.paths.len().to_string(),
+            ink,
+            false,
+            DT_CENTER,
+        );
         text.draw_aligned(
             block(b.width.saturating_sub(p(27)), 0, p(21), heading),
             "⌄",
@@ -491,52 +661,61 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
         return images;
     }
-    text.draw(
-        block(b.width.saturating_sub(p(27)), 0, p(24), heading),
-        "⋯",
-        ink,
-        true,
-    );
+    if scene.title_hot {
+        text.draw_aligned(
+            block(b.width.saturating_sub(p(32)), 0, p(24), heading),
+            if scene.can_pin { "⌄" } else { "⌃" },
+            ink,
+            true,
+            DT_CENTER,
+        );
+        if scene.widget.is_none() {
+            let left = b.width.saturating_sub(p(51));
+            let top = heading.saturating_sub(p(9)) / 2;
+            for row in [0, 4, 8] {
+                fill(dc, block(left, top + p(row), p(2), p(1).max(1)), ink);
+                fill(dc, block(left + p(4), top + p(row), p(8), p(1).max(1)), ink);
+            }
+        }
+        if scene.overflow_tabs(b.width) {
+            text.draw_aligned(
+                block(b.width.saturating_sub(p(81)), 0, p(24), heading),
+                "⋯",
+                ink,
+                false,
+                DT_CENTER,
+            );
+        }
+    }
 
     if scene.tabs.len() > 1 {
         let (start, slots) = scene.tab_range(b.width);
-        text.draw_aligned(block(p(4), 0, p(17), heading), "⠿", ink, false, DT_CENTER);
+        if !scene.layered
+            && let Some(pill) = scene.active_pill(b.width)
+        {
+            fill_pill(
+                dc,
+                pill,
+                mix(header, [255; 3], if scene.look.dark() { 19 } else { 70 }),
+            );
+        }
         for (index, (left, width)) in slots.into_iter().enumerate() {
             let tab = &scene.tabs[start + index];
             let (x, pitch) = (left.round() as u32, width.round() as u32);
-            if start + index == scene.active {
-                fill(
-                    dc,
-                    block(
-                        x + p(4),
-                        heading.saturating_sub(p(3)),
-                        pitch.saturating_sub(p(8)),
-                        p(2),
-                    ),
-                    rail,
-                );
-            }
             if let Some(path) = &tab.image {
                 images.add(
-                    block(x + p(4), heading.saturating_sub(p(16)) / 2, p(16), p(16)),
+                    block(x + p(9), heading.saturating_sub(p(16)) / 2, p(16), p(16)),
                     path,
                     tab.custom_picture,
                 );
             }
             text.draw(
-                block(x + p(23), 0, pitch.saturating_sub(p(25)), heading),
+                scene.tab_caption(x, pitch, tab.image.is_some()),
                 &tab.title,
                 ink,
                 start + index == scene.active,
             );
         }
-        text.draw_aligned(
-            block(b.width.saturating_sub(p(57)), 0, p(25), heading),
-            "⌄",
-            ink,
-            true,
-            DT_CENTER,
-        );
     }
 
     if let Some(portal) = &scene.portal {
@@ -658,7 +837,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
     } else {
         let grid = scene.item_grid(b.width);
-        let start = scene.scroll * grid.columns as usize;
+        let start = scene.scroll.min(scene.max_scroll(b)) * grid.columns as usize;
         for (index, path) in scene.paths.iter().skip(start).enumerate() {
             let tile = grid.cell(index, scene.item_top());
             if tile.y >= b.height as i32 {
@@ -690,10 +869,10 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     x + p(3),
                     y + size + p(7),
                     tile.width.saturating_sub(p(6)),
-                    scene.look.text_px(16, scene.dpi),
+                    scene.look.text_px(17, scene.dpi) * 2,
                 );
                 if scene.show_names {
-                    labels.draw_aligned(name, &label, label_color, false, DT_CENTER);
+                    labels.file_name(name, &label, label_color);
                 }
             } else {
                 if scene.backdrop || index % 2 == 1 {
@@ -749,21 +928,6 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             }
         }
     }
-    if !scene.locked && b.width >= p(13) && b.height >= p(13) {
-        for offset in [4, 8] {
-            let size = p(offset);
-            fill(
-                dc,
-                block(b.width - size - p(3), b.height - p(4), size, p(1)),
-                scene.look.muted(),
-            );
-        }
-    }
-    fill(
-        dc,
-        block(0, b.height - 1, b.width, 1),
-        mix(body, scene.look.border(), 30),
-    );
     images
 }
 

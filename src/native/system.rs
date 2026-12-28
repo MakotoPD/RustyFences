@@ -614,9 +614,6 @@ impl Look {
                 [0, 103, 192]
             })
     }
-    pub fn border(&self) -> [u8; 3] {
-        hex_rgb(&self.colors.border).unwrap_or(self.muted())
-    }
     pub fn material(&self, choice: Material) -> Material {
         match choice {
             Material::Host => match self.material.as_str() {
