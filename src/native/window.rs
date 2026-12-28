@@ -77,7 +77,7 @@ pub enum Key {
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
-    pub static SCENES: RefCell<HashMap<isize, Rc<Scene>>> = RefCell::new(HashMap::new());
+    static SCENES: RefCell<HashMap<isize, Rc<Scene>>> = RefCell::new(HashMap::new());
     pub static DRAW_BOX: Cell<Option<Bounds>> = const { Cell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
 }

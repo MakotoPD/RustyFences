@@ -3,6 +3,84 @@ use std::path::Path;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 
 impl App {
+    pub(super) fn request_frame(&mut self) {
+        if !self.frame_pending
+            && let Some(clock) = &self.frame_clock
+        {
+            self.frame_pending = true;
+            clock.request();
+        }
+    }
+
+    pub(super) fn scroll_wheel(&mut self, hwnd: HWND, delta: i16) {
+        if let Some(index) = self.index(hwnd)
+            && let Some(scene) = window::scene(hwnd).filter(|scene| scene.compact.is_none())
+        {
+            let bounds = self.panels[index].full;
+            let max = scene.max_scroll(bounds);
+            if max == 0 || delta == 0 {
+                return;
+            }
+            let animate = self.look.animations();
+            let id = &scene.tabs[scene.active].id;
+            self.scroll.entry(id.clone()).or_default().by(
+                scene.wheel_distance(bounds, delta),
+                max,
+                animate,
+            );
+            if self.update_scroll(index, 0., true, animate) {
+                self.request_frame();
+            }
+        }
+    }
+
+    pub(super) fn drag_scrollbar(&mut self, hwnd: HWND, y: i32) {
+        let Some(drag) = &mut self.scroll_drag else {
+            return;
+        };
+        if drag.hwnd != hwnd || drag.last_y == Some(y) {
+            return;
+        }
+        drag.last_y = Some(y);
+        let grab = drag.grab;
+        if let Some(index) = self.index(hwnd)
+            && let Some(scene) = window::scene(hwnd)
+            && let Some(bar) = scene.scrollbar(view::client(hwnd))
+        {
+            let id = &scene.tabs[scene.active].id;
+            self.scroll
+                .entry(id.clone())
+                .or_default()
+                .jump(bar.offset_at(y - grab), bar.limit);
+            self.update_scroll(index, 0., true, false);
+        }
+    }
+
+    pub(super) fn update_scroll(
+        &mut self,
+        index: usize,
+        time: f32,
+        hovered: bool,
+        animate: bool,
+    ) -> bool {
+        let panel = &self.panels[index];
+        let Some(scene) = window::scene(panel.hwnd) else {
+            return false;
+        };
+        let max = scene.max_scroll(panel.full);
+        let visible = hovered && panel.progress == 1. && max > 0;
+        let id = &scene.tabs[scene.active].id;
+        let (offset, advancing) = self.scroll.get_mut(id).map_or((0, false), |scroll| {
+            let advancing = scroll.advance(time.min(0.05), max, animate);
+            (scroll.pixels(), advancing)
+        });
+        let next = ScrollFrame { offset, visible };
+        if scene.scroll.replace(next) != next {
+            window::repaint(panel.hwnd);
+        }
+        advancing
+    }
+
     pub(super) fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
         // SAFETY: These windows belong to the fence UI thread. Hide their backdrop together

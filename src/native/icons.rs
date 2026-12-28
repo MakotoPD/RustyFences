@@ -383,30 +383,74 @@ fn premultiply_if_straight(bgra: &mut [u8]) {
 }
 
 #[derive(Default)]
-pub struct Layer(Vec<(i32, i32, Rc<Image>)>);
+pub struct Layer {
+    images: Vec<PaintImage>,
+    clip: Option<Bounds>,
+}
+
+struct PaintImage {
+    image: Rc<Image>,
+    bounds: Bounds,
+    source_x: i32,
+    source_y: i32,
+}
 
 impl Layer {
+    pub fn clip_to(&mut self, bounds: Bounds) {
+        self.clip = Some(bounds);
+    }
+
     pub fn add(&mut self, area: Bounds, path: &Path, picture: bool) {
         if let Some(image) = image(path, area.width.min(area.height), picture) {
             let x = area.x + (area.width - image.width) as i32 / 2;
             let y = area.y + (area.height - image.height) as i32 / 2;
-            self.0.push((x, y, image));
+            let mut bounds = Bounds {
+                x,
+                y,
+                width: image.width,
+                height: image.height,
+            };
+            if let Some(clip) = self.clip {
+                let right = bounds.right().min(clip.right());
+                let bottom = bounds.bottom().min(clip.bottom());
+                bounds.x = x.max(clip.x);
+                bounds.y = y.max(clip.y);
+                if bounds.x >= right || bounds.y >= bottom {
+                    return;
+                }
+                bounds.width = (right - bounds.x) as u32;
+                bounds.height = (bottom - bounds.y) as u32;
+            }
+            self.images.push(PaintImage {
+                image,
+                bounds,
+                source_x: bounds.x - x,
+                source_y: bounds.y - y,
+            });
         }
     }
 
     pub fn blend(self, canvas: &mut [u32], width: usize, height: usize) {
-        for (x, y, image) in self.0 {
-            for iy in 0..image.height as i32 {
-                let dy = y + iy;
+        for PaintImage {
+            bounds,
+            image,
+            source_x,
+            source_y,
+        } in self.images
+        {
+            for iy in 0..bounds.height as i32 {
+                let dy = bounds.y + iy;
                 if dy < 0 || dy as usize >= height {
                     continue;
                 }
-                for ix in 0..image.width as i32 {
-                    let dx = x + ix;
+                for ix in 0..bounds.width as i32 {
+                    let dx = bounds.x + ix;
                     if dx < 0 || dx as usize >= width {
                         continue;
                     }
-                    let source = ((iy as usize * image.width as usize) + ix as usize) * 4;
+                    let source = (((source_y + iy) as usize * image.width as usize)
+                        + (source_x + ix) as usize)
+                        * 4;
                     let target = &mut canvas[dy as usize * width + dx as usize];
                     let pixel = &image.bgra[source..source + 4];
                     let old = target.to_le_bytes();
@@ -420,7 +464,13 @@ impl Layer {
     }
 
     pub fn paint(self, target: HDC) {
-        for (x, y, image) in self.0 {
+        for PaintImage {
+            bounds,
+            image,
+            source_x,
+            source_y,
+        } in self.images
+        {
             // SAFETY: The temporary DIB has exactly the size of the image, and its pixels and
             // DC remain live until AlphaBlend completes. All selected objects are restored.
             unsafe {
@@ -450,16 +500,16 @@ impl Layer {
                             image.bgra.len(),
                         );
                         let old = SelectObject(dc, bitmap.into());
-                        let (w, h) = (image.width as i32, image.height as i32);
+                        let (w, h) = (bounds.width as i32, bounds.height as i32);
                         let _ = AlphaBlend(
                             target,
-                            x,
-                            y,
+                            bounds.x,
+                            bounds.y,
                             w,
                             h,
                             dc,
-                            0,
-                            0,
+                            source_x,
+                            source_y,
                             w,
                             h,
                             BLENDFUNCTION {

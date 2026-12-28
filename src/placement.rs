@@ -130,11 +130,11 @@ impl ItemGrid {
         }
     }
 
-    pub fn cell(self, index: usize, top: u32) -> Bounds {
+    pub fn cell(self, index: usize, top: i32) -> Bounds {
         let columns = self.columns as usize;
         Bounds {
             x: (self.inset + (index % columns) as u32 * self.width) as i32,
-            y: (top + (index / columns) as u32 * self.height) as i32,
+            y: top + ((index / columns) as u32 * self.height) as i32,
             width: self.width,
             height: self.height,
         }
@@ -148,10 +148,97 @@ impl ItemGrid {
             .then_some((y / self.height) as usize * self.columns as usize + column as usize)
     }
 
-    pub fn max_scroll(self, count: usize, viewport: u32) -> usize {
-        count
-            .div_ceil(self.columns as usize)
-            .saturating_sub((viewport / self.height).max(1) as usize)
+    pub fn content_height(self, count: usize) -> u32 {
+        let rows = count.div_ceil(self.columns as usize);
+        u32::try_from(rows)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(self.height)
+    }
+}
+
+#[derive(Default)]
+pub struct Scroll {
+    position: f32,
+    target: f32,
+}
+
+impl Scroll {
+    pub fn pixels(&self) -> u32 {
+        self.position.round() as u32
+    }
+
+    pub fn by(&mut self, distance: f32, limit: u32, animated: bool) {
+        let remaining = self.target - self.position;
+        if remaining * distance < 0. {
+            self.target = self.position;
+        }
+        self.target = (self.target + distance).clamp(0., limit as f32);
+        if !animated {
+            self.position = self.target;
+        }
+    }
+
+    pub fn jump(&mut self, position: f32, limit: u32) {
+        self.target = position.clamp(0., limit as f32);
+        self.position = self.target;
+    }
+
+    pub fn advance(&mut self, seconds: f32, limit: u32, animated: bool) -> bool {
+        self.target = self.target.min(limit as f32);
+        self.position = self.position.min(limit as f32);
+        if animated {
+            let fraction = 1. - (-seconds / 0.045).exp();
+            self.position += (self.target - self.position) * fraction;
+            if (self.target - self.position).abs() >= 0.5 {
+                return true;
+            }
+        }
+        self.position = self.target;
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Scrollbar {
+    pub track: Bounds,
+    pub thumb: Bounds,
+    pub limit: u32,
+}
+
+impl Scrollbar {
+    pub fn new(
+        track: Bounds,
+        viewport: u32,
+        content: u32,
+        offset: u32,
+        min_thumb: u32,
+    ) -> Option<Self> {
+        let limit = content.saturating_sub(viewport);
+        if limit == 0 || viewport == 0 || track.height <= min_thumb {
+            return None;
+        }
+        let height = ((u64::from(track.height) * u64::from(viewport) / u64::from(content)) as u32)
+            .clamp(min_thumb, track.height - 1);
+        let travel = track.height - height;
+        let displacement =
+            (u64::from(travel) * u64::from(offset.min(limit)) / u64::from(limit)) as i32;
+        Some(Self {
+            track,
+            thumb: Bounds {
+                y: track.y + displacement,
+                height,
+                ..track
+            },
+            limit,
+        })
+    }
+
+    pub fn offset_at(self, thumb_top: i32) -> f32 {
+        let travel = self.track.height - self.thumb.height;
+        let distance = thumb_top
+            .saturating_sub(self.track.y)
+            .clamp(0, travel as i32);
+        distance as f32 / travel as f32 * self.limit as f32
     }
 }
 
@@ -282,7 +369,37 @@ mod tests {
             );
         }
         assert_eq!(grid.at(8, 50, 42), None);
-        assert_eq!(grid.max_scroll(11, 150), 2);
+        assert_eq!(grid.content_height(11), 296);
+    }
+
+    #[test]
+    fn fractional_scroll_eases_toward_the_target_and_clamps_to_the_viewport() {
+        let mut scroll = Scroll::default();
+        scroll.by(7.5, 120, true);
+        assert_eq!(scroll.pixels(), 0);
+        assert!(scroll.advance(0.016, 120, true));
+        assert!((1..8).contains(&scroll.pixels()));
+        scroll.by(90., 120, true);
+        assert!(!scroll.advance(0.5, 120, true));
+        assert_eq!(scroll.pixels(), 98);
+        assert!(!scroll.advance(0., 40, false));
+        assert_eq!(scroll.pixels(), 40);
+    }
+
+    #[test]
+    fn scrollbar_only_appears_for_overflow_and_reaches_both_edges() {
+        let track = Bounds {
+            x: 290,
+            y: 42,
+            width: 9,
+            height: 100,
+        };
+        assert!(Scrollbar::new(track, 120, 120, 0, 23).is_none());
+        let bar = Scrollbar::new(track, 120, 720, 600, 23).unwrap();
+        assert_eq!(bar.thumb.height, 23);
+        assert_eq!(bar.thumb.bottom(), track.bottom());
+        assert_eq!(bar.offset_at(track.y), 0.);
+        assert_eq!(bar.offset_at(track.bottom()), 600.);
     }
 
     #[test]

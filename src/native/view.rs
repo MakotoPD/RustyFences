@@ -3,7 +3,8 @@ use super::{
     system::{Look, bounds, color, px, rect, wide},
 };
 use rustyfences::layout::{Bounds, Icon, ItemView, Style};
-use rustyfences::placement::{Edge, ItemGrid, tab_rects, tab_slot};
+use rustyfences::placement::{Edge, ItemGrid, Scrollbar, tab_rects, tab_slot};
+use std::cell::Cell;
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -42,7 +43,7 @@ pub struct Scene {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub paths: Vec<PathBuf>,
-    pub scroll: usize,
+    pub scroll: Cell<ScrollFrame>,
     pub folder: bool,
     pub portal: Option<Portal>,
     pub widget: Option<Widget>,
@@ -64,6 +65,12 @@ pub struct Scene {
     pub dpi: u32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrollFrame {
+    pub offset: u32,
+    pub visible: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Title,
@@ -76,6 +83,7 @@ pub enum Hit {
     Up,
     Note(usize),
     Item(usize),
+    Scrollbar,
     Resize,
     Body,
 }
@@ -303,7 +311,7 @@ impl Scene {
     }
 
     pub fn hit(&self, b: Bounds, x: i32, y: i32) -> Hit {
-        if x < 0 || y < 0 {
+        if !b.contains(x, y) {
             return Hit::Body;
         }
         let (x, y) = (x as u32, y as u32);
@@ -352,27 +360,86 @@ impl Scene {
                 _ => Hit::Body,
             };
         }
-        if matches!(self.widget, Some(Widget::Note(_))) && y >= self.item_top() {
-            return Hit::Note(self.scroll + ((y - self.item_top()) / self.row_height()) as usize);
+        if !self.viewport(b).contains(x as i32, y as i32) {
+            return Hit::Body;
+        }
+        if self
+            .scrollbar(b)
+            .is_some_and(|bar| bar.track.contains(x as i32, y as i32))
+        {
+            return Hit::Scrollbar;
+        }
+        let y = y.saturating_add(self.scroll_offset(b));
+        if matches!(self.widget, Some(Widget::Note(_))) {
+            return Hit::Note(((y - self.item_top()) / self.row_height()) as usize);
         }
         let grid = self.item_grid(b.width);
-        if let Some(index) = grid.at(x, y, self.item_top()) {
-            let item = self.scroll.min(self.max_scroll(b)) * grid.columns as usize + index;
-            if item < self.paths.len() {
-                return Hit::Item(item);
-            }
+        if let Some(index) = grid.at(x, y, self.item_top())
+            && index < self.paths.len()
+        {
+            return Hit::Item(index);
         }
         Hit::Body
     }
 
-    pub fn max_scroll(&self, bounds: Bounds) -> usize {
-        if let Some(Widget::Note(text)) = &self.widget {
-            let rows = bounds.height.saturating_sub(self.item_top()) / self.row_height();
-            return text.lines().count().saturating_sub(rows.max(1) as usize);
+    fn viewport(&self, bounds: Bounds) -> Bounds {
+        let top = self.item_top();
+        block(
+            0,
+            top,
+            bounds.width,
+            bounds.height.saturating_sub(top + px(4, self.dpi)),
+        )
+    }
+
+    fn content_height(&self, width: u32) -> u32 {
+        match &self.widget {
+            Some(Widget::Note(text)) => u32::try_from(text.lines().count())
+                .unwrap_or(u32::MAX)
+                .saturating_mul(self.row_height()),
+            Some(Widget::Clock { .. }) => 0,
+            None if self.note.is_some() => 0,
+            None => self.item_grid(width).content_height(self.paths.len()),
         }
-        self.item_grid(bounds.width).max_scroll(
-            self.paths.len(),
-            bounds.height.saturating_sub(self.item_top()),
+    }
+
+    pub fn max_scroll(&self, bounds: Bounds) -> u32 {
+        self.content_height(bounds.width)
+            .saturating_sub(self.viewport(bounds).height)
+    }
+
+    fn scroll_offset(&self, bounds: Bounds) -> u32 {
+        self.scroll.get().offset.min(self.max_scroll(bounds))
+    }
+
+    pub fn wheel_distance(&self, bounds: Bounds, delta: i16) -> f32 {
+        let page = self.viewport(bounds).height as f32;
+        let row = if self.widget.is_some() {
+            self.row_height()
+        } else {
+            self.item_grid(bounds.width).height
+        } as f32;
+        -f32::from(delta) / 120. * (3. * row).min(0.9 * page)
+    }
+
+    pub fn scrollbar(&self, bounds: Bounds) -> Option<Scrollbar> {
+        if self.compact.is_some() {
+            return None;
+        }
+        let p = |value| px(value, self.dpi);
+        let viewport = self.viewport(bounds);
+        let track = block(
+            bounds.width.saturating_sub(p(11)),
+            viewport.y as u32,
+            p(9),
+            viewport.height.saturating_sub(p(14)),
+        );
+        Scrollbar::new(
+            track,
+            viewport.height,
+            self.content_height(bounds.width),
+            self.scroll.get().offset,
+            p(23),
         )
     }
 
@@ -465,6 +532,36 @@ fn fill_pill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
         }
         let _ = DeleteObject(region.into());
         let _ = DeleteObject(brush.into());
+    }
+}
+
+struct Clip {
+    dc: HDC,
+    saved: i32,
+}
+
+impl Clip {
+    fn new(dc: HDC, area: Bounds) -> Self {
+        // SAFETY: The DC is active for this paint call. The guard restores the previous clip.
+        let saved = unsafe {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                IntersectClipRect(dc, area.x, area.y, area.right(), area.bottom());
+            }
+            saved
+        };
+        Self { dc, saved }
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        if self.saved != 0 {
+            // SAFETY: The paint DC outlives this guard, and this index came from SaveDC.
+            unsafe {
+                let _ = RestoreDC(self.dc, self.saved);
+            }
+        }
     }
 }
 
@@ -832,6 +929,11 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             false,
         );
     }
+    let viewport = scene.viewport(b);
+    let offset = scene.scroll_offset(b);
+    let raster_clip = Clip::new(dc, viewport);
+    let label_clip = label_mask.map(|mask| Clip::new(mask, viewport));
+    images.clip_to(viewport);
     if let Some(widget) = &scene.widget {
         let top = scene.item_top();
         match widget {
@@ -844,9 +946,14 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                         false,
                     );
                 }
-                for (i, line) in value.lines().skip(scene.scroll).enumerate() {
-                    let y = top + i as u32 * row_height;
-                    if y >= b.height {
+                let leading = (offset % row_height) as i32;
+                for (i, line) in value
+                    .lines()
+                    .skip((offset / row_height) as usize)
+                    .enumerate()
+                {
+                    let y = top as i32 + (i as u32 * row_height) as i32 - leading;
+                    if y >= viewport.bottom() {
                         break;
                     }
                     let line = if let Some(task) = line.strip_prefix("[ ]") {
@@ -857,7 +964,10 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                         line.into()
                     };
                     labels.draw(
-                        block(p(12), y, b.width.saturating_sub(p(24)), row_height),
+                        Bounds {
+                            y,
+                            ..block(p(12), 0, b.width.saturating_sub(p(24)), row_height)
+                        },
                         &line,
                         label_color,
                         false,
@@ -911,17 +1021,22 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
     } else {
         let grid = scene.item_grid(b.width);
-        let start = scene.scroll.min(scene.max_scroll(b)) * grid.columns as usize;
+        let start = (offset / grid.height) as usize * grid.columns as usize;
+        let top = viewport.y - (offset % grid.height) as i32;
         for (index, path) in scene.paths.iter().skip(start).enumerate() {
-            let tile = grid.cell(index, scene.item_top());
-            if tile.y >= b.height as i32 {
+            let tile = grid.cell(index, top);
+            if tile.y >= viewport.bottom() {
                 break;
             }
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
-            let (x, y) = (tile.x as u32, tile.y as u32);
+            let x = tile.x as u32;
+            let at = |x, y, width, height| Bounds {
+                y: tile.y + y as i32,
+                ..block(x, 0, width, height)
+            };
             if scene.style.item_view == ItemView::Grid {
                 let preview = icons::thumbnail(path);
                 let logical_edge = match (scene.look.compact_items, preview) {
@@ -937,11 +1052,11 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     .unwrap_or(logical_edge)
                     .clamp(24, 96);
                 let size = p(logical_edge).min(tile.width);
-                let icon = block(x + (tile.width - size) / 2, y + p(5), size, size);
+                let icon = at(x + (tile.width - size) / 2, p(5), size, size);
                 images.add(icon, path, preview);
-                let name = block(
+                let name = at(
                     x + p(3),
-                    y + size + p(7),
+                    size + p(7),
                     tile.width.saturating_sub(p(6)),
                     scene.look.text_px(17, scene.dpi) * 2,
                 );
@@ -949,19 +1064,20 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     labels.file_name(name, &label, label_color);
                 }
             } else {
-                if scene.backdrop || index % 2 == 1 {
+                let alternate = !(start + index).is_multiple_of(2);
+                if scene.backdrop || alternate {
                     fill(
                         dc,
                         tile,
-                        if index % 2 == 0 {
-                            body
-                        } else {
+                        if alternate {
                             mix(body, accent, 7)
+                        } else {
+                            body
                         },
                     );
                 }
                 images.add(
-                    block(x + p(6), y + (row_height - p(18)) / 2, p(18), p(18)),
+                    at(x + p(6), (row_height - p(18)) / 2, p(18), p(18)),
                     path,
                     icons::thumbnail(path),
                 );
@@ -973,9 +1089,9 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                             0
                         };
                     labels.draw(
-                        block(
+                        at(
                             x + p(31),
-                            y,
+                            0,
                             tile.width.saturating_sub(p(39) + details_width),
                             row_height,
                         ),
@@ -987,9 +1103,9 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                         && let Some(details) = scene.details.get(start + index)
                     {
                         labels.draw(
-                            block(
+                            at(
                                 x + tile.width - details_width,
-                                y,
+                                0,
                                 details_width.saturating_sub(p(6)),
                                 row_height,
                             ),
@@ -1001,6 +1117,28 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 }
             }
         }
+    }
+    drop(label_clip);
+    drop(raster_clip);
+    if scene.scroll.get().visible
+        && let Some(bar) = scene.scrollbar(b)
+    {
+        let width = p(4).min(bar.thumb.width);
+        let thumb = Bounds {
+            x: bar.thumb.right() - (width + p(1)) as i32,
+            width,
+            ..bar.thumb
+        };
+        let thumb_ink = if label_mask.is_some() {
+            [88; 3]
+        } else {
+            mix(
+                body,
+                scene.look.muted(),
+                if scene.look.dark() { 38 } else { 42 },
+            )
+        };
+        fill_pill(labels.dc, thumb, thumb_ink);
     }
     images
 }

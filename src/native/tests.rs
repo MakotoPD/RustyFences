@@ -278,6 +278,42 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         // SAFETY: The same test fence remains live and is visible again.
         assert!(unsafe { IsWindowVisible(hide) }.as_bool());
 
+        let fixtures = (0..20).map(|i| directory.join(format!("Scroll-{i}.txt"))).collect();
+        app.handle(Event::Drop(hide, None, fixtures)).unwrap();
+        app.action(hide, Action::View(ItemView::List)).unwrap();
+        let panel = &app.panels[app.index(hide).unwrap()];
+        let bounds = view::client(hide);
+        let x = px(20, panel.dpi) as i32;
+        let y = px(45, panel.dpi) as i32;
+        let point = POINT { x: panel.shown.x + x, y: panel.shown.y + y };
+        let now = Instant::now();
+        let scene = window::scene(hide).unwrap();
+        assert!(!scene.scroll.get().visible);
+        assert!(scene.scrollbar(bounds).is_some());
+        app.tick_panels(now, 0., point, hide, false);
+        let scene = window::scene(hide).unwrap();
+        assert!(scene.scroll.get().visible);
+        assert!(matches!(scene.hit(bounds, x, y), Hit::Item(0)));
+
+        app.handle(Event::Wheel(hide, -15)).unwrap();
+        assert_eq!(scene.scroll.get().offset, 0);
+        assert!(app.tick_panels(now + Duration::from_millis(16), 0.016, point, hide, false));
+        assert!(scene.scroll.get().offset > 0);
+        app.handle(Event::Wheel(hide, -120)).unwrap();
+        app.tick_panels(now + Duration::from_millis(160), 0.144, point, hide, false);
+        assert!(matches!(scene.hit(bounds, x, y), Hit::Item(i) if i > 0));
+        // SAFETY: The private desktop's test fence owns this paint DC and WM_PAINT takes no data.
+        unsafe { SendMessageW(hide, WM_PAINT, None, None); }
+        assert_eq!(glass::frame_scroll(hide).offset, scene.scroll.get().offset);
+
+        let bar = scene.scrollbar(bounds).unwrap();
+        app.press(hide, POINT { x: bar.track.x + 3, y: bar.thumb.y + 2 });
+        app.drag_scrollbar(hide, bar.track.bottom());
+        assert_eq!(scene.scroll.get().offset, bar.limit);
+        app.handle(Event::Cancel(hide)).unwrap();
+        app.tick_panels(now + Duration::from_millis(180), 0.02, point, HWND::default(), false);
+        assert!(!scene.scroll.get().visible);
+
         drop(app);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();

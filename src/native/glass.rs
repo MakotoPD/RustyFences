@@ -124,6 +124,7 @@ struct Bitmap {
     size: SIZE,
     presented: SIZE,
     scene: Weak<view::Scene>,
+    scroll: view::ScrollFrame,
     label_mask: Option<Box<Bitmap>>,
 }
 
@@ -140,6 +141,11 @@ pub fn discard_bitmap(hwnd: HWND) {
 #[cfg(test)]
 pub fn has_frame(hwnd: HWND) -> bool {
     BITMAPS.with_borrow(|bitmaps| bitmaps.contains_key(&(hwnd.0 as isize)))
+}
+
+#[cfg(test)]
+pub fn frame_scroll(hwnd: HWND) -> view::ScrollFrame {
+    BITMAPS.with_borrow(|bitmaps| bitmaps[&(hwnd.0 as isize)].scroll)
 }
 
 impl Bitmap {
@@ -189,6 +195,7 @@ impl Bitmap {
                 },
                 presented: SIZE::default(),
                 scene: Weak::new(),
+                scroll: view::ScrollFrame::default(),
                 label_mask: None,
             })
         }
@@ -235,10 +242,12 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         }
         _ => Bitmap::new(canvas.width as i32, canvas.height as i32)?,
     };
-    let redraw = bitmap
-        .scene
-        .upgrade()
-        .is_none_or(|last| !Rc::ptr_eq(&last, scene));
+    let scroll = scene.scroll.get();
+    let redraw = bitmap.scroll != scroll
+        || bitmap
+            .scene
+            .upgrade()
+            .is_none_or(|last| !Rc::ptr_eq(&last, scene));
     if redraw {
         if scene.backdrop && scene.compact.is_none() && bitmap.label_mask.is_none() {
             bitmap.label_mask = Some(Box::new(Bitmap::new(
@@ -248,6 +257,7 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         }
         render(&bitmap, canvas, scene);
         bitmap.scene = Rc::downgrade(scene);
+        bitmap.scroll = scroll;
     }
     let result = if redraw || bitmap.presented.cx != size.cx || bitmap.presented.cy != size.cy {
         let blend = BLENDFUNCTION {

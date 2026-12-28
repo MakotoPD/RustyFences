@@ -18,7 +18,7 @@ use rustyfences::layout::{
     Appearance, Bounds, Icon, ItemView, Layout, Material, SortOrder, Style, Zone, ZoneContent,
 };
 use rustyfences::organize::{self, Entry, Filter, FolderHistory, Rule, SmartSearch, Source};
-use rustyfences::placement::Edge;
+use rustyfences::placement::{Edge, Scroll};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 use system::{Look, cursor, dpi, px};
-use view::{HEADER, Hit, Portal, Scene, Tab, Widget};
+use view::{HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
 use window::{Command, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -357,6 +357,11 @@ struct ReferenceDrag {
     id: String,
     path: PathBuf,
 }
+struct ScrollDrag {
+    hwnd: HWND,
+    grab: i32,
+    last_y: Option<i32>,
+}
 
 struct Drawing {
     hwnd: HWND,
@@ -452,7 +457,8 @@ struct App {
     look: Look,
     look_file: system::LookFile,
     panels: Vec<Panel>,
-    scroll: HashMap<String, usize>,
+    scroll: HashMap<String, Scroll>,
+    scroll_drag: Option<ScrollDrag>,
     portals: HashMap<String, FolderHistory>,
     filters: HashMap<String, String>,
     assignments: HashMap<String, Vec<PathBuf>>,
@@ -526,6 +532,7 @@ impl App {
             look_file,
             panels: Vec::new(),
             scroll: HashMap::new(),
+            scroll_drag: None,
             portals: HashMap::new(),
             filters: HashMap::new(),
             assignments: HashMap::new(),
@@ -608,6 +615,7 @@ impl App {
         self.editor.take();
         self.drag = None;
         self.reference_drag = None;
+        self.scroll_drag = None;
         for mut panel in self.panels.drain(..) {
             panel.backdrop = None;
             window::destroy(panel.hwnd, true);
@@ -888,7 +896,7 @@ impl App {
             })
             .collect();
         let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
-        let scroll = self.scroll.get(active).copied().unwrap_or(0);
+        let scroll = self.scroll.get(active).map_or(0, Scroll::pixels);
         let source = self.source(zone);
         let listing = source.as_ref().and_then(|source| self.folders.get(source));
         let portal = if let Some(Source::Folder(path)) = &source {
@@ -1021,11 +1029,15 @@ impl App {
             }
         }
         let panel = &self.panels[index];
-        let mut scene = Scene {
+        let scroll = ScrollFrame {
+            offset: scroll,
+            visible: window::scene(panel.hwnd).is_some_and(|scene| scene.scroll.get().visible),
+        };
+        let scene = Scene {
             tabs,
             active: selected,
             paths,
-            scroll,
+            scroll: std::cell::Cell::new(scroll),
             folder: !matches!(zone.content, ZoneContent::Group { .. }),
             portal,
             widget,
@@ -1055,7 +1067,6 @@ impl App {
             can_pin: panel.foldable_edge().is_some(),
             dpi: panel.dpi,
         };
-        scene.scroll = scene.scroll.min(scene.max_scroll(panel.shown));
         window::show_scene(panel.hwnd, scene);
     }
 
@@ -1326,6 +1337,24 @@ impl App {
                 self.end_drawing(None)?
             }
             Event::Press(hwnd, point) => self.press(hwnd, point),
+            Event::Move(hwnd, point)
+                if self
+                    .scroll_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.drag_scrollbar(hwnd, point.y);
+            }
+            Event::Release(hwnd, point)
+                if self
+                    .scroll_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.drag_scrollbar(hwnd, point.y);
+                self.scroll_drag = None;
+                window::release(hwnd);
+            }
             Event::Move(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_to(cursor())
             }
@@ -1343,6 +1372,15 @@ impl App {
                 self.release_reference()?;
             }
             Event::Release(hwnd, point) => self.click(hwnd, point)?,
+            Event::Cancel(hwnd)
+                if self
+                    .scroll_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.scroll_drag = None;
+                window::release(hwnd);
+            }
             Event::Cancel(hwnd) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_end(false)?
             }
@@ -1424,21 +1462,7 @@ impl App {
             }
             Event::Key(hwnd, key) => self.key(hwnd, key)?,
             Event::Zoom(hwnd, delta) => self.zoom(hwnd, delta)?,
-            Event::Wheel(hwnd, delta) => {
-                if let Some(index) = self.index(hwnd) {
-                    let id = self.active(&self.panels[index].id).to_owned();
-                    let scroll = self.scroll.entry(id).or_default();
-                    window::SCENES.with_borrow(|scenes| {
-                        if let Some(scene) = scenes.get(&(hwnd.0 as isize)) {
-                            let rows = i32::from(delta) * 3 / 120;
-                            *scroll = scroll
-                                .saturating_add_signed(-rows as isize)
-                                .min(scene.max_scroll(self.panels[index].shown));
-                        }
-                    });
-                    self.draw(index);
-                }
-            }
+            Event::Wheel(hwnd, delta) => self.scroll_wheel(hwnd, delta),
             Event::Refresh => self.refresh_display(),
             Event::GlassPaintFailed(hwnd) => {
                 if let Some(index) = self.index(hwnd) {
@@ -1465,6 +1489,26 @@ impl App {
         };
         window::focus(hwnd);
         self.header_press = matches!(hit, Hit::Sort | Hit::Roll | Hit::Tabs).then_some((hwnd, hit));
+        if matches!(hit, Hit::Scrollbar)
+            && let Some(bar) = scene.scrollbar(view::client(hwnd))
+        {
+            let on_thumb = bar.thumb.contains(point.x, point.y);
+            let grab = if on_thumb {
+                point.y - bar.thumb.y
+            } else {
+                bar.thumb.height as i32 / 2
+            };
+            self.scroll_drag = Some(ScrollDrag {
+                hwnd,
+                grab,
+                last_y: on_thumb.then_some(point.y),
+            });
+            window::capture(hwnd);
+            if !on_thumb {
+                self.drag_scrollbar(hwnd, point.y);
+            }
+            return;
+        }
         if !scene.folder
             && let Hit::Item(item) = hit
         {
@@ -2376,6 +2420,14 @@ impl App {
         if let Action::Merge(target) = &action {
             self.layout.merge(&owner, target);
         } else if let Action::Tab(id) = &action {
+            if self
+                .scroll_drag
+                .as_ref()
+                .is_some_and(|drag| drag.hwnd == hwnd)
+            {
+                self.scroll_drag = None;
+                window::release(hwnd);
+            }
             self.layout.select(id);
         } else if matches!(action, Action::Detach) {
             self.layout.detach(&active);
@@ -2565,22 +2617,29 @@ impl App {
         let point = cursor();
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };
-        self.tick_panels(now, time, point, under, refresh);
-        if let Some(clock) = &self.frame_clock
-            && self.panels.iter().any(|panel| {
+        let scrolling = self.tick_panels(now, time, point, under, refresh);
+        if scrolling
+            || self.panels.iter().any(|panel| {
                 panel.roll_edge().is_some() && panel.progress > 0. && panel.progress < 1.
             })
         {
-            self.frame_pending = true;
-            clock.request();
+            self.request_frame();
         }
         Ok(())
     }
 
-    fn tick_panels(&mut self, now: Instant, time: f32, point: POINT, under: HWND, refresh: bool) {
+    fn tick_panels(
+        &mut self,
+        now: Instant,
+        time: f32,
+        point: POINT,
+        under: HWND,
+        refresh: bool,
+    ) -> bool {
         let material = self.look.material(self.layout.appearance().material);
         let dark = self.look.dark();
         let animate = self.look.animations();
+        let mut scrolling = false;
         for index in 0..self.panels.len() {
             if !self.is_visible(&self.panels[index].id) {
                 continue;
@@ -2598,7 +2657,12 @@ impl App {
                 continue;
             }
             let material_changed = panel.sync_material(material, dark);
-            let hovered = under == panel.hwnd && panel.shown.contains(point.x, point.y);
+            let thumb_dragged = self
+                .scroll_drag
+                .as_ref()
+                .is_some_and(|drag| drag.hwnd == panel.hwnd);
+            let hovered =
+                thumb_dragged || under == panel.hwnd && panel.shown.contains(point.x, point.y);
             let title_hot = hovered
                 && (panel.compact().is_some()
                     || point.y < panel.shown.y + px(HEADER, panel.dpi) as i32);
@@ -2653,7 +2717,9 @@ impl App {
             } else if changed {
                 window::repaint(panel.hwnd);
             }
+            scrolling |= self.update_scroll(index, time, hovered, animate);
         }
+        scrolling
     }
 }
 
