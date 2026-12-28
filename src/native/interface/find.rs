@@ -26,17 +26,7 @@ pub enum Choice {
 
 pub fn show(app: &mut App, look: Look, mode: Mode, reply: Sender<Choice>) {
     let p = surface::Palette::from(&look);
-    app.set_global(rf_ui::Theme {
-        dark: look.dark(),
-        material: rf_ui::look::Material::Automatic,
-        card: p.card,
-        text: p.text,
-        text_secondary: p.muted,
-        border: p.border,
-        accent: p.accent,
-        font_family: look.font.clone().into(),
-        animations: || true,
-    });
+    surface::apply_controls(app, &look);
     let (title, initial, hint, height, multiline) = match &mode {
         Mode::Text {
             title,

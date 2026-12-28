@@ -7,6 +7,7 @@ mod interface;
 mod menu;
 mod pdf_thumbnail;
 mod rename;
+mod selection;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -15,10 +16,13 @@ mod window;
 
 use menu::{Mark, Row};
 use rustyfences::layout::{
-    Appearance, Bounds, Icon, ItemView, Layout, Material, SortOrder, Style, Zone, ZoneContent,
+    Appearance, Bounds, Icon, Interaction, ItemView, Layout, Material, SortOrder, Style, Zone,
+    ZoneContent,
 };
 use rustyfences::organize::{self, Entry, Filter, FolderHistory, Rule, SmartSearch, Source};
 use rustyfences::placement::{Edge, Scroll};
+use selection::{Modifiers, Release, Selection};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -356,6 +360,15 @@ struct ReferenceDrag {
     start: POINT,
     id: String,
     path: PathBuf,
+    release: Release,
+    open_on_release: bool,
+    tried_ole: bool,
+}
+struct Marquee {
+    hwnd: HWND,
+    start: POINT,
+    base: HashSet<PathBuf>,
+    modifiers: Modifiers,
 }
 struct ScrollDrag {
     hwnd: HWND,
@@ -412,6 +425,7 @@ enum Action {
     View(ItemView),
     Names(Option<bool>),
     Settings,
+    FenceOptions,
     Folder,
     NewFolder,
     Smart(SmartPreset),
@@ -439,9 +453,12 @@ enum Action {
     NewClock,
     EditNote,
     Desktop(Option<[u8; 16]>),
-    MoveReference { path: PathBuf, target: String },
+    MoveReferences { paths: Vec<PathBuf>, target: String },
+    CopyItems(Vec<PathBuf>),
+    ItemProperties(PathBuf),
+    PasteReferences,
     Open(PathBuf),
-    RemoveItem(PathBuf),
+    RemoveItems(Vec<PathBuf>),
     Sort(SortOrder),
     ReverseSort,
 }
@@ -459,6 +476,10 @@ struct App {
     panels: Vec<Panel>,
     scroll: HashMap<String, Scroll>,
     scroll_drag: Option<ScrollDrag>,
+    selections: HashMap<String, Rc<RefCell<Selection>>>,
+    marquee: Option<Marquee>,
+    interaction: Interaction,
+    pending_char: Option<(HWND, u16)>,
     portals: HashMap<String, FolderHistory>,
     filters: HashMap<String, String>,
     assignments: HashMap<String, Vec<PathBuf>>,
@@ -517,6 +538,7 @@ impl App {
         let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
         let appearance = layout.appearance();
+        let interaction = appearance.interaction;
         let look = host_look.resolved(&appearance);
         look.apply_glass();
         layout.appearance = Some(appearance);
@@ -533,6 +555,10 @@ impl App {
             panels: Vec::new(),
             scroll: HashMap::new(),
             scroll_drag: None,
+            selections: HashMap::new(),
+            marquee: None,
+            interaction,
+            pending_char: None,
             portals: HashMap::new(),
             filters: HashMap::new(),
             assignments: HashMap::new(),
@@ -603,6 +629,7 @@ impl App {
         self.layout = layout;
         self.recorded = self.layout.clone();
         self.scroll.clear();
+        self.selections.clear();
         self.portals.clear();
         self.filters.clear();
         self.refresh_look();
@@ -616,6 +643,8 @@ impl App {
         self.drag = None;
         self.reference_drag = None;
         self.scroll_drag = None;
+        self.marquee = None;
+        self.pending_char = None;
         for mut panel in self.panels.drain(..) {
             panel.backdrop = None;
             window::destroy(panel.hwnd, true);
@@ -1033,11 +1062,20 @@ impl App {
             offset: scroll,
             visible: window::scene(panel.hwnd).is_some_and(|scene| scene.scroll.get().visible),
         };
+        let selection = self
+            .selections
+            .entry(tabs[selected].id.clone())
+            .or_default()
+            .clone();
+        let focused =
+            window::scene(panel.hwnd).is_some_and(|previous| previous.selection.borrow().active);
+        selection.borrow_mut().active = focused;
         let scene = Scene {
             tabs,
             active: selected,
             paths,
             scroll: std::cell::Cell::new(scroll),
+            selection,
             folder: !matches!(zone.content, ZoneContent::Group { .. }),
             portal,
             widget,
@@ -1336,7 +1374,29 @@ impl App {
             {
                 self.end_drawing(None)?
             }
+            Event::ItemPress(hwnd, point, _)
+                if self
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|drawing| drawing.hwnd == hwnd) =>
+            {
+                self.handle(Event::Press(hwnd, point))?;
+            }
             Event::Press(hwnd, point) => self.press(hwnd, point),
+            Event::ItemPress(hwnd, point, modifiers) => {
+                self.press_with_modifiers(hwnd, point, modifiers)
+            }
+            Event::Move(hwnd, point)
+                if self.marquee.as_ref().is_some_and(|band| band.hwnd == hwnd) =>
+            {
+                self.move_marquee(hwnd, point);
+            }
+            Event::Release(hwnd, point)
+                if self.marquee.as_ref().is_some_and(|band| band.hwnd == hwnd) =>
+            {
+                self.move_marquee(hwnd, point);
+                self.end_marquee(hwnd);
+            }
             Event::Move(hwnd, point)
                 if self
                     .scroll_drag
@@ -1358,20 +1418,31 @@ impl App {
             Event::Move(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_to(cursor())
             }
-            Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
-                let point = cursor();
-                self.drag_to(point);
-                self.finish_drag(point, true)?;
-            }
-            Event::Release(hwnd, _)
+            Event::Move(hwnd, point)
                 if self
                     .reference_drag
                     .as_ref()
                     .is_some_and(|drag| drag.hwnd == hwnd) =>
             {
-                self.release_reference()?;
+                self.drag_references(hwnd, point)?;
+            }
+            Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
+                let point = cursor();
+                self.drag_to(point);
+                self.finish_drag(point, true)?;
+            }
+            Event::Release(hwnd, point)
+                if self
+                    .reference_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.release_reference(point)?;
             }
             Event::Release(hwnd, point) => self.click(hwnd, point)?,
+            Event::Cancel(hwnd) if self.marquee.as_ref().is_some_and(|band| band.hwnd == hwnd) => {
+                self.end_marquee(hwnd)
+            }
             Event::Cancel(hwnd)
                 if self
                     .scroll_drag
@@ -1396,7 +1467,7 @@ impl App {
             Event::Double(hwnd, point) => {
                 if let Some((hit, scene)) = self.hit(hwnd, point) {
                     match hit {
-                        Hit::Item(item) => {
+                        Hit::Item(item) if !self.interaction.single_click_files => {
                             self.action(hwnd, Action::Open(scene.paths[item].clone()))?
                         }
                         Hit::Title | Hit::Tab(_) => self.action(hwnd, Action::Roll)?,
@@ -1460,7 +1531,28 @@ impl App {
                     }
                 }
             }
+            Event::MoveDrop(source, target, paths) => {
+                if let Some(hwnd) = self
+                    .panels
+                    .iter()
+                    .find(|panel| self.active(&panel.id) == source)
+                    .map(|panel| panel.hwnd)
+                {
+                    self.action(hwnd, Action::MoveReferences { paths, target })?;
+                }
+            }
             Event::Key(hwnd, key) => self.key(hwnd, key)?,
+            Event::Character(hwnd, unit) => self.type_filter(hwnd, unit),
+            Event::Focus(hwnd, active) => {
+                if let Some(scene) = window::scene(hwnd) {
+                    let mut selection = scene.selection.borrow_mut();
+                    if selection.active != active {
+                        selection.active = active;
+                        selection.changed();
+                        window::repaint(hwnd);
+                    }
+                }
+            }
             Event::Zoom(hwnd, delta) => self.zoom(hwnd, delta)?,
             Event::Wheel(hwnd, delta) => self.scroll_wheel(hwnd, delta),
             Event::Refresh => self.refresh_display(),
@@ -1481,6 +1573,10 @@ impl App {
     }
 
     fn press(&mut self, hwnd: HWND, point: POINT) {
+        self.press_with_modifiers(hwnd, point, Modifiers::default());
+    }
+
+    fn press_with_modifiers(&mut self, hwnd: HWND, point: POINT, modifiers: Modifiers) {
         let Some(index) = self.index(hwnd) else {
             return;
         };
@@ -1509,16 +1605,46 @@ impl App {
             }
             return;
         }
-        if !scene.folder
-            && let Hit::Item(item) = hit
-        {
+        if let Hit::Item(item) = hit {
+            let release = scene
+                .selection
+                .borrow_mut()
+                .press(&scene.paths, item, modifiers);
+            window::repaint(hwnd);
             self.reference_drag = Some(ReferenceDrag {
                 hwnd,
-                start: cursor(),
+                start: point,
                 id: scene.tabs[scene.active].id.clone(),
                 path: scene.paths[item].clone(),
+                release,
+                open_on_release: self.interaction.single_click_files
+                    && !modifiers.ctrl
+                    && !modifiers.shift,
+                tried_ole: false,
             });
             window::capture(hwnd);
+            return;
+        }
+        if matches!(hit, Hit::Body)
+            && scene.widget.is_none()
+            && scene
+                .viewport(view::client(hwnd))
+                .contains(point.x, point.y)
+        {
+            let mut selection = scene.selection.borrow_mut();
+            if !modifiers.ctrl && !modifiers.shift {
+                selection.clear();
+                window::repaint(hwnd);
+            }
+            if self.interaction.marquee_selection {
+                self.marquee = Some(Marquee {
+                    hwnd,
+                    start: point,
+                    base: selection.files.clone(),
+                    modifiers,
+                });
+                window::capture(hwnd);
+            }
             return;
         }
         if !scene.locked && matches!(hit, Hit::Title | Hit::Resize | Hit::Tab(_)) {
@@ -1537,20 +1663,40 @@ impl App {
         }
     }
 
-    fn release_reference(&mut self) -> Result<(), String> {
+    fn release_reference(&mut self, released: POINT) -> Result<(), String> {
         let Some(drag) = self.reference_drag.take() else {
             return Ok(());
         };
         window::release(drag.hwnd);
-        let point = cursor();
-        if point
+        let Some(scene) =
+            window::scene(drag.hwnd).filter(|scene| scene.tabs[scene.active].id == drag.id)
+        else {
+            return Ok(());
+        };
+        if released
             .x
             .abs_diff(drag.start.x)
-            .max(point.y.abs_diff(drag.start.y))
+            .max(released.y.abs_diff(drag.start.y))
             < 5
         {
+            if let Some((Hit::Item(index), _)) = self.hit(drag.hwnd, released)
+                && scene.paths[index] == drag.path
+            {
+                scene
+                    .selection
+                    .borrow_mut()
+                    .release(&drag.path, drag.release);
+                window::repaint(drag.hwnd);
+                if drag.open_on_release {
+                    return self.action(drag.hwnd, Action::Open(drag.path));
+                }
+            }
             return Ok(());
         }
+        if scene.folder {
+            return Ok(());
+        }
+        let point = window::screen(drag.hwnd, released);
         let target = self
             .panels
             .iter()
@@ -1568,11 +1714,40 @@ impl App {
         if let Some(target) = target {
             self.action(
                 drag.hwnd,
-                Action::MoveReference {
-                    path: drag.path,
+                Action::MoveReferences {
+                    paths: scene.selected_paths(),
                     target,
                 },
             )?;
+        }
+        Ok(())
+    }
+
+    fn drag_references(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
+        let Some(drag) = &mut self.reference_drag else {
+            return Ok(());
+        };
+        if drag.tried_ole
+            || point
+                .x
+                .abs_diff(drag.start.x)
+                .max(point.y.abs_diff(drag.start.y))
+                < 5
+        {
+            return Ok(());
+        }
+        drag.tried_ole = true;
+        let Some(scene) =
+            window::scene(hwnd).filter(|scene| scene.tabs[scene.active].id == drag.id)
+        else {
+            return Ok(());
+        };
+        let paths = scene.selected_paths();
+        if let Some(data) = window::shell_file_data(&paths).ok().flatten() {
+            let origin = (!scene.folder).then(|| drag.id.clone());
+            self.reference_drag = None;
+            window::release(hwnd);
+            window::drag_files(&data, origin).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1876,14 +2051,43 @@ impl App {
         let mut rows = Vec::new();
         if let Hit::Item(item) = hit {
             let path = scene.paths[item].clone();
+            {
+                let mut selection = scene.selection.borrow_mut();
+                if !selection.files.contains(&path) {
+                    selection.only(&path);
+                    window::repaint(hwnd);
+                }
+            }
+            let paths = scene.selected_paths();
             rows.push(Row::item("Open", Mark::Open, Action::Open(path.clone())));
+            rows.push(Row::item(
+                "Copy",
+                Mark::Stack,
+                Action::CopyItems(paths.clone()),
+            ));
+            if let Some(folder) = path.parent() {
+                rows.push(Row::item(
+                    "Open containing folder",
+                    Mark::Open,
+                    Action::Explorer(folder.to_owned()),
+                ));
+            }
+            rows.push(Row::item(
+                "Properties",
+                Mark::Settings,
+                Action::ItemProperties(path.clone()),
+            ));
             if !scene.folder {
                 rows.push(Row::item(
-                    "Remove from fence",
+                    if paths.len() > 1 {
+                        "Remove selected references"
+                    } else {
+                        "Remove from fence"
+                    },
                     Mark::Remove,
-                    Action::RemoveItem(path.clone()),
+                    Action::RemoveItems(paths.clone()),
                 ));
-                if path.extension().is_some() {
+                if paths.len() == 1 && path.extension().is_some() {
                     rows.push(Row::item(
                         "Auto-file this type from its folder",
                         Mark::Sort,
@@ -1902,8 +2106,8 @@ impl App {
                         Row::item(
                             zone.title.clone(),
                             Mark::Icon(zone.style.icon),
-                            Action::MoveReference {
-                                path: path.clone(),
+                            Action::MoveReferences {
+                                paths: paths.clone(),
                                 target: zone.id.clone(),
                             },
                         )
@@ -2117,6 +2321,11 @@ impl App {
             rows.push(Row::group("Sort by", Mark::Sort, Self::sort_rows(style)));
         }
         if !scene.folder {
+            rows.push(Row::item(
+                "Paste file references",
+                Mark::Stack,
+                Action::PasteReferences,
+            ));
             rows.push(Row::item("Add sorting rule…", Mark::Sort, Action::NewRule));
             let active = self.active(&self.panels[index].id);
             if self.layout.rules.iter().any(|rule| rule.target == active) {
@@ -2132,6 +2341,7 @@ impl App {
             Row::item("Create fence", Mark::Add, Action::Create),
             Row::item("Draw fence…", Mark::Draw, Action::Draw),
             Self::smart_menu(),
+            Row::item("Fence options…", Mark::Settings, Action::FenceOptions),
             Row::item("Settings…", Mark::Settings, Action::Settings),
             Row::item("Remove fence", Mark::Remove, Action::Remove),
         ]);
@@ -2194,6 +2404,17 @@ impl App {
 
     fn action(&mut self, hwnd: HWND, action: Action) -> Result<(), String> {
         match action {
+            Action::ItemProperties(path) => return system::file_properties(hwnd, &path),
+            Action::CopyItems(paths) => {
+                return window::copy_files(&paths).map_err(|error| error.to_string());
+            }
+            Action::PasteReferences => {
+                let paths = window::clipboard_files();
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                return self.handle(Event::Drop(hwnd, None, paths));
+            }
             Action::Create => return self.new_fence(cursor(), None, None, true),
             Action::Draw => return self.command(Command::Draw),
             Action::Undo => return self.undo(),
@@ -2243,17 +2464,46 @@ impl App {
                     true,
                 );
             }
-            Action::Settings => {
+            Action::Settings | Action::FenceOptions => {
                 if let Some(look) = self.look_file.refresh() {
                     self.host_look = look;
                     self.refresh_look();
                 }
-                if let Some(appearance) = interface::settings(
+                let current = matches!(action, Action::FenceOptions)
+                    .then(|| {
+                        self.index(hwnd)
+                            .map(|index| self.active(&self.panels[index].id).to_owned())
+                    })
+                    .flatten();
+                let fences = self
+                    .layout
+                    .zones
+                    .iter()
+                    .map(|zone| interface::FenceOptions {
+                        id: zone.id.clone(),
+                        title: zone.title.clone(),
+                        style: zone.style,
+                        title_icon: zone.title_icon.clone(),
+                    })
+                    .collect();
+                if let Some(settings) = interface::settings(
                     self.layout.appearance(),
                     &self.host_look,
                     self.look_file.available(),
+                    fences,
+                    current,
                 ) {
-                    self.apply_appearance(appearance)?;
+                    for fence in settings.fences {
+                        if let Some(zone) = self.layout.zone_mut(&fence.id) {
+                            if zone.style.item_view != fence.style.item_view {
+                                self.scroll.remove(&fence.id);
+                            }
+                            zone.style = fence.style;
+                            zone.title_icon = fence.title_icon;
+                        }
+                    }
+                    self.refresh_folders();
+                    self.apply_appearance(settings.appearance)?;
                 }
                 return Ok(());
             }
@@ -2394,24 +2644,30 @@ impl App {
                     self.scroll.remove(&active);
                 }
             }
-            Action::MoveReference {
-                ref path,
+            Action::MoveReferences {
+                ref paths,
                 ref target,
             } => {
-                if let Some(Zone {
-                    content: ZoneContent::Group { items },
-                    ..
-                }) = self.layout.zone_mut(target)
+                if target != &active
+                    && let Some(Zone {
+                        content: ZoneContent::Group { items },
+                        ..
+                    }) = self.layout.zone_mut(target)
                 {
-                    if !items.contains(path) {
-                        items.push(path.clone());
-                    }
+                    let mut known: HashSet<_> = items.iter().cloned().collect();
+                    items.extend(
+                        paths
+                            .iter()
+                            .filter(|path| known.insert((*path).clone()))
+                            .cloned(),
+                    );
                     if let Some(Zone {
                         content: ZoneContent::Group { items },
                         ..
                     }) = self.layout.zone_mut(&active)
                     {
-                        items.retain(|item| item != path);
+                        let moved: HashSet<_> = paths.iter().collect();
+                        items.retain(|item| !moved.contains(item));
                     }
                 }
             }
@@ -2420,6 +2676,17 @@ impl App {
         if let Action::Merge(target) = &action {
             self.layout.merge(&owner, target);
         } else if let Action::Tab(id) = &action {
+            if self.marquee.as_ref().is_some_and(|band| band.hwnd == hwnd) {
+                self.end_marquee(hwnd);
+            }
+            if self
+                .reference_drag
+                .as_ref()
+                .is_some_and(|drag| drag.hwnd == hwnd)
+            {
+                self.reference_drag = None;
+                window::release(hwnd);
+            }
             if self
                 .scroll_drag
                 .as_ref()
@@ -2481,12 +2748,15 @@ impl App {
                         self.layout.rules.retain(|rule| rule.target != active);
                     }
                 }
-                Action::RemoveItem(path) => {
+                Action::RemoveItems(paths) => {
                     if let ZoneContent::Group { items } = &mut zone.content {
-                        items.retain(|item| item != &path);
-                        if !self.layout.rule_exclusions.contains(&path) {
-                            self.layout.rule_exclusions.push(path);
-                        }
+                        let removed: HashSet<_> = paths.iter().collect();
+                        items.retain(|item| !removed.contains(item));
+                        let mut known: HashSet<_> =
+                            self.layout.rule_exclusions.iter().cloned().collect();
+                        self.layout
+                            .rule_exclusions
+                            .extend(paths.into_iter().filter(|path| known.insert(path.clone())));
                     }
                 }
                 Action::Sort(sort) => zone.style.sort = sort,
@@ -2495,6 +2765,8 @@ impl App {
             }
         }
         self.scroll.retain(|id, _| self.layout.zone(id).is_some());
+        self.selections
+            .retain(|id, _| self.layout.zone(id).is_some());
         self.update_assignments();
         self.reconcile()?;
         self.save()
@@ -2513,6 +2785,11 @@ impl App {
     }
 
     fn refresh_look(&mut self) {
+        self.interaction = self
+            .layout
+            .appearance
+            .as_ref()
+            .map_or_else(Default::default, |a| a.interaction);
         self.look = self.host_look.resolved(&self.layout.appearance());
         self.look.apply_glass();
     }
@@ -2676,7 +2953,7 @@ impl App {
                 }
                 if panel.foldable_edge().is_none() {
                     panel.open = true;
-                } else if on_title && panel.armed && !panel.open {
+                } else if self.interaction.hover_peek && on_title && panel.armed && !panel.open {
                     let start = panel.hover_started.get_or_insert(now);
                     if now.duration_since(*start) >= Duration::from_millis(140) {
                         panel.open = true;

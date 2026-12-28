@@ -125,6 +125,7 @@ struct Bitmap {
     presented: SIZE,
     scene: Weak<view::Scene>,
     scroll: view::ScrollFrame,
+    selection_revision: u64,
     label_mask: Option<Box<Bitmap>>,
 }
 
@@ -196,6 +197,7 @@ impl Bitmap {
                 presented: SIZE::default(),
                 scene: Weak::new(),
                 scroll: view::ScrollFrame::default(),
+                selection_revision: 0,
                 label_mask: None,
             })
         }
@@ -243,7 +245,9 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         _ => Bitmap::new(canvas.width as i32, canvas.height as i32)?,
     };
     let scroll = scene.scroll.get();
+    let selection_revision = scene.selection.borrow().revision;
     let redraw = bitmap.scroll != scroll
+        || bitmap.selection_revision != selection_revision
         || bitmap
             .scene
             .upgrade()
@@ -258,6 +262,7 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         render(&bitmap, canvas, scene);
         bitmap.scene = Rc::downgrade(scene);
         bitmap.scroll = scroll;
+        bitmap.selection_revision = selection_revision;
     }
     let result = if redraw || bitmap.presented.cx != size.cx || bitmap.presented.cy != size.cy {
         let blend = BLENDFUNCTION {

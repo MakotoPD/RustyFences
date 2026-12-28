@@ -24,7 +24,7 @@
 
 - Should RustyFiles hide icons that belong to a group? Its desktop could apply this in its icon rendering. Changes to file attributes or shared desktop permissions require a separate decision and a way to undo them.
 - Dragging between groups moves references. Agree on file operations for dragging onto the desktop or into a folder portal, including conflict handling.
-- System-wide indexing, Windows file-dialog integration, and a separate plug-in host require their own integration work.
+- System-wide indexing and Windows file-dialog integration require their own integration work.
 
 ## Code
 
@@ -42,3 +42,20 @@
 | Docking and desktop overlays | `crates/app/src/fence_window/snap.rs`, `crates/app/src/peek.rs`, `crates/app/src/desktop_peek.rs` |
 | Search, undo, and virtual desktops | `crates/app/src/peek_search.rs`, `crates/app/src/app/undo.rs`, `crates/core/src/vdesk.rs`, `crates/platform/src/wallpaper.rs` |
 | Title editing, live resize, and menus | `crates/app/src/rename.rs`, `crates/app/src/fence_window/handler/nc.rs`, `crates/app/src/app/menus.rs` |
+| File selection, keyboard navigation, and settings search | `crates/app/src/fence_window/selection.rs`, `crates/app/src/fence_window/handler/keyboard.rs`, `ui/settings.html` |
+
+## Feature parity checklist
+
+The comparison follows `docs/FEATURES.md` at revision `7301651` of the upstream project.
+
+| Area | Available in RustyFences | Parity work |
+| --- | --- | --- |
+| Desktop and fences | Desktop menu creation, draw-to-create, snap, lock, fit, roll-up and hover, quick hide, virtual desktops and Peek | Desktop icon ownership through the RustyFiles host, first-run organization, unrestricted desktop marquee, multiple-fence selection, auto-height and auto-hide, overlap and push policies, docking guides, per-display layout swapping, and desktop and virtual desktop transition options |
+| Views and appearance | Icons, List and Details, file labels and thumbnails, title icons, tint, shared material and opacity settings, scrollbars | Adjustable columns and grouping, title and label alignment, per-fence font and sizing controls, extra palettes, resize reflow animations, and per-state appearance options |
+| Tabs and folders | Stack, detach, reorder, keyboard cycling, drops onto tabs, folder navigation and type-to-filter | Tab rail positions and hover switching, opening folders in a grouped tab, and configurable portal file operations |
+| Item handling | Click, Ctrl and Shift selection, marquee, keyboard navigation, clipboard, drag copies and links to other applications, batch reference moves and removals, item properties and containing folders | Full shell context menus, file operations and undo, QuickLook, tooltips, file rename, native folder drops, and cross-fence keyboard focus |
+| Rules, search and smart fences | Reference routing, name and wildcard predicates, basic smart presets, filter and Peek search | Rule editor and ordering, shortcut predicates, smart editors and result settings, Everything and pinyin indexing, and system dialog navigation |
+| Settings, profiles and CLI | Appearance, Liquid Glass, snapping and interaction settings, searchable settings, per-fence view and appearance options, JSON import/export, snapshots, daily backups, basic CLI | Multi-fence settings, complete command and schema coverage, layout swaps and migration, per-monitor profiles, plus RustyFiles catalog options for startup and update behavior |
+| Built-in tools | Notes, to-dos and clocks with tab support | Script fences |
+
+Plugin support is outside the RustyFences scope.

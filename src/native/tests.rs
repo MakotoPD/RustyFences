@@ -65,6 +65,9 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(window::scene(first).unwrap().tabs[0].image.is_none());
         let source = directory.join("test-file.txt");
         fs::write(&source, "a file in the test profile").unwrap();
+        let data = window::shell_file_data(std::slice::from_ref(&source)).unwrap().unwrap();
+        assert_eq!(window::file_paths(&data).unwrap(), std::slice::from_ref(&source));
+        drop(data);
         app.handle(Event::Drop(first, None, vec![source.clone(), source.clone()]))
             .unwrap();
         assert!(matches!(&app.layout.zones[0].content, ZoneContent::Group { items } if items == std::slice::from_ref(&source)));
@@ -196,9 +199,9 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
 
         app.action(
             app.panels.iter().find(|panel| &panel.id == active).unwrap().hwnd,
-            Action::MoveReference {
+            Action::MoveReferences {
                 target: target.clone(),
-                path: source.clone(),
+                paths: vec![source.clone()],
             },
         )
         .unwrap();
@@ -294,6 +297,33 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let scene = window::scene(hide).unwrap();
         assert!(scene.scroll.get().visible);
         assert!(matches!(scene.hit(bounds, x, y), Hit::Item(0)));
+        let item = POINT { x, y };
+        app.press(hide, item);
+        assert_eq!(scene.selected_paths(), vec![scene.paths[0].clone()]);
+        app.handle(Event::Release(hide, item)).unwrap();
+        app.handle(Event::Key(hide, window::Key::MoveSelection(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN,
+            Modifiers { ctrl: false, shift: true },
+        ))).unwrap();
+        assert_eq!(scene.selected_paths(), scene.paths[..2]);
+        app.handle(Event::Key(hide, window::Key::SelectAll)).unwrap();
+        assert_eq!(scene.selected_paths(), scene.paths);
+        app.handle(Event::Key(hide, window::Key::Escape)).unwrap();
+        assert!(scene.selected_paths().is_empty());
+        app.press(hide, POINT { x: 2, y });
+        app.move_marquee(hide, POINT { x: x + 5, y: y + px(42, scene.dpi) as i32 });
+        assert!(scene.selection.borrow().marquee.is_some());
+        assert!(scene.selected_paths().len() >= 2);
+        app.end_marquee(hide);
+        app.handle(Event::Key(hide, window::Key::Escape)).unwrap();
+        for ch in "Scroll-19".encode_utf16() {
+            app.handle(Event::Character(hide, ch)).unwrap();
+        }
+        let filtered = window::scene(hide).unwrap();
+        assert_eq!(filtered.paths, vec![directory.join("Scroll-19.txt")]);
+        assert_eq!(filtered.selected_paths(), filtered.paths);
+        app.handle(Event::Key(hide, window::Key::Escape)).unwrap();
+        let scene = window::scene(hide).unwrap();
 
         app.handle(Event::Wheel(hide, -15)).unwrap();
         assert_eq!(scene.scroll.get().offset, 0);

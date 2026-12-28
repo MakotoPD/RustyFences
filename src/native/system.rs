@@ -16,8 +16,8 @@ use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
-    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
-    ShellExecuteW,
+    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
@@ -274,6 +274,22 @@ fn pick_item(hwnd: HWND, folder: bool, title: Option<PCWSTR>) -> Option<PathBuf>
         dialog.Show(Some(hwnd)).ok()?;
         dialog_path(&dialog)
     }
+}
+
+pub fn file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
+    let path = wide(path);
+    let mut args = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpVerb: w!("properties"),
+        lpFile: PCWSTR(path.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: The caller owns the window, the UI thread initialized OLE, and the structure
+    // and both terminated strings remain live through ShellExecuteExW.
+    unsafe { ShellExecuteExW(&mut args) }.map_err(|error| error.to_string())
 }
 
 pub fn open_path(hwnd: HWND, path: &Path) -> bool {

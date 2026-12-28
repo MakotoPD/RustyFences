@@ -1,11 +1,13 @@
 use super::{
     icons,
+    selection::Selection,
     system::{Look, bounds, color, px, rect, wide},
 };
 use rustyfences::layout::{Bounds, Icon, ItemView, Style};
 use rustyfences::placement::{Edge, ItemGrid, Scrollbar, tab_rects, tab_slot};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -44,6 +46,7 @@ pub struct Scene {
     pub active: usize,
     pub paths: Vec<PathBuf>,
     pub scroll: Cell<ScrollFrame>,
+    pub(super) selection: Rc<RefCell<Selection>>,
     pub folder: bool,
     pub portal: Option<Portal>,
     pub widget: Option<Widget>,
@@ -382,7 +385,7 @@ impl Scene {
         Hit::Body
     }
 
-    fn viewport(&self, bounds: Bounds) -> Bounds {
+    pub(super) fn viewport(&self, bounds: Bounds) -> Bounds {
         let top = self.item_top();
         block(
             0,
@@ -410,6 +413,84 @@ impl Scene {
 
     fn scroll_offset(&self, bounds: Bounds) -> u32 {
         self.scroll.get().offset.min(self.max_scroll(bounds))
+    }
+
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
+        let selection = self.selection.borrow();
+        self.paths
+            .iter()
+            .filter(|path| selection.files.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn cursor_grid(&self, bounds: Bounds) -> (usize, usize) {
+        let grid = self.item_grid(bounds.width);
+        let columns = grid.columns as usize;
+        (
+            columns,
+            (self.viewport(bounds).height / grid.height).max(1) as usize * columns,
+        )
+    }
+
+    pub(super) fn item_scroll_delta(&self, bounds: Bounds, index: usize) -> f32 {
+        let grid = self.item_grid(bounds.width);
+        let top = (index / grid.columns as usize) as i32 * grid.height as i32;
+        let bottom = top + grid.height as i32;
+        let offset = self.scroll_offset(bounds) as i32;
+        let page = self.viewport(bounds).height as i32;
+        if top < offset {
+            (top - offset) as f32
+        } else {
+            (bottom - offset - page).max(0) as f32
+        }
+    }
+
+    pub(super) fn keyboard_menu_point(&self, bounds: Bounds) -> (i32, i32) {
+        let selection = self.selection.borrow();
+        let index = selection
+            .focus
+            .as_ref()
+            .and_then(|path| self.paths.iter().position(|item| item == path))
+            .or_else(|| {
+                self.paths
+                    .iter()
+                    .position(|path| selection.files.contains(path))
+            });
+        let viewport = self.viewport(bounds);
+        if let Some(index) = index {
+            let grid = self.item_grid(bounds.width);
+            let area = grid.cell(index, viewport.y - self.scroll_offset(bounds) as i32);
+            if area.bottom() > viewport.y && area.y < viewport.bottom() {
+                return (area.x + px(5, self.dpi) as i32, area.y.max(viewport.y) + 1);
+            }
+        }
+        (px(15, self.dpi) as i32, px(12, self.dpi) as i32)
+    }
+
+    pub(super) fn band_paths(
+        &self,
+        bounds: Bounds,
+        band: Bounds,
+    ) -> impl Iterator<Item = PathBuf> + '_ {
+        let grid = self.item_grid(bounds.width);
+        let viewport = self.viewport(bounds);
+        let offset = self.scroll_offset(bounds);
+        let start = (offset / grid.height) as usize * grid.columns as usize;
+        let top = viewport.y - (offset % grid.height) as i32;
+        self.paths
+            .iter()
+            .skip(start)
+            .enumerate()
+            .map(move |(i, path)| (grid.cell(i, top), path))
+            .take_while(move |(cell, _)| cell.y < viewport.bottom())
+            .filter(move |(cell, _)| {
+                cell.x < band.right()
+                    && cell.right() > band.x
+                    && cell.y < band.bottom()
+                    && cell.bottom() > band.y
+            })
+            .map(|(_, path)| path.clone())
     }
 
     pub fn wheel_distance(&self, bounds: Bounds, delta: i16) -> f32 {
@@ -515,10 +596,14 @@ pub fn fill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
 }
 
 fn fill_pill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
+    fill_rounded(dc, area, area.height.min(area.width), rgb);
+}
+
+fn fill_rounded(dc: HDC, area: Bounds, diameter: u32, rgb: [u8; 3]) {
     // SAFETY: The brush and region belong to this paint call and are deleted after use.
     unsafe {
         let brush = CreateSolidBrush(color(rgb));
-        let diameter = area.height.min(area.width) as i32;
+        let diameter = diameter as i32;
         let region = CreateRoundRectRgn(
             area.x,
             area.y,
@@ -1021,6 +1106,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
     } else {
         let grid = scene.item_grid(b.width);
+        let selection = scene.selection.borrow();
         let start = (offset / grid.height) as usize * grid.columns as usize;
         let top = viewport.y - (offset % grid.height) as i32;
         for (index, path) in scene.paths.iter().skip(start).enumerate() {
@@ -1037,6 +1123,41 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 y: tile.y + y as i32,
                 ..block(x, 0, width, height)
             };
+            let selected = selection.files.contains(path);
+            let keyboard_focus =
+                selection.active && selection.keyboard && selection.focus.as_ref() == Some(path);
+            if selected || keyboard_focus {
+                let focus_color = if selection.active {
+                    accent
+                } else {
+                    scene.look.muted()
+                };
+                let border = at(
+                    x + p(2),
+                    p(1),
+                    tile.width.saturating_sub(p(4)),
+                    tile.height.saturating_sub(p(3)),
+                );
+                if keyboard_focus {
+                    fill_rounded(dc, border, p(9), mix(body, focus_color, 55));
+                }
+                let inset = p(1) * u32::from(keyboard_focus);
+                fill_rounded(
+                    dc,
+                    at(
+                        border.x as u32 + inset,
+                        p(1) + inset,
+                        border.width.saturating_sub(inset * 2),
+                        border.height.saturating_sub(inset * 2),
+                    ),
+                    p(8),
+                    mix(
+                        body,
+                        focus_color,
+                        if selected && selection.active { 24 } else { 12 },
+                    ),
+                );
+            }
             if scene.style.item_view == ItemView::Grid {
                 let preview = icons::thumbnail(path);
                 let logical_edge = match (scene.look.compact_items, preview) {
@@ -1065,7 +1186,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 }
             } else {
                 let alternate = !(start + index).is_multiple_of(2);
-                if scene.backdrop || alternate {
+                if !selected && !keyboard_focus && (scene.backdrop || alternate) {
                     fill(
                         dc,
                         tile,
@@ -1116,6 +1237,43 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     }
                 }
             }
+        }
+        if let Some(band) = selection.marquee {
+            let thickness = p(1);
+            fill(
+                dc,
+                Bounds {
+                    height: thickness,
+                    ..band
+                },
+                accent,
+            );
+            fill(
+                dc,
+                Bounds {
+                    y: band.bottom().saturating_sub_unsigned(thickness),
+                    height: thickness,
+                    ..band
+                },
+                accent,
+            );
+            fill(
+                dc,
+                Bounds {
+                    width: thickness,
+                    ..band
+                },
+                accent,
+            );
+            fill(
+                dc,
+                Bounds {
+                    x: band.right().saturating_sub_unsigned(thickness),
+                    width: thickness,
+                    ..band
+                },
+                accent,
+            );
         }
     }
     drop(label_clip);

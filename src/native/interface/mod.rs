@@ -5,6 +5,7 @@ mod surface;
 
 #[cfg(test)]
 pub(crate) use menu::test_cascade;
+pub(super) use settings::{FenceOptions, SettingsResult};
 
 use super::system::Look;
 use gpui::{App, QuitMode};
@@ -37,7 +38,9 @@ enum Request {
         appearance: Appearance,
         host: Look,
         available: bool,
-        reply: mpsc::Sender<Appearance>,
+        fences: Vec<FenceOptions>,
+        current: Option<String>,
+        reply: mpsc::Sender<SettingsResult>,
     },
 }
 
@@ -56,8 +59,10 @@ fn serve(app: &mut App, request: Request) {
             appearance,
             host,
             available,
+            fences,
+            current,
             reply,
-        } => settings::show(app, appearance, host, available, reply),
+        } => settings::show(app, appearance, host, available, fences, current, reply),
     }
 }
 
@@ -206,11 +211,19 @@ pub fn menu<T>(
     actions.get_mut(selected)?.take()
 }
 
-pub fn settings(appearance: Appearance, host: &Look, available: bool) -> Option<Appearance> {
+pub fn settings(
+    appearance: Appearance,
+    host: &Look,
+    available: bool,
+    fences: Vec<FenceOptions>,
+    current: Option<String>,
+) -> Option<SettingsResult> {
     request(|reply| Request::Settings {
         appearance,
         host: host.clone(),
         available,
+        fences,
+        current,
         reply,
     })
 }

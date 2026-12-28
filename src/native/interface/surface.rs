@@ -60,6 +60,21 @@ impl Palette {
     }
 }
 
+pub fn apply_controls(app: &mut gpui::App, look: &Look) {
+    let p = Palette::from(look);
+    app.set_global(rf_ui::Theme {
+        dark: look.dark(),
+        material: rf_ui::look::Material::Automatic,
+        card: p.card,
+        text: p.text,
+        text_secondary: p.muted,
+        border: p.border,
+        accent: p.accent,
+        font_family: look.font.clone().into(),
+        animations: || true,
+    });
+}
+
 pub fn popup(look: &Look, glass: bool) -> Popup {
     use rf_ui::look::Material as M;
     let mode = match look.menu_material.as_str() {

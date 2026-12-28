@@ -1,6 +1,8 @@
 use super::*;
 use std::path::Path;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+};
 
 impl App {
     pub(super) fn request_frame(&mut self) {
@@ -68,7 +70,8 @@ impl App {
             return false;
         };
         let max = scene.max_scroll(panel.full);
-        let visible = hovered && panel.progress == 1. && max > 0;
+        let visible =
+            (hovered || self.interaction.always_show_scrollbars) && panel.progress == 1. && max > 0;
         let id = &scene.tabs[scene.active].id;
         let (offset, advancing) = self.scroll.get_mut(id).map_or((0, false), |scroll| {
             let advancing = scroll.advance(time.min(0.05), max, animate);
@@ -192,6 +195,67 @@ impl App {
             window::Key::Redo => self.redo(),
             window::Key::Filter => self.action(hwnd, Action::Filter),
             window::Key::Rename => self.action(hwnd, Action::Rename),
+            window::Key::Backspace => {
+                if let Some(scene) = window::scene(hwnd)
+                    && let Some(query) = self.filters.get_mut(&scene.tabs[scene.active].id)
+                    && query.pop().is_some()
+                {
+                    if let Some(index) = self.index(hwnd) {
+                        self.refresh_typed_filter(index);
+                    }
+                    return Ok(());
+                }
+                self.action(hwnd, Action::Navigate(Navigate::Up))
+            }
+            window::Key::Properties => {
+                if let Some(path) =
+                    window::scene(hwnd).and_then(|scene| scene.selected_paths().into_iter().next())
+                {
+                    self.action(hwnd, Action::ItemProperties(path))?;
+                }
+                Ok(())
+            }
+            window::Key::ContextForSelection => {
+                if let Some(scene) = window::scene(hwnd) {
+                    let (x, y) = scene.keyboard_menu_point(view::client(hwnd));
+                    self.context(hwnd, window::screen(hwnd, POINT { x, y }))?;
+                    self.anchor();
+                }
+                Ok(())
+            }
+            window::Key::CopySelection => {
+                if let Some(scene) = window::scene(hwnd).filter(|scene| scene.compact.is_none()) {
+                    self.action(hwnd, Action::CopyItems(scene.selected_paths()))?;
+                }
+                Ok(())
+            }
+            window::Key::PasteReferences => self.action(hwnd, Action::PasteReferences),
+            window::Key::Escape => {
+                if self.drawing.is_some()
+                    || self.drag.is_some()
+                    || self.scroll_drag.is_some()
+                    || self.reference_drag.is_some()
+                    || self.marquee.is_some()
+                {
+                    self.handle(Event::Cancel(hwnd))?;
+                } else if let Some(scene) = window::scene(hwnd) {
+                    let id = scene.tabs[scene.active].id.as_str();
+                    if self.filters.remove(id).is_some() {
+                        self.scroll.remove(id);
+                        if let Some(index) = self.index(hwnd) {
+                            self.draw(index);
+                        }
+                    } else {
+                        scene.selection.borrow_mut().clear();
+                        window::repaint(hwnd);
+                    }
+                }
+                Ok(())
+            }
+            window::Key::SelectAll
+            | window::Key::OpenSelection
+            | window::Key::ToggleSelection
+            | window::Key::MoveSelection(..) => self.file_key(hwnd, key),
             window::Key::Back => self.action(hwnd, Action::Navigate(Navigate::Back)),
             window::Key::Forward => self.action(hwnd, Action::Navigate(Navigate::Forward)),
             window::Key::Up => self.action(hwnd, Action::Navigate(Navigate::Up)),
@@ -206,6 +270,172 @@ impl App {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn type_filter(&mut self, hwnd: HWND, unit: u16) {
+        if !self.interaction.type_to_filter {
+            return;
+        }
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        let Some(scene) =
+            window::scene(hwnd).filter(|scene| scene.widget.is_none() && scene.compact.is_none())
+        else {
+            return;
+        };
+        let id = &scene.tabs[scene.active].id;
+        if (0xd800..=0xdbff).contains(&unit) {
+            self.pending_char = Some((hwnd, unit));
+            return;
+        }
+        let high = self.pending_char.take().filter(|(owner, _)| *owner == hwnd);
+        let code = if (0xdc00..=0xdfff).contains(&unit) {
+            high.and_then(|(_, high)| char::decode_utf16([high, unit]).next()?.ok())
+        } else {
+            char::from_u32(u32::from(unit))
+        };
+        let Some(code) = code else {
+            return;
+        };
+        if code.is_whitespace() && self.filters.get(id).is_none_or(String::is_empty) {
+            return;
+        }
+        self.filters.entry(id.clone()).or_default().push(code);
+        self.refresh_typed_filter(index);
+    }
+
+    fn refresh_typed_filter(&mut self, index: usize) {
+        let hwnd = self.panels[index].hwnd;
+        let id = self.active(&self.panels[index].id).to_owned();
+        if self.filters.get(&id).is_some_and(String::is_empty) {
+            self.filters.remove(&id);
+        }
+        self.scroll.remove(&id);
+        self.draw(index);
+        if let Some(scene) = window::scene(hwnd) {
+            let mut selection = scene.selection.borrow_mut();
+            if let Some(path) = scene.paths.first() {
+                selection.only(path);
+            } else {
+                selection.clear();
+            }
+        }
+    }
+
+    fn file_key(&mut self, hwnd: HWND, key: window::Key) -> Result<(), String> {
+        let (Some(index), Some(scene)) = (self.index(hwnd), window::scene(hwnd)) else {
+            return Ok(());
+        };
+        if scene.compact.is_some() || scene.paths.is_empty() {
+            return Ok(());
+        }
+        let mut selection = scene.selection.borrow_mut();
+        let cursor = selection
+            .focus
+            .as_ref()
+            .and_then(|path| scene.paths.iter().position(|item| item == path));
+        match key {
+            window::Key::SelectAll => {
+                selection.files = scene.paths.iter().cloned().collect();
+                selection.changed();
+            }
+            window::Key::ToggleSelection => {
+                if let Some(path) = cursor.map(|i| scene.paths[i].clone()) {
+                    if !selection.files.remove(&path) {
+                        selection.files.insert(path);
+                    }
+                    selection.changed();
+                }
+            }
+            window::Key::OpenSelection => {
+                let path = cursor
+                    .map(|i| &scene.paths[i])
+                    .filter(|path| selection.files.contains(*path))
+                    .or_else(|| {
+                        scene
+                            .paths
+                            .iter()
+                            .find(|path| selection.files.contains(*path))
+                    })
+                    .cloned();
+                drop(selection);
+                if let Some(path) = path {
+                    return self.action(hwnd, Action::Open(path));
+                }
+                return Ok(());
+            }
+            window::Key::MoveSelection(key, modifiers) => {
+                let bounds = self.panels[index].full;
+                let (columns, page) = scene.cursor_grid(bounds);
+                let last = scene.paths.len() - 1;
+                let next = match (key, cursor) {
+                    (VK_END, _) => last,
+                    (VK_HOME, _) | (_, None) => 0,
+                    (VK_LEFT, Some(i)) => i.saturating_sub(1),
+                    (VK_RIGHT, Some(i)) => (i + 1).min(last),
+                    (VK_UP, Some(i)) => i.saturating_sub(columns),
+                    (VK_DOWN, Some(i)) => (i + columns).min(last),
+                    (VK_PRIOR, Some(i)) => i.saturating_sub(page),
+                    (VK_NEXT, Some(i)) => (i + page).min(last),
+                    _ => return Ok(()),
+                };
+                selection.cursor(&scene.paths, next, modifiers);
+                drop(selection);
+                let offset =
+                    scene.scroll.get().offset as f32 + scene.item_scroll_delta(bounds, next);
+                self.scroll
+                    .entry(scene.tabs[scene.active].id.clone())
+                    .or_default()
+                    .jump(offset, scene.max_scroll(bounds));
+                self.update_scroll(index, 0., scene.scroll.get().visible, false);
+                window::repaint(hwnd);
+                return Ok(());
+            }
+            _ => {}
+        }
+        window::repaint(hwnd);
+        Ok(())
+    }
+
+    pub(super) fn move_marquee(&mut self, hwnd: HWND, point: POINT) {
+        if let Some(band) = &self.marquee
+            && let Some(scene) = window::scene(hwnd)
+        {
+            let bounds = view::client(hwnd);
+            let viewport = scene.viewport(bounds);
+            let current = POINT {
+                x: point.x.clamp(viewport.x, viewport.right()),
+                y: point.y.clamp(viewport.y, viewport.bottom()),
+            };
+            let rect = rectangle(band.start, current);
+            if rect.width.max(rect.height) >= 4 && rect.width > 0 && rect.height > 0 {
+                let items = scene.band_paths(bounds, rect);
+                scene
+                    .selection
+                    .borrow_mut()
+                    .marquee(rect, &band.base, items, band.modifiers);
+                window::repaint(hwnd);
+            } else {
+                let mut selection = scene.selection.borrow_mut();
+                if selection.marquee.take().is_some() {
+                    selection.files.clone_from(&band.base);
+                    selection.changed();
+                    window::repaint(hwnd);
+                }
+            }
+        }
+    }
+
+    pub(super) fn end_marquee(&mut self, hwnd: HWND) {
+        self.marquee = None;
+        if let Some(scene) = window::scene(hwnd) {
+            let mut selection = scene.selection.borrow_mut();
+            selection.marquee = None;
+            selection.changed();
+            window::repaint(hwnd);
+        }
+        window::release(hwnd);
     }
 
     pub(super) fn smart(&mut self, hwnd: HWND, preset: SmartPreset) -> Result<(), String> {

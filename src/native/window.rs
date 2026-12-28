@@ -1,3 +1,4 @@
+use super::selection::Modifiers;
 use super::system::{cursor, wide};
 use super::view::{self, Scene};
 use rustyfences::layout::Bounds;
@@ -8,16 +9,16 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ScreenToClient};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Ref, implement, w};
+use windows::core::{BOOL, PCWSTR, Ref, implement, w};
 
 const TRAY: u32 = WM_APP + 1;
 const WAKE: u32 = WM_APP + 2;
@@ -49,6 +50,7 @@ pub enum Event {
     TrayRestart,
     Close(HWND),
     Press(HWND, POINT),
+    ItemPress(HWND, POINT, Modifiers),
     Release(HWND, POINT),
     Move(HWND, POINT),
     Double(HWND, POINT),
@@ -56,9 +58,12 @@ pub enum Event {
     Wheel(HWND, i16),
     Zoom(HWND, i16),
     Key(HWND, Key),
+    Character(HWND, u16),
     Cancel(HWND),
+    Focus(HWND, bool),
     FinishName(HWND, bool),
     Drop(HWND, Option<String>, Vec<PathBuf>),
+    MoveDrop(String, String, Vec<PathBuf>),
     Refresh,
     GlassPaintFailed(HWND),
 }
@@ -73,6 +78,16 @@ pub enum Key {
     Forward,
     Up,
     Rename,
+    Escape,
+    SelectAll,
+    CopySelection,
+    PasteReferences,
+    OpenSelection,
+    ToggleSelection,
+    MoveSelection(VIRTUAL_KEY, Modifiers),
+    Properties,
+    ContextForSelection,
+    Backspace,
 }
 
 thread_local! {
@@ -80,6 +95,7 @@ thread_local! {
     static SCENES: RefCell<HashMap<isize, Rc<Scene>>> = RefCell::new(HashMap::new());
     pub static DRAW_BOX: Cell<Option<Bounds>> = const { Cell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
+    static DRAG_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub fn scene(hwnd: HWND) -> Option<Rc<Scene>> {
@@ -142,6 +158,14 @@ pub fn local(hwnd: HWND, mut p: POINT) -> POINT {
         let _ = ScreenToClient(hwnd, &mut p);
     }
     p
+}
+
+pub fn screen(hwnd: HWND, mut point: POINT) -> POINT {
+    // SAFETY: The pointer is writable and the window is owned by this UI thread.
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut point);
+    }
+    point
 }
 
 pub fn capture(hwnd: HWND) {
@@ -328,6 +352,14 @@ unsafe extern "system" fn surface_proc(
         {
             return LRESULT(MA_NOACTIVATE as isize);
         }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if wp.0 & 0x000c != 0 => queue(Event::ItemPress(
+            hwnd,
+            point(lp),
+            Modifiers {
+                ctrl: wp.0 & 0x0008 != 0,
+                shift: wp.0 & 0x0004 != 0,
+            },
+        )),
         WM_LBUTTONDOWN => queue(Event::Press(hwnd, point(lp))),
         WM_MOUSEMOVE => queue(Event::Move(hwnd, point(lp))),
         WM_LBUTTONUP => queue(Event::Release(hwnd, point(lp))),
@@ -347,24 +379,49 @@ unsafe extern "system" fn surface_proc(
             if lp.0 == -1 { cursor() } else { point(lp) },
         )),
         WM_CAPTURECHANGED | WM_CANCELMODE => queue(Event::Cancel(hwnd)),
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => queue(Event::Cancel(hwnd)),
-        WM_KEYDOWN => {
+        WM_SETFOCUS | WM_KILLFOCUS => queue(Event::Focus(hwnd, message == WM_SETFOCUS)),
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => queue(Event::Key(hwnd, Key::Escape)),
+        WM_CHAR if wp.0 >= 32 && wp.0 != 127 => queue(Event::Character(hwnd, wp.0 as u16)),
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             // SAFETY: GetKeyState reads the modifier state for this window's message.
             let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
             let key = match (VIRTUAL_KEY(wp.0 as u16), held(VK_CONTROL), held(VK_MENU)) {
                 (VK_Z, true, _) => Some(if held(VK_SHIFT) { Key::Redo } else { Key::Undo }),
                 (VK_Y, true, _) => Some(Key::Redo),
                 (VK_F, true, _) => Some(Key::Filter),
+                (VK_A, true, false) => Some(Key::SelectAll),
+                (VK_C, true, false) => Some(Key::CopySelection),
+                (VK_V, true, false) => Some(Key::PasteReferences),
+                (VK_SPACE, true, false) => Some(Key::ToggleSelection),
+                (VK_RETURN, false, false) => Some(Key::OpenSelection),
+                (VK_RETURN, false, true) => Some(Key::Properties),
+                (VK_APPS, _, _) => Some(Key::ContextForSelection),
+                (VK_F10, false, _) if held(VK_SHIFT) => Some(Key::ContextForSelection),
                 (VK_F2, false, false) => Some(Key::Rename),
                 (VK_TAB, true, _) => Some(Key::Cycle(held(VK_SHIFT))),
                 (VK_LEFT, _, true) => Some(Key::Back),
                 (VK_RIGHT, _, true) => Some(Key::Forward),
                 (VK_UP, _, true) => Some(Key::Up),
-                (VK_BACK, false, false) => Some(Key::Up),
+                (VK_BACK, false, false) => Some(Key::Backspace),
+                (
+                    key @ (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR
+                    | VK_NEXT),
+                    ctrl,
+                    false,
+                ) => Some(Key::MoveSelection(
+                    key,
+                    Modifiers {
+                        ctrl,
+                        shift: held(VK_SHIFT),
+                    },
+                )),
                 _ => None,
             };
             if let Some(key) = key {
                 queue(Event::Key(hwnd, key));
+            } else if message == WM_SYSKEYDOWN {
+                // SAFETY: Unhandled system keys continue through the standard Windows behavior.
+                return unsafe { DefWindowProcW(hwnd, message, wp, lp) };
             }
         }
         WM_CLOSE => queue(Event::Close(hwnd)),
@@ -672,7 +729,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
     fn Drop(
         &self,
         data: Ref<IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
@@ -681,35 +738,134 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         if !self.set_effect(effect, supported && tab.is_some()) {
             return Ok(());
         }
-        // SAFETY: GetData returns an owned medium for CF_HDROP; only its HGLOBAL variant is read
-        // after checking the type. DragQueryFileW writes to each length-checked buffer.
-        let paths = unsafe {
-            let mut medium = data
-                .as_ref()
-                .ok_or(windows::core::Error::from_hresult(E_POINTER))?
-                .GetData(&format())?;
-            let mut paths = Vec::new();
-            if medium.tymed == TYMED_HGLOBAL.0 as u32 {
-                let drop = HDROP(medium.u.hGlobal.0);
-                for index in 0..DragQueryFileW(drop, u32::MAX, None).min(10_000) {
-                    let length = DragQueryFileW(drop, index, None);
-                    if length == 0 || length > 32_767 {
-                        continue;
-                    }
-                    let mut path = vec![0u16; length as usize + 1];
-                    let copied = DragQueryFileW(drop, index, Some(&mut path));
-                    paths.push(PathBuf::from(OsString::from_wide(&path[..copied as usize])));
-                }
-            }
-            ReleaseStgMedium(&mut medium);
-            paths
-        };
+        let paths = file_paths(
+            data.as_ref()
+                .ok_or(windows::core::Error::from_hresult(E_POINTER))?,
+        )?;
         if paths.is_empty() {
             self.set_effect(effect, false);
         } else {
-            queue(Event::Drop(self.hwnd, tab, paths));
+            let origin = if keys.contains(MK_CONTROL) {
+                None
+            } else {
+                DRAG_ORIGIN.with_borrow(Clone::clone)
+            };
+            match (origin, tab) {
+                (Some(source), Some(target)) if source != target => {
+                    queue(Event::MoveDrop(source, target, paths))
+                }
+                (Some(_), _) => {}
+                (_, tab) => queue(Event::Drop(self.hwnd, tab, paths)),
+            }
             wake(self.hwnd);
         }
         Ok(())
     }
+}
+
+pub(super) fn file_paths(data: &IDataObject) -> windows::core::Result<Vec<PathBuf>> {
+    // SAFETY: GetData returns an owned medium for CF_HDROP. Query only the checked HGLOBAL
+    // variant, give DragQueryFileW a sized buffer, and release the medium exactly once.
+    unsafe {
+        let mut medium = data.GetData(&format())?;
+        let mut paths = Vec::new();
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let drop = HDROP(medium.u.hGlobal.0);
+            for index in 0..DragQueryFileW(drop, u32::MAX, None).min(10_000) {
+                let length = DragQueryFileW(drop, index, None);
+                if length == 0 || length > 32_767 {
+                    continue;
+                }
+                let mut path = vec![0u16; length as usize + 1];
+                let copied = DragQueryFileW(drop, index, Some(&mut path));
+                if copied != 0 {
+                    paths.push(PathBuf::from(OsString::from_wide(&path[..copied as usize])));
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        Ok(paths)
+    }
+}
+
+pub fn clipboard_files() -> Vec<PathBuf> {
+    // SAFETY: The fence UI thread initialized OLE, and the returned interface owns its reference.
+    let data = unsafe { OleGetClipboard() };
+    data.and_then(|data| file_paths(&data)).unwrap_or_default()
+}
+
+pub fn shell_file_data(paths: &[PathBuf]) -> windows::core::Result<Option<IDataObject>> {
+    // SAFETY: The UI thread initialized OLE. Each parsed PIDL is kept until the shell has built
+    // the item array and then freed with the COM allocator.
+    unsafe {
+        let ids: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let path = wide(path);
+                let mut id = std::ptr::null_mut();
+                let result = SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut id, 0, None);
+                if result.is_err() {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(id.cast()));
+                    return None;
+                }
+                (!id.is_null()).then_some(id.cast_const())
+            })
+            .collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let items = SHCreateShellItemArrayFromIDLists(&ids);
+        for id in ids {
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.cast_mut().cast()));
+        }
+        items?.BindToHandler(None, &BHID_DataObject).map(Some)
+    }
+}
+
+pub fn copy_files(paths: &[PathBuf]) -> windows::core::Result<()> {
+    let Some(data) = shell_file_data(paths)? else {
+        return Ok(());
+    };
+    // SAFETY: The current thread initialized OLE and the shell data object is live for both calls.
+    unsafe {
+        OleSetClipboard(&data)?;
+        OleFlushClipboard()
+    }
+}
+
+#[implement(IDropSource)]
+struct FileDrag;
+
+impl IDropSource_Impl for FileDrag_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        if escape.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if !keys.contains(MK_LBUTTON) {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, _: DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+pub fn drag_files(data: &IDataObject, origin: Option<String>) -> windows::core::Result<()> {
+    let source: IDropSource = FileDrag.into();
+    let mut effect = DROPEFFECT_NONE;
+    DRAG_ORIGIN.set(origin);
+    // SAFETY: Called after a pointer press on the OLE-initialized UI thread. The interfaces and
+    // writable result remain live throughout this synchronous copy-or-link operation.
+    let result = unsafe {
+        DoDragDrop(
+            data,
+            &source,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        )
+    };
+    DRAG_ORIGIN.set(None);
+    result.ok()
 }

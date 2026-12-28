@@ -170,6 +170,36 @@ pub struct Appearance {
     pub desktop_double_click: bool,
     #[serde(skip_serializing_if = "Snapping::is_default")]
     pub snapping: Snapping,
+    #[serde(skip_serializing_if = "Interaction::is_default")]
+    pub interaction: Interaction,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Interaction {
+    pub single_click_files: bool,
+    pub marquee_selection: bool,
+    pub always_show_scrollbars: bool,
+    pub hover_peek: bool,
+    pub type_to_filter: bool,
+}
+
+impl Interaction {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Interaction {
+    fn default() -> Self {
+        Self {
+            single_click_files: false,
+            marquee_selection: true,
+            always_show_scrollbars: false,
+            hover_peek: true,
+            type_to_filter: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -218,6 +248,7 @@ impl Default for Appearance {
             hide_file_names: false,
             desktop_double_click: true,
             snapping: Snapping::default(),
+            interaction: Interaction::default(),
         }
     }
 }
