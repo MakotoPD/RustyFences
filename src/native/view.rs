@@ -199,6 +199,23 @@ impl Scene {
         self.tabs.len() > 1 && self.tab_range(width).1.len() < self.tabs.len()
     }
 
+    fn roll_button(&self, bounds: Bounds) -> Bounds {
+        let p = |value| px(value, self.dpi);
+        if self.vertical_title() {
+            let size = p(30).min(bounds.height);
+            block(0, bounds.height - size, bounds.width, size)
+        } else {
+            let inset = p(4).min(bounds.width);
+            let width = p(30).min(bounds.width - inset);
+            block(
+                bounds.width - inset - width,
+                0,
+                width,
+                p(HEADER).min(bounds.height),
+            )
+        }
+    }
+
     pub fn insertion_slot(&self, width: u32, x: i32) -> usize {
         if self.compact.is_some() || self.tabs.len() == 1 {
             return self.tabs.len();
@@ -290,10 +307,9 @@ impl Scene {
             return Hit::Body;
         }
         let (x, y) = (x as u32, y as u32);
+        let roll_hit = self.roll_button(b).contains(x as i32, y as i32);
         if self.compact.is_some() {
-            if self.vertical_title() && y >= b.height.saturating_sub(px(26, self.dpi))
-                || !self.vertical_title() && x >= b.width.saturating_sub(px(34, self.dpi))
-            {
+            if roll_hit {
                 return Hit::Roll;
             }
             return Hit::Title;
@@ -304,7 +320,7 @@ impl Scene {
         }
         if y < px(HEADER, self.dpi) {
             if self.title_hot {
-                if x >= b.width.saturating_sub(px(32, self.dpi)) {
+                if roll_hit {
                     return Hit::Roll;
                 }
                 if self.widget.is_none() && x >= b.width.saturating_sub(px(57, self.dpi)) {
@@ -452,6 +468,49 @@ fn fill_pill(dc: HDC, area: Bounds, rgb: [u8; 3]) {
     }
 }
 
+// Two rounded strokes sampled at pixel centers so the control is independent of the UI font.
+fn paint_chevron(dc: HDC, area: Bounds, direction: Edge, dpi: u32, bg: [u8; 3], ink: [u8; 3]) {
+    let scale = dpi as f32 / 96.;
+    let cx = area.x as f32 + area.width as f32 / 2.;
+    let cy = area.y as f32 + area.height as f32 / 2.;
+    let reach = (7. * scale).ceil() as i32;
+    let (left, apex, right) = (
+        (-5. * scale, -2.5 * scale),
+        (0., 2.5 * scale),
+        (5. * scale, -2.5 * scale),
+    );
+    let distance = |x: f32, y: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+        (x - ax - t * dx).hypot(y - ay - t * dy)
+    };
+    for y in (cy as i32 - reach).max(area.y)..(cy as i32 + reach).min(area.bottom()) {
+        for x in (cx as i32 - reach).max(area.x)..(cx as i32 + reach).min(area.right()) {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let (dx, dy) = match direction {
+                Edge::Bottom => (dx, dy),
+                Edge::Top => (dx, -dy),
+                Edge::Right => (dy, dx),
+                Edge::Left => (dy, -dx),
+            };
+            let coverage = (0.78 * scale + 0.5
+                - distance(dx, dy, left, apex).min(distance(dx, dy, apex, right)))
+            .clamp(0., 1.);
+            if coverage > 0. {
+                // SAFETY: The paint DC is live, and the pixel is inside the control's bounds.
+                unsafe {
+                    let _ = SetPixelV(
+                        dc,
+                        x,
+                        y,
+                        color(mix(bg, ink, (coverage * 100.).round() as u16)),
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct Text<'a> {
     dc: HDC,
     look: &'a Look,
@@ -591,6 +650,12 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     } else {
         (scene.title_color(), scene.title_ink())
     };
+    let chevron_bg = if scene.layered {
+        header
+    } else {
+        scene.title_hover_color()
+    };
+    let chevron_ink = mix(chevron_bg, ink, if scene.title_hot { 91 } else { 75 });
     if scene.vertical_title() {
         fill(dc, b, header);
         if !scene.layered
@@ -613,16 +678,18 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             false,
             DT_CENTER,
         );
-        text.draw_aligned(
-            block(0, b.height.saturating_sub(p(26)), b.width, p(22)),
-            if scene.compact == Some(Edge::Left) {
-                "›"
-            } else {
-                "‹"
-            },
-            ink,
-            false,
-            DT_CENTER,
+        let direction = if scene.compact == Some(Edge::Left) {
+            Edge::Right
+        } else {
+            Edge::Left
+        };
+        paint_chevron(
+            dc,
+            scene.roll_button(b),
+            direction,
+            scene.dpi,
+            chevron_bg,
+            chevron_ink,
         );
         return images;
     }
@@ -652,22 +719,29 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             false,
             DT_CENTER,
         );
-        text.draw_aligned(
-            block(b.width.saturating_sub(p(27)), 0, p(21), heading),
-            "⌄",
-            ink,
-            true,
-            DT_CENTER,
+        paint_chevron(
+            dc,
+            scene.roll_button(b),
+            Edge::Bottom,
+            scene.dpi,
+            chevron_bg,
+            chevron_ink,
         );
         return images;
     }
     if scene.title_hot {
-        text.draw_aligned(
-            block(b.width.saturating_sub(p(32)), 0, p(24), heading),
-            if scene.can_pin { "⌄" } else { "⌃" },
-            ink,
-            true,
-            DT_CENTER,
+        let direction = if scene.can_pin {
+            Edge::Bottom
+        } else {
+            Edge::Top
+        };
+        paint_chevron(
+            dc,
+            scene.roll_button(b),
+            direction,
+            scene.dpi,
+            chevron_bg,
+            chevron_ink,
         );
         if scene.widget.is_none() {
             let left = b.width.saturating_sub(p(51));

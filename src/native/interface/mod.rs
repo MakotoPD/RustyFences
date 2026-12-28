@@ -9,9 +9,14 @@ pub(crate) use menu::test_cascade;
 use super::system::Look;
 use gpui::{App, QuitMode};
 use rustyfences::layout::Appearance;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Duration;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 enum Request {
@@ -25,6 +30,7 @@ enum Request {
         look: Look,
         point: POINT,
         glass: bool,
+        invocation: menu::Invocation,
         reply: mpsc::Sender<usize>,
     },
     Settings {
@@ -43,8 +49,9 @@ fn serve(app: &mut App, request: Request) {
             look,
             point,
             glass,
+            invocation,
             reply,
-        } => menu::show(app, rows, look, point, glass, reply),
+        } => menu::show(app, rows, look, point, glass, invocation, reply),
         Request::Settings {
             appearance,
             host,
@@ -115,6 +122,13 @@ fn sender() -> Option<&'static async_channel::Sender<Request>> {
 }
 
 fn request<T>(make: impl FnOnce(mpsc::Sender<T>) -> Request) -> Option<T> {
+    request_modal(make, None)
+}
+
+fn request_modal<T>(
+    make: impl FnOnce(mpsc::Sender<T>) -> Request,
+    cancel_menu: Option<&AtomicBool>,
+) -> Option<T> {
     let (reply, result) = mpsc::channel();
     sender()?.send_blocking(make(reply)).ok()?;
     loop {
@@ -129,8 +143,30 @@ fn request<T>(make: impl FnOnce(mpsc::Sender<T>) -> Request) -> Option<T> {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
+                    if let Some(cancel) = cancel_menu {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                     PostQuitMessage(msg.wParam.0 as i32);
                     return None;
+                }
+                if let Some(cancel) = cancel_menu {
+                    // A click delivered to this thread is outside the GPUI menu. Escape can
+                    // also land here when Windows keeps keyboard focus on the fence.
+                    if matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN
+                            | WM_RBUTTONDOWN
+                            | WM_MBUTTONDOWN
+                            | WM_LBUTTONDBLCLK
+                            | WM_RBUTTONDBLCLK
+                            | WM_MBUTTONDBLCLK
+                    ) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    if msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_ESCAPE.0) {
+                        cancel.store(true, Ordering::Relaxed);
+                        continue;
+                    }
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -140,6 +176,7 @@ fn request<T>(make: impl FnOnce(mpsc::Sender<T>) -> Request) -> Option<T> {
 }
 
 pub fn menu<T>(
+    owner: HWND,
     rows: Vec<super::menu::Row<T>>,
     look: &Look,
     point: POINT,
@@ -147,13 +184,25 @@ pub fn menu<T>(
 ) -> Option<T> {
     let mut actions = Vec::new();
     let rows = menu::Entry::collect(rows, &mut actions);
-    let selected = request(|reply| Request::Menu {
-        rows,
-        look: look.clone(),
-        point,
-        glass,
-        reply,
-    })?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    // SAFETY: The caller owns this window. These calls request focus and record the actual
+    // foreground, which can remain on the invoking window during the popup's lifetime.
+    let foreground = unsafe {
+        let _ = SetForegroundWindow(owner);
+        GetForegroundWindow()
+    };
+    let invocation = menu::Invocation::new(owner, foreground, cancel.clone());
+    let selected = request_modal(
+        |reply| Request::Menu {
+            rows,
+            look: look.clone(),
+            point,
+            glass,
+            invocation,
+            reply,
+        },
+        Some(&cancel),
+    )?;
     actions.get_mut(selected)?.take()
 }
 

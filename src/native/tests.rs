@@ -167,6 +167,10 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let saved = system::load(&file).unwrap();
         assert_eq!(saved.stacks.len(), 1);
         let active = &saved.stacks[0].active;
+        app.action(second, Action::Tab(target.clone())).unwrap();
+        let changed = window::scene(second).unwrap();
+        assert_eq!(changed.tabs[changed.active].id, target);
+        app.action(second, Action::Tab(active.clone())).unwrap();
         assert_eq!(saved.zone(active).unwrap().style.show_names, Some(false));
         assert!(!window::scene(second).unwrap().show_names);
         assert_eq!(fs::read_to_string(&source).unwrap(), "a file in the test profile");

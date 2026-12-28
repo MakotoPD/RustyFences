@@ -1828,7 +1828,6 @@ impl App {
         let Some((hit, scene)) = self.hit(hwnd, window::local(hwnd, point)) else {
             return Ok(());
         };
-        window::focus(hwnd);
         let style = scene.style;
         let mut rows = Vec::new();
         if let Hit::Item(item) = hit {
@@ -2140,11 +2139,8 @@ impl App {
     }
 
     fn menu<T>(&self, owner: HWND, point: POINT, rows: Vec<Row<T>>) -> Option<T> {
-        // SAFETY: A context click belongs to one of this process's windows.
-        unsafe {
-            let _ = SetForegroundWindow(owner);
-        }
         interface::menu(
+            owner,
             rows,
             &self.look,
             point,

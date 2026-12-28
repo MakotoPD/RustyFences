@@ -14,8 +14,12 @@ use rf_ui::{
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, mpsc::Sender},
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+    time::Duration,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -60,8 +64,12 @@ pub fn show(
     look: Look,
     at: POINT,
     liquid: bool,
+    mut invocation: Invocation,
     reply: Sender<usize>,
 ) {
+    if invocation.cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let session = Rc::new(Session {
         popup: surface::popup(&look, liquid),
         look,
@@ -72,10 +80,8 @@ pub fn show(
     if session.levels.borrow().is_empty() {
         return;
     }
-    let started = Instant::now();
     app.spawn(async move |cx| {
         let mut last_buttons = buttons();
-        let mut was_active = false;
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(12))
@@ -105,10 +111,10 @@ pub fn show(
                     .first()
                     .is_none_or(|root| screen_rect(root.hwnd).is_none());
                 drop(levels);
-                was_active |= active;
                 if lost
                     || outside
-                    || !active && (was_active || started.elapsed() > Duration::from_millis(240))
+                    || invocation.cancel.load(Ordering::Relaxed)
+                    || invocation.focus_left(foreground, active)
                 {
                     session.finish(None, app);
                     return false;
@@ -120,6 +126,35 @@ pub fn show(
         }
     })
     .detach();
+}
+
+pub struct Invocation {
+    owner: isize,
+    initial_foreground: isize,
+    activated: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Invocation {
+    pub fn new(owner: HWND, foreground: HWND, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            owner: owner.0 as isize,
+            initial_foreground: foreground.0 as isize,
+            activated: false,
+            cancel,
+        }
+    }
+
+    fn focus_left(&mut self, foreground: HWND, in_menu: bool) -> bool {
+        self.activated |= in_menu;
+        let foreground = foreground.0 as isize;
+        // Windows can keep focus on the invoker or briefly report no foreground at all.
+        // A genuine transition to another window still dismisses the cascade.
+        !in_menu
+            && foreground != 0
+            && foreground != self.owner
+            && (self.activated || foreground != self.initial_foreground)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -578,6 +613,24 @@ impl Render for MenuView {
             }
         }))
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn menu_survives_focus_staying_with_the_fence_after_a_tab_switch() {
+    let owner = HWND(std::ptr::without_provenance_mut(1));
+    let initial_foreground = HWND(std::ptr::without_provenance_mut(2));
+    let popup = HWND(std::ptr::without_provenance_mut(3));
+    let other = HWND(std::ptr::without_provenance_mut(4));
+    let mut invocation = Invocation::new(owner, initial_foreground, Arc::default());
+    // Test only compares the handles. It does not pass them to Win32.
+    assert!(!invocation.focus_left(initial_foreground, false));
+    assert!(!invocation.focus_left(owner, false));
+    assert!(!invocation.focus_left(HWND::default(), false));
+    assert!(!invocation.focus_left(popup, true));
+    assert!(!invocation.focus_left(HWND::default(), false));
+    assert!(!invocation.focus_left(owner, false));
+    assert!(invocation.focus_left(other, false));
 }
 
 #[cfg(test)]
