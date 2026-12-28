@@ -2,25 +2,29 @@ use rustyfences::layout::{Appearance, Bounds, GlassAppearance, Layout, Material,
 use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+};
 use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
-    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SEE_MASK_INVOKEIDLIST,
-    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW, ShellExecuteW,
+    FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog,
+    IFileDialog, IFileOpenDialog, IFileOperation, IFileSaveDialog, IShellItem, IShellLinkW,
+    SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    SLGP_RAWPATH, ShellExecuteExW, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -63,6 +67,53 @@ pub fn work_for(b: Bounds) -> Bounds {
     unsafe { work_area(MonitorFromRect(&rect(b), MONITOR_DEFAULTTONEAREST)) }
 }
 
+pub fn work_areas() -> Vec<Bounds> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: EnumDisplayMonitors invokes this callback synchronously with a live Vec.
+        let areas = unsafe { &mut *(data.0 as *mut Vec<Bounds>) };
+        areas.push(work_area(monitor));
+        TRUE
+    }
+    let mut areas: Vec<Bounds> = Vec::new();
+    // SAFETY: The callback uses the stack allocation only during synchronous enumeration.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM((&mut areas as *mut Vec<Bounds>) as isize),
+        );
+    }
+    areas.sort_by_key(|area| (area.x, area.y, area.width, area.height));
+    areas.dedup();
+    areas
+}
+
+pub fn rename_path(from: &Path, to: &Path) -> Result<(), String> {
+    let source = wide(from.as_os_str());
+    let destination = wide(to.as_os_str());
+    // SAFETY: Both strings are live and NUL-terminated. This move cannot replace a target.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|error| {
+        format!(
+            "Could not rename {} to {}. {error}",
+            from.display(),
+            to.display()
+        )
+    })
+}
+
 fn work_area(monitor: HMONITOR) -> Bounds {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -75,6 +126,40 @@ fn work_area(monitor: HMONITOR) -> Bounds {
         } else {
             virtual_screen()
         }
+    }
+}
+
+pub fn copy_paths(paths: &[PathBuf], destination: &Path) -> Result<(), String> {
+    let copy = || -> windows::core::Result<bool> {
+        let item = |path: &Path| -> windows::core::Result<IShellItem> {
+            let name = wide(path);
+            // SAFETY: The caller initialized COM. Windows reads the live terminated path.
+            unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }
+        };
+        let destination = item(destination)?;
+        // SAFETY: This COM apartment owns the operation and the live shell item interfaces.
+        // CopyItem queues each request before the operation executes the copies.
+        unsafe {
+            let operation: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            operation.SetOperationFlags(FOF_RENAMEONCOLLISION | FOFX_ADDUNDORECORD)?;
+            for path in paths {
+                operation.CopyItem(&item(path)?, &destination, PCWSTR::null(), None)?;
+            }
+            operation.PerformOperations()?;
+            Ok(!operation.GetAnyOperationsAborted()?.as_bool())
+        }
+    };
+    match copy() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "Windows did not finish copying every item into {}.",
+            destination.display()
+        )),
+        Err(error) => Err(format!(
+            "Could not copy items into {}. {error}",
+            destination.display()
+        )),
     }
 }
 
@@ -290,6 +375,56 @@ pub fn file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
     // SAFETY: The caller owns the window, the UI thread initialized OLE, and the structure
     // and both terminated strings remain live through ShellExecuteExW.
     unsafe { ShellExecuteExW(&mut args) }.map_err(|error| error.to_string())
+}
+
+pub fn shortcut_target(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("url") {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(65_536)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.starts_with(&[255, 254]) {
+            let chars: Vec<_> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .collect();
+            return url_target(&String::from_utf16_lossy(&chars));
+        }
+        return url_target(&String::from_utf8_lossy(&bytes));
+    }
+    if !extension.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    let path = wide(path);
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: The scanner initialized COM. GetPath reads the target stored in the shortcut
+    // into the provided buffer without following or launching it.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>()
+            .ok()?
+            .Load(PCWSTR(path.as_ptr()), STGM_READ)
+            .ok()?;
+        link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    (len != 0).then(|| String::from_utf16_lossy(&buffer[..len]))
+}
+
+fn url_target(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        (key.eq_ignore_ascii_case("url") && !value.is_empty()).then(|| value.trim().to_owned())
+    })
 }
 
 pub fn open_path(hwnd: HWND, path: &Path) -> bool {

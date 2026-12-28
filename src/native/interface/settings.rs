@@ -10,9 +10,9 @@ use rf_ui::{
     tokens::{self, BORDER, icon, radius, space, typography},
     v_flex,
 };
-use rustyfences::layout::{Appearance, ItemView, Material, SortOrder, Style, Theme};
+use rustyfences::layout::{Alignment, Appearance, ItemView, Material, SortOrder, Style, Theme};
 use rustyfences::organize::name_matches;
-use std::{path::PathBuf, sync::mpsc::Sender, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::Sender, time::Duration};
 use windows::Win32::Foundation::HWND;
 
 const THEMES: [(Theme, &str); 4] = [
@@ -67,10 +67,28 @@ enum Choice {
     FenceIcons,
     FenceSort,
     FenceReverse,
+    FenceTargets,
+    FenceAutoHeight,
+    FenceHideEmpty,
+    FenceTextSize,
+    FenceTitleAlign,
+    FenceLabelAlign,
+    FenceIconSpacing,
+    FenceColumns,
+    DetailsWidth,
+    TabHover,
+    RollSpeed,
+    HoverOpenDelay,
+    HoverCloseDelay,
+    DoubleClickRoll,
+    PushExpanded,
+    FileTooltips,
     SnapEdges,
     SnapFences,
     SnapCenter,
     SnapCells,
+    SnapAllowOverlap,
+    SnapGuides,
     SnapDistance,
     SnapGap,
 }
@@ -129,7 +147,12 @@ impl Page {
                 ("Neighboring fences", "align panels"),
                 ("Monitor center lines", "align screen centre"),
                 ("Resize to whole rows and columns", "icon grid cells"),
+                (
+                    "Allow fences to overlap",
+                    "separate intersecting windows clearance",
+                ),
                 ("Snap distance", "tolerance"),
+                ("Show alignment guides", "lines docking placement"),
                 ("Gap between fences", "spacing"),
             ],
             Self::Interaction => &[
@@ -142,14 +165,31 @@ impl Page {
                     "quick hide desktop",
                 ),
                 ("Type to filter files", "search by typing"),
+                ("Switch tabs on hover", "mouse tab preview"),
+                ("Roll animation speed", "opening closing duration"),
+                ("Hover preview delay", "wait open"),
+                ("Hover close delay", "wait collapse"),
+                ("Double-click titles to roll up", "toggle collapse"),
+                ("Push fences below a preview", "open roll overlap"),
+                ("Show file tooltips", "hover full file name path"),
             ],
             Self::Fences => &[
                 ("Fence", "tab group"),
+                ("Edit multiple fences", "batch all override selection"),
                 ("View", "grid list details"),
                 ("File names", "labels show hide"),
                 ("Icon size", "tiles thumbnails"),
                 ("Sort by", "name type size date"),
                 ("Reverse order", "sort descending"),
+                ("Fit height automatically", "auto size rows"),
+                ("Hide when empty", "auto visibility"),
+                ("Fence text size", "interface scale font"),
+                ("Title alignment", "left center right"),
+                ("File name alignment", "left center right"),
+                ("Grid icon spacing", "gap columns"),
+                ("Maximum grid columns", "tiles width limit"),
+                ("Details column width", "size date metadata"),
+                ("Fence font", "typeface"),
                 ("Fence color", "accent tint"),
                 ("Title icon", "picture image"),
             ],
@@ -185,6 +225,52 @@ const FENCE_SORT: [(SortOrder, &str); 5] = [
     (SortOrder::Size, "Size"),
     (SortOrder::Date, "Date"),
 ];
+const ROLL_SPEED: [(u16, &str); 3] = [(180, "Fast"), (280, "Standard"), (440, "Gentle")];
+const HOVER_DELAY: [(u16, &str); 7] = [
+    (0, "Immediately"),
+    (80, "80 ms"),
+    (140, "140 ms"),
+    (210, "210 ms"),
+    (330, "330 ms"),
+    (500, "500 ms"),
+    (750, "750 ms"),
+];
+const FENCE_TEXT: [(Option<u16>, &str); 5] = [
+    (None, "Follow add-on"),
+    (Some(85), "85%"),
+    (Some(100), "100%"),
+    (Some(125), "125%"),
+    (Some(150), "150%"),
+];
+const FENCE_ALIGN: [(Option<Alignment>, &str); 4] = [
+    (None, "Default"),
+    (Some(Alignment::Left), "Left"),
+    (Some(Alignment::Center), "Center"),
+    (Some(Alignment::Right), "Right"),
+];
+const FENCE_SPACING: [(Option<u16>, &str); 4] = [
+    (None, "Follow item density"),
+    (Some(20), "Compact"),
+    (Some(34), "Standard"),
+    (Some(50), "Wide"),
+];
+const FENCE_COLUMNS: [(Option<u8>, &str); 9] = [
+    (None, "Automatic"),
+    (Some(1), "1"),
+    (Some(2), "2"),
+    (Some(3), "3"),
+    (Some(4), "4"),
+    (Some(5), "5"),
+    (Some(6), "6"),
+    (Some(7), "7"),
+    (Some(8), "8"),
+];
+const DETAILS_WIDTH: [(Option<u8>, &str); 4] = [
+    (None, "Automatic"),
+    (Some(30), "30%"),
+    (Some(45), "45%"),
+    (Some(60), "60%"),
+];
 
 #[derive(Clone)]
 pub struct FenceOptions {
@@ -192,6 +278,7 @@ pub struct FenceOptions {
     pub title: String,
     pub style: Style,
     pub title_icon: Option<PathBuf>,
+    pub font: Option<String>,
 }
 
 pub struct SettingsResult {
@@ -299,6 +386,7 @@ pub fn show(
                 },
                 fences,
                 selected: selected.unwrap_or(0),
+                targets: BTreeSet::new(),
                 expanded: None,
                 glass,
                 fallback,
@@ -319,6 +407,7 @@ struct SettingsView {
     reply: Sender<SettingsResult>,
     fences: Vec<FenceOptions>,
     selected: usize,
+    targets: BTreeSet<usize>,
     page: Page,
     expanded: Option<Choice>,
     glass: Option<surface::Glass>,
@@ -331,6 +420,16 @@ struct SettingsView {
 }
 
 impl SettingsView {
+    fn edit_fences(&mut self, mut edit: impl FnMut(&mut FenceOptions)) {
+        if self.targets.is_empty() {
+            edit(&mut self.fences[self.selected]);
+        } else {
+            for &index in &self.targets {
+                edit(&mut self.fences[index]);
+            }
+        }
+    }
+
     fn update_look(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let look = self.host.resolved(&self.draft);
         surface::apply_controls(cx, &look);
@@ -430,6 +529,16 @@ impl SettingsView {
                 .enumerate()
                 .map(|(i, fence)| (fence.title.clone(), self.selected == i))
                 .collect(),
+            Choice::FenceTargets => {
+                std::iter::once(("All fences".into(), self.targets.len() == self.fences.len()))
+                    .chain(
+                        self.fences
+                            .iter()
+                            .enumerate()
+                            .map(|(i, fence)| (fence.title.clone(), self.targets.contains(&i))),
+                    )
+                    .collect()
+            }
             Choice::FenceView => names(&FENCE_VIEWS, self.fences[self.selected].style.item_view),
             Choice::FenceNames => names(&FENCE_NAMES, self.fences[self.selected].style.show_names),
             Choice::FenceIcons => {
@@ -444,10 +553,43 @@ impl SettingsView {
             }
             Choice::FenceSort => names(&FENCE_SORT, self.fences[self.selected].style.sort),
             Choice::FenceReverse => names(&ON_OFF, self.fences[self.selected].style.reverse),
+            Choice::FenceAutoHeight => names(&ON_OFF, self.fences[self.selected].style.auto_height),
+            Choice::FenceHideEmpty => names(&ON_OFF, self.fences[self.selected].style.hide_empty),
+            Choice::FenceTextSize => {
+                names(&FENCE_TEXT, self.fences[self.selected].style.text_percent)
+            }
+            Choice::FenceTitleAlign => {
+                names(&FENCE_ALIGN, self.fences[self.selected].style.title_align)
+            }
+            Choice::FenceLabelAlign => {
+                names(&FENCE_ALIGN, self.fences[self.selected].style.label_align)
+            }
+            Choice::FenceIconSpacing => {
+                names(&FENCE_SPACING, self.fences[self.selected].style.icon_gap)
+            }
+            Choice::FenceColumns => names(
+                &FENCE_COLUMNS,
+                self.fences[self.selected].style.grid_columns,
+            ),
+            Choice::DetailsWidth => names(
+                &DETAILS_WIDTH,
+                self.fences[self.selected].style.details_width,
+            ),
+            Choice::TabHover => names(&ON_OFF, self.draft.interaction.switch_tabs_on_hover),
+            Choice::RollSpeed => names(&ROLL_SPEED, self.draft.interaction.roll_duration),
+            Choice::HoverOpenDelay => names(&HOVER_DELAY, self.draft.interaction.hover_open_delay),
+            Choice::HoverCloseDelay => {
+                names(&HOVER_DELAY, self.draft.interaction.hover_close_delay)
+            }
+            Choice::DoubleClickRoll => names(&ON_OFF, self.draft.interaction.double_click_roll),
+            Choice::PushExpanded => names(&ON_OFF, self.draft.interaction.push_expanded),
+            Choice::FileTooltips => names(&ON_OFF, self.draft.interaction.file_tooltips),
             Choice::SnapEdges => names(&ON_OFF, self.draft.snapping.monitor_edges),
             Choice::SnapFences => names(&ON_OFF, self.draft.snapping.other_fences),
             Choice::SnapCenter => names(&ON_OFF, self.draft.snapping.center_lines),
             Choice::SnapCells => names(&ON_OFF, self.draft.snapping.resize_cells),
+            Choice::SnapAllowOverlap => names(&ON_OFF, self.draft.snapping.allow_overlap),
+            Choice::SnapGuides => names(&ON_OFF, self.draft.snapping.guide_lines),
             Choice::SnapDistance => names(&SNAP_DISTANCES, self.draft.snapping.distance),
             Choice::SnapGap => names(&SNAP_GAPS, self.draft.snapping.gap),
         }
@@ -470,21 +612,72 @@ impl SettingsView {
             Choice::HoverPeek => self.draft.interaction.hover_peek = index == 1,
             Choice::TypeToFilter => self.draft.interaction.type_to_filter = index == 1,
             Choice::Fence => self.selected = index,
-            Choice::FenceView => self.fences[self.selected].style.item_view = FENCE_VIEWS[index].0,
+            Choice::FenceTargets => {
+                if index == 0 {
+                    if self.targets.len() == self.fences.len() {
+                        self.targets.clear();
+                    } else {
+                        self.targets = (0..self.fences.len()).collect();
+                    }
+                } else if !self.targets.remove(&(index - 1)) {
+                    self.targets.insert(index - 1);
+                    self.selected = index - 1;
+                }
+                cx.notify();
+                return;
+            }
+            Choice::FenceView => {
+                self.edit_fences(|fence| fence.style.item_view = FENCE_VIEWS[index].0)
+            }
             Choice::FenceNames => {
-                self.fences[self.selected].style.show_names = FENCE_NAMES[index].0
+                self.edit_fences(|fence| fence.style.show_names = FENCE_NAMES[index].0);
             }
             Choice::FenceIcons => {
                 if let Some((size, _)) = FENCE_ICONS.get(index) {
-                    self.fences[self.selected].style.icon_size = *size;
+                    self.edit_fences(|fence| fence.style.icon_size = *size);
                 }
             }
-            Choice::FenceSort => self.fences[self.selected].style.sort = FENCE_SORT[index].0,
-            Choice::FenceReverse => self.fences[self.selected].style.reverse = index == 1,
+            Choice::FenceSort => self.edit_fences(|fence| fence.style.sort = FENCE_SORT[index].0),
+            Choice::FenceReverse => self.edit_fences(|fence| fence.style.reverse = index == 1),
+            Choice::FenceAutoHeight => {
+                self.edit_fences(|fence| fence.style.auto_height = index == 1)
+            }
+            Choice::FenceHideEmpty => self.edit_fences(|fence| fence.style.hide_empty = index == 1),
+            Choice::FenceTextSize => {
+                self.edit_fences(|fence| fence.style.text_percent = FENCE_TEXT[index].0)
+            }
+            Choice::FenceTitleAlign => {
+                self.edit_fences(|fence| fence.style.title_align = FENCE_ALIGN[index].0)
+            }
+            Choice::FenceLabelAlign => {
+                self.edit_fences(|fence| fence.style.label_align = FENCE_ALIGN[index].0)
+            }
+            Choice::FenceIconSpacing => {
+                self.edit_fences(|fence| fence.style.icon_gap = FENCE_SPACING[index].0)
+            }
+            Choice::FenceColumns => {
+                self.edit_fences(|fence| fence.style.grid_columns = FENCE_COLUMNS[index].0)
+            }
+            Choice::DetailsWidth => {
+                self.edit_fences(|fence| fence.style.details_width = DETAILS_WIDTH[index].0)
+            }
+            Choice::TabHover => self.draft.interaction.switch_tabs_on_hover = index == 1,
+            Choice::RollSpeed => self.draft.interaction.roll_duration = ROLL_SPEED[index].0,
+            Choice::HoverOpenDelay => {
+                self.draft.interaction.hover_open_delay = HOVER_DELAY[index].0
+            }
+            Choice::HoverCloseDelay => {
+                self.draft.interaction.hover_close_delay = HOVER_DELAY[index].0
+            }
+            Choice::DoubleClickRoll => self.draft.interaction.double_click_roll = index == 1,
+            Choice::PushExpanded => self.draft.interaction.push_expanded = index == 1,
+            Choice::FileTooltips => self.draft.interaction.file_tooltips = index == 1,
             Choice::SnapEdges => self.draft.snapping.monitor_edges = index == 1,
             Choice::SnapFences => self.draft.snapping.other_fences = index == 1,
             Choice::SnapCenter => self.draft.snapping.center_lines = index == 1,
             Choice::SnapCells => self.draft.snapping.resize_cells = index == 1,
+            Choice::SnapAllowOverlap => self.draft.snapping.allow_overlap = index == 1,
+            Choice::SnapGuides => self.draft.snapping.guide_lines = index == 1,
             Choice::SnapDistance => self.draft.snapping.distance = SNAP_DISTANCES[index].0,
             Choice::SnapGap => self.draft.snapping.gap = SNAP_GAPS[index].0,
         }
@@ -837,9 +1030,11 @@ impl Render for SettingsView {
         let reset = if self.page == Page::Fences {
             button("reset-fence", "Reset fence appearance", p, false).on_click(cx.listener(
                 |view, _, _, cx| {
-                    let fence = &mut view.fences[view.selected];
-                    fence.style = Style::default();
-                    fence.title_icon = None;
+                    view.edit_fences(|fence| {
+                        fence.style = Style::default();
+                        fence.title_icon = None;
+                        fence.font = None;
+                    });
                     view.expanded = None;
                     cx.notify();
                 },
@@ -875,18 +1070,70 @@ impl Render for SettingsView {
         let cards = if self.page == Page::Fences {
             let mut cards: Vec<_> = [
                 (Choice::Fence, I::Layers, "Fence"),
+                (Choice::FenceTargets, I::Layers, "Edit multiple fences"),
                 (Choice::FenceView, I::LayoutGrid, "View"),
                 (Choice::FenceNames, I::FileText, "File names"),
                 (Choice::FenceIcons, I::LayoutGrid, "Icon size"),
                 (Choice::FenceSort, I::Rows3, "Sort by"),
                 (Choice::FenceReverse, I::Rows3, "Reverse order"),
+                (
+                    Choice::FenceAutoHeight,
+                    I::LayoutGrid,
+                    "Fit height automatically",
+                ),
+                (Choice::FenceHideEmpty, I::Monitor, "Hide when empty"),
+                (Choice::FenceTextSize, I::Type, "Fence text size"),
+                (Choice::FenceTitleAlign, I::Rows3, "Title alignment"),
+                (Choice::FenceLabelAlign, I::Rows3, "File name alignment"),
+                (Choice::FenceIconSpacing, I::LayoutGrid, "Grid icon spacing"),
+                (Choice::FenceColumns, I::LayoutGrid, "Maximum grid columns"),
+                (Choice::DetailsWidth, I::Rows3, "Details column width"),
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
             .collect();
+            let font = button(
+                "fence-font",
+                self.fences[self.selected]
+                    .font
+                    .clone()
+                    .unwrap_or_else(|| "Choose font…".into()),
+                p,
+                false,
+            )
+            .on_click(cx.listener(|view, _, w, cx| {
+                let look = view.host.resolved(&view.draft);
+                let initial = view.fences[view.selected]
+                    .font
+                    .as_deref()
+                    .unwrap_or(&look.font);
+                if let Some(font) = system::pick_font(HWND(surface::hwnd(w) as *mut _), initial) {
+                    view.edit_fences(|fence| fence.font = Some(font.clone()));
+                    cx.notify();
+                }
+            }));
+            let clear_font = button("fence-font-reset", "Follow add-on", p, false).on_click(
+                cx.listener(|view, _, _, cx| {
+                    view.edit_fences(|fence| fence.font = None);
+                    cx.notify();
+                }),
+            );
+            cards.push(
+                card(
+                    p,
+                    I::Type,
+                    "Fence font",
+                    h_flex()
+                        .gap_2()
+                        .child(font)
+                        .child(clear_font)
+                        .into_any_element(),
+                )
+                .into_any_element(),
+            );
             let color = button("fence-color", "Choose color…", p, false).on_click(cx.listener(
                 |view, _, w, cx| {
-                    let fence = &mut view.fences[view.selected];
+                    let fence = &view.fences[view.selected];
                     let current = fence
                         .style
                         .color
@@ -894,14 +1141,14 @@ impl Render for SettingsView {
                     if let Some(color) =
                         system::pick_color(HWND(surface::hwnd(w) as *mut _), current)
                     {
-                        fence.style.color = Some(color);
+                        view.edit_fences(|fence| fence.style.color = Some(color));
                         cx.notify();
                     }
                 },
             ));
             let clear_color = button("fence-color-reset", "Use accent", p, false).on_click(
                 cx.listener(|view, _, _, cx| {
-                    view.fences[view.selected].style.color = None;
+                    view.edit_fences(|fence| fence.style.color = None);
                     cx.notify();
                 }),
             );
@@ -921,16 +1168,17 @@ impl Render for SettingsView {
             let icon = button("fence-icon", "Choose icon…", p, false).on_click(cx.listener(
                 |view, _, w, cx| {
                     if let Some(path) = system::pick_icon(HWND(surface::hwnd(w) as *mut _)) {
-                        view.fences[view.selected].title_icon = Some(path);
+                        view.edit_fences(|fence| fence.title_icon = Some(path.clone()));
                         cx.notify();
                     }
                 },
             ));
             let clear_icon = button("fence-icon-reset", "No icon", p, false).on_click(cx.listener(
                 |view, _, _, cx| {
-                    let fence = &mut view.fences[view.selected];
-                    fence.style.auto_title_icon = false;
-                    fence.title_icon = None;
+                    view.edit_fences(|fence| {
+                        fence.style.auto_title_icon = false;
+                        fence.title_icon = None;
+                    });
                     cx.notify();
                 },
             ));
@@ -968,6 +1216,21 @@ impl Render for SettingsView {
                     "Hide fences with a desktop double-click",
                 ),
                 (Choice::TypeToFilter, I::FileText, "Type to filter files"),
+                (Choice::TabHover, I::Layers, "Switch tabs on hover"),
+                (Choice::RollSpeed, I::Sparkles, "Roll animation speed"),
+                (Choice::HoverOpenDelay, I::Settings, "Hover preview delay"),
+                (Choice::HoverCloseDelay, I::Settings, "Hover close delay"),
+                (
+                    Choice::DoubleClickRoll,
+                    I::Layers,
+                    "Double-click titles to roll up",
+                ),
+                (
+                    Choice::PushExpanded,
+                    I::LayoutGrid,
+                    "Push fences below a preview",
+                ),
+                (Choice::FileTooltips, I::FileText, "Show file tooltips"),
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
@@ -982,7 +1245,13 @@ impl Render for SettingsView {
                     I::LayoutGrid,
                     "Resize to whole rows and columns",
                 ),
+                (
+                    Choice::SnapAllowOverlap,
+                    I::Layers,
+                    "Allow fences to overlap",
+                ),
                 (Choice::SnapDistance, I::Monitor, "Snap distance"),
+                (Choice::SnapGuides, I::LayoutGrid, "Show alignment guides"),
                 (Choice::SnapGap, I::Layers, "Gap between fences"),
             ]
             .into_iter()

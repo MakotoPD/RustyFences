@@ -190,6 +190,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
             resize: false,
             tab: Some(target.clone()),
             moved: true,
+            companions: Vec::new(),
         });
         app.finish_drag(drop_at, true).unwrap();
         assert!(system::load(&file).unwrap().stacks.is_empty());
@@ -217,6 +218,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let found = organize::scan(&Source::Smart(SmartSearch {
             root: directory.clone(),
             recursive: true,
+            limit: 200,
             filter: Filter {
                 extensions: vec!["pdf".into()],
                 ..Filter::default()
@@ -263,7 +265,10 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let panel = app.panels.iter().find(|panel| panel.hwnd == keep).unwrap();
         let full = panel.full;
         let start = POINT { x: full.right() - 3, y: full.bottom() - 3 };
-        app.drag = Some(Drag { hwnd: keep, start, base: full, resize: true, tab: None, moved: false });
+        app.drag = Some(Drag {
+            hwnd: keep, start, base: full, resize: true, tab: None, moved: false,
+            companions: Vec::new(),
+        });
         app.drag_to(POINT { x: start.x + 82, y: start.y + 38 });
         assert!(view::client(keep).width > full.width);
         assert_eq!(system::load(&file).unwrap().zone(&portal_id).unwrap().bounds, full);
@@ -343,6 +348,108 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.handle(Event::Cancel(hide)).unwrap();
         app.tick_panels(now + Duration::from_millis(180), 0.02, point, HWND::default(), false);
         assert!(!scene.scroll.get().visible);
+
+        let hidden_id = app.panels[app.index(hide).unwrap()].id.clone();
+        let old_height = app.layout.zone(&hidden_id).unwrap().bounds.height;
+        app.layout.zone_mut(&hidden_id).unwrap().style.auto_height = true;
+        app.draw(app.index(hide).unwrap());
+        assert_eq!(app.layout.zone(&hidden_id).unwrap().bounds.height, old_height);
+        assert!(app.panels[app.index(hide).unwrap()].full.height >= old_height);
+        app.layout.zone_mut(&hidden_id).unwrap().style.auto_height = false;
+        app.draw(app.index(hide).unwrap());
+        assert_eq!(app.panels[app.index(hide).unwrap()].full.height, old_height);
+
+        app.new_fence(POINT { x: 90, y: 120 }, None, None, true).unwrap();
+        let empty = app.panels.last().unwrap().hwnd;
+        let empty_id = app.panels.last().unwrap().id.clone();
+        app.layout.zone_mut(&empty_id).unwrap().style.hide_empty = true;
+        app.sync_visibility();
+        // SAFETY: Both visibility checks use the live empty fence on the private desktop.
+        assert!(!unsafe { IsWindowVisible(empty) }.as_bool());
+        app.action(ctrl, Action::ToggleEmptyFences).unwrap();
+        assert!(unsafe { IsWindowVisible(empty) }.as_bool());
+        app.action(ctrl, Action::ToggleEmptyFences).unwrap();
+        app.handle(Event::Drop(empty, None, vec![source.clone()])).unwrap();
+        // SAFETY: Adding a reference should reveal this same private test window.
+        assert!(unsafe { IsWindowVisible(empty) }.as_bool());
+
+        let renamed = source.with_file_name("renamed.txt");
+        fs::write(&renamed, "existing file").unwrap();
+        assert!(app.commit_file_rename(&source, "renamed.txt").is_err());
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "existing file");
+        fs::remove_file(&renamed).unwrap();
+        app.commit_file_rename(&source, "renamed.txt").unwrap();
+        assert!(!source.exists());
+        assert!(matches!(&app.layout.zone(&empty_id).unwrap().content,
+            ZoneContent::Group { items } if items == std::slice::from_ref(&renamed)));
+        app.undo().unwrap();
+        assert!(source.is_file() && !renamed.exists());
+        app.redo().unwrap();
+        assert!(renamed.is_file() && !source.exists());
+        app.undo().unwrap();
+        assert!(source.is_file() && !renamed.exists());
+        drop(scene);
+
+        let group = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
+        let windows = app.panels.len();
+        app.open_folder_tab(group, nested.clone()).unwrap();
+        assert_eq!(app.panels.len(), windows);
+        let stack = app.layout.stack(&empty_id).unwrap();
+        assert!(matches!(&app.layout.zone(&stack.active).unwrap().content,
+            ZoneContent::Folder { path } if path == &nested));
+        let portal = stack.active.clone();
+        let group = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
+        let scene = window::scene(group).unwrap();
+        assert_eq!(scene.tabs[scene.active].drop_mode, None);
+        app.action(group, Action::PortalCopyDrop).unwrap();
+        let scene = window::scene(group).unwrap();
+        assert_eq!(scene.tabs[scene.active].drop_mode, Some(DropMode::Copy));
+        let existing = nested.join(source.file_name().unwrap());
+        fs::write(&existing, "keep this file").unwrap();
+        let before: HashSet<_> = fs::read_dir(&nested).unwrap()
+            .map(|entry| entry.unwrap().path()).collect();
+        app.handle(Event::CopyDrop(portal.clone(), vec![source.clone()])).unwrap();
+        let (destination, result) = app.portal_copy_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(destination, nested);
+        result.unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep this file");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "a file in the test profile");
+        let copied = fs::read_dir(&nested).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| !before.contains(path)).unwrap();
+        assert_eq!(fs::read_to_string(&copied).unwrap(), fs::read_to_string(&source).unwrap());
+        fs::remove_file(existing).unwrap();
+        fs::remove_file(copied).unwrap();
+        app.undo().unwrap();
+        app.undo().unwrap();
+        assert!(app.layout.stack(&empty_id).is_none());
+
+        let group = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
+        app.new_fence(POINT { x: 90, y: 120 }, None, None, true).unwrap();
+        let companion = app.panels.last().unwrap().hwnd;
+        let companion_id = app.panels.last().unwrap().id.clone();
+        let title = POINT { x: 24, y: 12 };
+        let ctrl_click = Modifiers { ctrl: true, shift: false };
+        app.press_with_modifiers(group, title, ctrl_click);
+        app.press_with_modifiers(companion, title, ctrl_click);
+        assert_eq!(app.selected_fences.len(), 2);
+        let original = app.layout.zone(&empty_id).unwrap().bounds;
+        let other = app.layout.zone(&companion_id).unwrap().bounds;
+        app.press(group, title);
+        let start = POINT { x: original.x + title.x, y: original.y + title.y };
+        let drag = app.drag.as_mut().unwrap();
+        assert_eq!(drag.companions.len(), 1);
+        drag.start = start;
+        let end = POINT { x: start.x + 23, y: start.y + 21 };
+        app.drag_to(end);
+        assert_eq!(app.panels[app.index(group).unwrap()].full.x, original.x + 23);
+        assert_eq!(app.panels[app.index(companion).unwrap()].full.y, other.y + 21);
+        assert_eq!(app.layout.zone(&empty_id).unwrap().bounds, original);
+        app.finish_drag(end, true).unwrap();
+        assert_eq!(app.layout.zone(&empty_id).unwrap().bounds.x, original.x + 23);
+        assert_eq!(app.layout.zone(&companion_id).unwrap().bounds.y, other.y + 21);
+        app.undo().unwrap();
+        assert_eq!(app.layout.zone(&empty_id).unwrap().bounds, original);
+        assert_eq!(app.layout.zone(&companion_id).unwrap().bounds, other);
 
         drop(app);
         window::destroy(cover, false);

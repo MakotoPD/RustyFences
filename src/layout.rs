@@ -4,7 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const LAYOUT_VERSION: u32 = 1;
 
@@ -46,6 +46,8 @@ pub struct Zone {
     pub desktop: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -60,11 +62,23 @@ pub struct Bounds {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ZoneContent {
-    Group { items: Vec<PathBuf> },
-    Folder { path: PathBuf },
-    Smart { search: SmartSearch },
-    Note { text: String },
+    Group {
+        items: Vec<PathBuf>,
+    },
+    Folder {
+        path: PathBuf,
+    },
+    Smart {
+        search: SmartSearch,
+    },
+    Note {
+        text: String,
+    },
     Clock,
+    Script {
+        path: PathBuf,
+        interval_minutes: u16,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -104,8 +118,34 @@ pub struct Style {
     pub sort: SortOrder,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverse: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_height: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_align: Option<Alignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_align: Option<Alignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_gap: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_columns: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub portal_copy_drop: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details_width: Option<u8>,
     #[serde(rename = "material", skip_serializing)]
     pub legacy_material: Material,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Alignment {
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -182,6 +222,13 @@ pub struct Interaction {
     pub always_show_scrollbars: bool,
     pub hover_peek: bool,
     pub type_to_filter: bool,
+    pub switch_tabs_on_hover: bool,
+    pub roll_duration: u16,
+    pub hover_open_delay: u16,
+    pub hover_close_delay: u16,
+    pub double_click_roll: bool,
+    pub push_expanded: bool,
+    pub file_tooltips: bool,
 }
 
 impl Interaction {
@@ -198,6 +245,13 @@ impl Default for Interaction {
             always_show_scrollbars: false,
             hover_peek: true,
             type_to_filter: true,
+            switch_tabs_on_hover: false,
+            roll_duration: 280,
+            hover_open_delay: 140,
+            hover_close_delay: 210,
+            double_click_roll: true,
+            push_expanded: false,
+            file_tooltips: true,
         }
     }
 }
@@ -209,6 +263,8 @@ pub struct Snapping {
     pub other_fences: bool,
     pub center_lines: bool,
     pub resize_cells: bool,
+    pub allow_overlap: bool,
+    pub guide_lines: bool,
     pub distance: u32,
     pub gap: u32,
 }
@@ -226,6 +282,8 @@ impl Default for Snapping {
             other_fences: true,
             center_lines: true,
             resize_cells: false,
+            allow_overlap: true,
+            guide_lines: false,
             distance: 18,
             gap: 8,
         }
@@ -333,6 +391,41 @@ impl Default for Layout {
 }
 
 impl Layout {
+    pub fn remap_path(&mut self, from: &Path, to: &Path) {
+        let remap = |path: &mut PathBuf| {
+            if let Ok(suffix) = path.strip_prefix(from) {
+                *path = if suffix.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(suffix)
+                };
+            }
+        };
+        for zone in &mut self.zones {
+            match &mut zone.content {
+                ZoneContent::Group { items } => {
+                    items.iter_mut().for_each(remap);
+                    let mut known = HashSet::new();
+                    items.retain(|path| known.insert(path.clone()));
+                }
+                ZoneContent::Folder { path } => remap(path),
+                ZoneContent::Smart { search } => remap(&mut search.root),
+                ZoneContent::Script { path, .. } => remap(path),
+                ZoneContent::Note { .. } | ZoneContent::Clock => {}
+            }
+            if let Some(icon) = &mut zone.title_icon {
+                remap(icon);
+            }
+        }
+        self.rules
+            .iter_mut()
+            .for_each(|rule| remap(&mut rule.source));
+        self.rule_exclusions.iter_mut().for_each(remap);
+        let mut known = HashSet::new();
+        self.rule_exclusions
+            .retain(|path| known.insert(path.clone()));
+    }
+
     pub fn appearance(&self) -> Appearance {
         self.appearance.clone().map_or_else(
             || Appearance {
@@ -511,7 +604,9 @@ impl Layout {
                 ZoneContent::Group { items } => items.as_slice(),
                 ZoneContent::Folder { path } => std::slice::from_ref(path),
                 ZoneContent::Smart { search }
-                    if search.root.is_absolute() && search.filter.valid() =>
+                    if search.root.is_absolute()
+                        && search.filter.valid()
+                        && (1..=crate::organize::MAX_RESULTS).contains(&search.limit) =>
                 {
                     &[]
                 }
@@ -521,6 +616,13 @@ impl Layout {
                 ZoneContent::Note { text } if text.len() > 32_768 => {
                     return Err(format!("zone {} has a note over 32 KB", zone.id));
                 }
+                ZoneContent::Script {
+                    path,
+                    interval_minutes,
+                } if !path.is_absolute() || !(1..=1440).contains(interval_minutes) => {
+                    return Err(format!("zone {} has invalid script settings", zone.id));
+                }
+                ZoneContent::Script { .. } => &[],
                 ZoneContent::Note { .. } | ZoneContent::Clock => &[],
             };
             if paths.iter().any(|path| path.as_os_str().is_empty()) {

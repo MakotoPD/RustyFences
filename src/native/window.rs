@@ -1,6 +1,6 @@
 use super::selection::Modifiers;
 use super::system::{cursor, wide};
-use super::view::{self, Scene};
+use super::view::{self, DropMode, Scene};
 use rustyfences::layout::Bounds;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +26,7 @@ pub const FRAME: u32 = WM_APP + 3;
 const IPC: usize = 0x5246_454e;
 const APP_ICON: usize = 1;
 const FENCE: PCWSTR = w!("RustyFences.Fence");
+const GUIDE: PCWSTR = w!("RustyFences.Guide");
 const DRAW: PCWSTR = w!("RustyFences.Draw");
 const GLASS: PCWSTR = w!("RustyFences.GlassBackdrop");
 
@@ -64,6 +65,7 @@ pub enum Event {
     FinishName(HWND, bool),
     Drop(HWND, Option<String>, Vec<PathBuf>),
     MoveDrop(String, String, Vec<PathBuf>),
+    CopyDrop(String, Vec<PathBuf>),
     Refresh,
     GlassPaintFailed(HWND),
 }
@@ -74,6 +76,7 @@ pub enum Key {
     Redo,
     Filter,
     Cycle(bool),
+    NextFence(bool),
     Back,
     Forward,
     Up,
@@ -84,6 +87,7 @@ pub enum Key {
     PasteReferences,
     OpenSelection,
     ToggleSelection,
+    PreviewSelection,
     MoveSelection(VIRTUAL_KEY, Modifiers),
     Properties,
     ContextForSelection,
@@ -95,6 +99,7 @@ thread_local! {
     static SCENES: RefCell<HashMap<isize, Rc<Scene>>> = RefCell::new(HashMap::new());
     pub static DRAW_BOX: Cell<Option<Bounds>> = const { Cell::new(None) };
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
+    static GUIDE_PAINT: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
     static DRAG_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -178,7 +183,7 @@ pub fn capture(hwnd: HWND) {
 }
 
 pub fn focus(hwnd: HWND) {
-    // SAFETY: This follows a click in our own window on its owning thread.
+    // SAFETY: This follows an input event in our own window on its owning thread.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -307,6 +312,9 @@ unsafe extern "system" fn surface_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = super::shell_menu::message(hwnd, message, wp, lp) {
+        return result;
+    }
     match message {
         WM_PAINT => view::paint(hwnd, |dc, b| {
             // Clone out of the thread-local before invoking GDI.
@@ -393,11 +401,15 @@ unsafe extern "system" fn surface_proc(
                 (VK_C, true, false) => Some(Key::CopySelection),
                 (VK_V, true, false) => Some(Key::PasteReferences),
                 (VK_SPACE, true, false) => Some(Key::ToggleSelection),
+                (VK_SPACE, false, false) if !held(VK_SHIFT) && lp.0 & (1 << 30) == 0 => {
+                    Some(Key::PreviewSelection)
+                }
                 (VK_RETURN, false, false) => Some(Key::OpenSelection),
                 (VK_RETURN, false, true) => Some(Key::Properties),
                 (VK_APPS, _, _) => Some(Key::ContextForSelection),
                 (VK_F10, false, _) if held(VK_SHIFT) => Some(Key::ContextForSelection),
                 (VK_F2, false, false) => Some(Key::Rename),
+                (VK_F6, false, false) => Some(Key::NextFence(held(VK_SHIFT))),
                 (VK_TAB, true, _) => Some(Key::Cycle(held(VK_SHIFT))),
                 (VK_LEFT, _, true) => Some(Key::Back),
                 (VK_RIGHT, _, true) => Some(Key::Forward),
@@ -452,6 +464,24 @@ unsafe extern "system" fn backdrop_proc(
     }
 }
 
+unsafe extern "system" fn guide_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let color = GUIDE_PAINT.with_borrow(|paints| paints.get(&(hwnd.0 as isize)).copied());
+            view::paint(hwnd, |dc, b| {
+                if let Some(color) = color {
+                    view::fill(dc, b, color);
+                }
+            });
+            LRESULT(0)
+        }
+        // SAFETY: Forward unhandled messages using the original window procedure arguments.
+        _ => unsafe { DefWindowProcW(hwnd, message, wp, lp) },
+    }
+}
+
 pub fn register(control: &[u16]) -> windows::core::Result<()> {
     // SAFETY: GetModuleHandle supplies our instance and the registered callbacks are static.
     // The string pointers are null-terminated and Win32 copies class names at registration.
@@ -459,7 +489,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
         let instance = GetModuleHandleW(None)?;
         let icon = application_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))?;
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 5] = [
+        let classes: [(PCWSTR, WNDPROC, WNDCLASS_STYLES, PCWSTR); 6] = [
             (
                 PCWSTR(control.as_ptr()),
                 Some(control_proc),
@@ -469,6 +499,7 @@ pub fn register(control: &[u16]) -> windows::core::Result<()> {
             (FENCE, Some(surface_proc), CS_DBLCLKS, IDC_ARROW),
             (DRAW, Some(surface_proc), WNDCLASS_STYLES(0), IDC_CROSS),
             (GLASS, Some(backdrop_proc), WNDCLASS_STYLES(0), IDC_ARROW),
+            (GUIDE, Some(guide_proc), WNDCLASS_STYLES(0), IDC_ARROW),
             (
                 super::rename::CLASS,
                 Some(super::rename::popup_proc),
@@ -606,6 +637,92 @@ pub fn overlay(area: Bounds) -> windows::core::Result<HWND> {
     Ok(hwnd)
 }
 
+#[derive(Default)]
+pub(super) struct Guides([Option<Guide>; 2]);
+
+struct Guide {
+    hwnd: HWND,
+    bounds: Option<Bounds>,
+    color: [u8; 3],
+}
+
+impl Drop for Guide {
+    fn drop(&mut self) {
+        GUIDE_PAINT.with_borrow_mut(|paints| paints.remove(&(self.hwnd.0 as isize)));
+        destroy(self.hwnd, false);
+    }
+}
+
+impl Guides {
+    pub fn hide(&mut self) {
+        self.show([None, None], [0; 3]);
+    }
+
+    pub fn show(&mut self, lines: [Option<Bounds>; 2], color: [u8; 3]) {
+        for (window, line) in self.0.iter_mut().zip(lines) {
+            let Some(bounds) = line else {
+                if let Some(guide) = window
+                    && guide.bounds.take().is_some()
+                {
+                    // SAFETY: The guide is a live popup owned by this UI thread.
+                    unsafe {
+                        let _ = ShowWindow(guide.hwnd, SW_HIDE);
+                    }
+                }
+                continue;
+            };
+            if window.is_none() {
+                let Ok(hwnd) = create(
+                    GUIDE,
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST,
+                    bounds,
+                ) else {
+                    continue;
+                };
+                // SAFETY: The new window was created above with the layered extended style.
+                if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 190, LWA_ALPHA) }.is_err()
+                {
+                    destroy(hwnd, false);
+                    continue;
+                }
+                *window = Some(Guide {
+                    hwnd,
+                    bounds: None,
+                    color,
+                });
+                GUIDE_PAINT.with_borrow_mut(|paints| paints.insert(hwnd.0 as isize, color));
+            }
+            let guide = window.as_mut().expect("guide window");
+            if guide.color != color {
+                guide.color = color;
+                GUIDE_PAINT.with_borrow_mut(|paints| paints.insert(guide.hwnd.0 as isize, color));
+                repaint(guide.hwnd);
+            }
+            if guide.bounds == Some(bounds) {
+                continue;
+            }
+            guide.bounds = Some(bounds);
+            // SAFETY: This popup belongs to this UI thread, takes no input and can appear
+            // above the dragged fence without taking activation from its owner.
+            unsafe {
+                let _ = SetWindowPos(
+                    guide.hwnd,
+                    Some(HWND_TOPMOST),
+                    bounds.x,
+                    bounds.y,
+                    bounds.width as i32,
+                    bounds.height as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+}
+
 pub fn destroy(hwnd: HWND, fence: bool) {
     if fence {
         super::glass::discard_bitmap(hwnd);
@@ -662,25 +779,25 @@ struct FenceDrop {
 }
 
 impl FenceDrop_Impl {
-    fn set_effect(&self, effect: *mut DROPEFFECT, ok: bool) -> bool {
+    fn set_effect(&self, effect: *mut DROPEFFECT, mode: Option<DropMode>) -> bool {
         if effect.is_null() {
             return false;
         }
         // SAFETY: IDropTarget supplies a valid in/out effect pointer for this callback.
         unsafe {
             let available = *effect;
-            *effect = if !ok {
-                DROPEFFECT_NONE
-            } else if available.0 & DROPEFFECT_LINK.0 != 0 {
-                DROPEFFECT_LINK
-            } else {
-                DROPEFFECT(available.0 & DROPEFFECT_COPY.0)
+            *effect = match mode.filter(|_| self.supported.get()) {
+                Some(DropMode::Reference) if available.0 & DROPEFFECT_LINK.0 != 0 => {
+                    DROPEFFECT_LINK
+                }
+                Some(_) => DROPEFFECT(available.0 & DROPEFFECT_COPY.0),
+                None => DROPEFFECT_NONE,
             };
             *effect != DROPEFFECT_NONE
         }
     }
 
-    fn tab(&self, point: &POINTL) -> Option<String> {
+    fn tab(&self, point: &POINTL) -> Option<(String, DropMode)> {
         let point = local(
             self.hwnd,
             POINT {
@@ -690,7 +807,7 @@ impl FenceDrop_Impl {
         );
         scene(self.hwnd)?
             .drop_tab(view::client(self.hwnd), point.x, point.y)
-            .map(str::to_owned)
+            .map(|(tab, mode)| (tab.to_owned(), mode))
     }
 }
 
@@ -707,7 +824,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
             data.as_ref()
                 .is_some_and(|data| unsafe { data.QueryGetData(&format()).is_ok() }),
         );
-        self.set_effect(effect, self.supported.get() && self.tab(point).is_some());
+        self.set_effect(effect, self.tab(point).map(|(_, mode)| mode));
         Ok(())
     }
 
@@ -717,7 +834,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.set_effect(effect, self.supported.get() && self.tab(point).is_some());
+        self.set_effect(effect, self.tab(point).map(|(_, mode)| mode));
         Ok(())
     }
 
@@ -733,9 +850,10 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let supported = self.supported.replace(false);
         let tab = self.tab(point);
-        if !self.set_effect(effect, supported && tab.is_some()) {
+        let accepted = self.set_effect(effect, tab.as_ref().map(|(_, mode)| *mode));
+        self.supported.set(false);
+        if !accepted {
             return Ok(());
         }
         let paths = file_paths(
@@ -743,7 +861,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
                 .ok_or(windows::core::Error::from_hresult(E_POINTER))?,
         )?;
         if paths.is_empty() {
-            self.set_effect(effect, false);
+            self.set_effect(effect, None);
         } else {
             let origin = if keys.contains(MK_CONTROL) {
                 None
@@ -751,11 +869,12 @@ impl IDropTarget_Impl for FenceDrop_Impl {
                 DRAG_ORIGIN.with_borrow(Clone::clone)
             };
             match (origin, tab) {
-                (Some(source), Some(target)) if source != target => {
+                (_, Some((target, DropMode::Copy))) => queue(Event::CopyDrop(target, paths)),
+                (Some(source), Some((target, DropMode::Reference))) if source != target => {
                     queue(Event::MoveDrop(source, target, paths))
                 }
                 (Some(_), _) => {}
-                (_, tab) => queue(Event::Drop(self.hwnd, tab, paths)),
+                (_, tab) => queue(Event::Drop(self.hwnd, tab.map(|(target, _)| target), paths)),
             }
             wake(self.hwnd);
         }

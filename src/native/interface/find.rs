@@ -17,11 +17,22 @@ pub enum Mode {
         multiline: bool,
     },
     Search(Vec<PathBuf>),
+    Fields {
+        title: &'static str,
+        fields: Vec<Field>,
+    },
+}
+
+pub struct Field {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub value: String,
 }
 
 pub enum Choice {
     Text(String),
     Path(PathBuf),
+    Fields(Vec<String>),
 }
 
 pub fn show(app: &mut App, look: Look, mode: Mode, reply: Sender<Choice>) {
@@ -45,6 +56,13 @@ pub fn show(app: &mut App, look: Look, mode: Mode, reply: Sender<Choice>) {
             String::new(),
             "Find a file or folder",
             430.,
+            false,
+        ),
+        Mode::Fields { title, fields } => (
+            *title,
+            fields[0].value.clone(),
+            fields[0].hint,
+            (fields.len() as f32 * 67. + 98.).min(690.),
             false,
         ),
     };
@@ -89,6 +107,21 @@ pub fn show(app: &mut App, look: Look, mode: Mode, reply: Sender<Choice>) {
                             _ => {}
                         },
                     );
+                let extra = match &mode {
+                    Mode::Fields { fields, .. } => fields[1..]
+                        .iter()
+                        .map(|field| {
+                            cx.new(|cx| {
+                                let mut input = InputState::new(window, cx)
+                                    .placeholder(field.hint)
+                                    .default_value(field.value.clone());
+                                input.set_context_menu_enabled(false);
+                                input
+                            })
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 Finder {
                     input,
                     title,
@@ -97,6 +130,7 @@ pub fn show(app: &mut App, look: Look, mode: Mode, reply: Sender<Choice>) {
                     selected: 0,
                     reply,
                     palette: p,
+                    extra,
                     _input: sub,
                 }
             })
@@ -112,6 +146,7 @@ struct Finder {
     selected: usize,
     reply: Sender<Choice>,
     palette: surface::Palette,
+    extra: Vec<Entity<InputState>>,
     _input: Subscription,
 }
 
@@ -147,6 +182,13 @@ impl Finder {
                     return;
                 }
             }
+            Mode::Fields { .. } => {
+                let values = std::iter::once(&self.input)
+                    .chain(&self.extra)
+                    .map(|field| field.read(cx).value().to_string())
+                    .collect();
+                let _ = self.reply.send(Choice::Fields(values));
+            }
         }
         window.remove_window();
     }
@@ -155,7 +197,27 @@ impl Finder {
 impl Render for Finder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let field = if self.multiline {
+        let field = if let Mode::Fields { fields, .. } = &self.mode {
+            v_flex()
+                .id("editor-fields")
+                .flex_1()
+                .min_h_0()
+                .gap_3()
+                .overflow_y_scroll()
+                .children(
+                    fields
+                        .iter()
+                        .zip(std::iter::once(&self.input).chain(&self.extra))
+                        .map(|(field, input)| {
+                            v_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(typography::BODY.apply(div()).child(field.label))
+                                .child(Input::new(input, |_, _, _, _| {}))
+                        }),
+                )
+                .into_any_element()
+        } else if self.multiline {
             Textarea::dialog(&self.input, |_, _, _, _| {}, p.card, Some(p.border))
                 .into_any_element()
         } else {
@@ -164,7 +226,7 @@ impl Render for Finder {
                 .into_any_element()
         };
         let content = match &self.mode {
-            Mode::Text { .. } => div()
+            Mode::Text { .. } | Mode::Fields { .. } => div()
                 .flex()
                 .justify_end()
                 .child(
@@ -267,6 +329,12 @@ impl Render for Finder {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, w, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => w.remove_window(),
+                    "enter"
+                        if event.keystroke.modifiers.control
+                            && matches!(view.mode, Mode::Fields { .. }) =>
+                    {
+                        view.submit(w, cx)
+                    }
                     "down" if matches!(view.mode, Mode::Search(_)) => {
                         view.selected =
                             (view.selected + 1).min(view.results(cx).count().saturating_sub(1));

@@ -3,6 +3,7 @@ mod menu;
 mod settings;
 mod surface;
 
+pub(super) use find::Field;
 #[cfg(test)]
 pub(crate) use menu::test_cascade;
 pub(super) use settings::{FenceOptions, SettingsResult};
@@ -95,6 +96,20 @@ pub fn find(look: &Look, paths: Vec<std::path::PathBuf>) -> Option<std::path::Pa
         reply,
     })? {
         find::Choice::Path(path) => Some(path),
+        _ => None,
+    }
+}
+
+pub fn fields(look: &Look, title: &'static str, fields: Vec<Field>) -> Option<Vec<String>> {
+    if fields.is_empty() {
+        return None;
+    }
+    match request(|reply| Request::Find {
+        look: look.clone(),
+        mode: find::Mode::Fields { title, fields },
+        reply,
+    })? {
+        find::Choice::Fields(values) => Some(values),
         _ => None,
     }
 }

@@ -101,6 +101,185 @@ pub fn snap_neighbors(
     }
 }
 
+/// Find the closest available position for a rectangle, keeping its size and clearance.
+/// A closest point lies on an obstacle boundary, a work-area edge, or the requested axis.
+pub fn nearest_open(
+    desired: Bounds,
+    area: Bounds,
+    neighbors: &[Bounds],
+    gap: u32,
+) -> Option<Bounds> {
+    let desired = desired.fitted(area);
+    let mut xs = vec![
+        desired.x,
+        area.x,
+        area.right().saturating_sub_unsigned(desired.width),
+    ];
+    let mut ys = vec![
+        desired.y,
+        area.y,
+        area.bottom().saturating_sub_unsigned(desired.height),
+    ];
+    for neighbor in neighbors {
+        xs.push(
+            neighbor
+                .x
+                .saturating_sub_unsigned(gap)
+                .saturating_sub_unsigned(desired.width),
+        );
+        xs.push(neighbor.right().saturating_add_unsigned(gap));
+        ys.push(
+            neighbor
+                .y
+                .saturating_sub_unsigned(gap)
+                .saturating_sub_unsigned(desired.height),
+        );
+        ys.push(neighbor.bottom().saturating_add_unsigned(gap));
+    }
+    let order = |values: &mut Vec<i32>, origin: i32, start: i32, end: i32| {
+        values.retain(|coord| (start..=end).contains(coord));
+        values.sort_unstable_by_key(|coord| (coord.abs_diff(origin), *coord));
+        values.dedup();
+    };
+    order(
+        &mut xs,
+        desired.x,
+        area.x,
+        area.right().saturating_sub_unsigned(desired.width),
+    );
+    order(
+        &mut ys,
+        desired.y,
+        area.y,
+        area.bottom().saturating_sub_unsigned(desired.height),
+    );
+    let mut best = None;
+    for x in xs {
+        let dx = u64::from(x.abs_diff(desired.x)).pow(2);
+        for &y in &ys {
+            let distance = dx.saturating_add(u64::from(y.abs_diff(desired.y)).pow(2));
+            if best.is_some_and(|(score, _)| distance >= score) {
+                break;
+            }
+            let candidate = Bounds { x, y, ..desired };
+            if neighbors
+                .iter()
+                .all(|other| !candidate.overlaps(*other, gap))
+            {
+                best = Some((distance, candidate));
+            }
+        }
+    }
+    best.map(|(_, bounds)| bounds)
+}
+
+#[derive(Clone, Copy)]
+pub struct PushFence {
+    pub bounds: Bounds,
+    pub display: Bounds,
+    pub expanding: bool,
+    pub movable: bool,
+    pub gap: u32,
+}
+
+/// Temporarily offset windows under an expanding fence. Each offset is computed from
+/// the same baseline on every frame, including when a preview rolls back into place.
+pub fn push_offsets(fences: &[PushFence]) -> Vec<u32> {
+    let mut order: Vec<_> = (0..fences.len()).collect();
+    order.sort_by_key(|&i| (fences[i].bounds.y, fences[i].bounds.x));
+    let mut offsets = vec![0u32; fences.len()];
+    for (i, &current) in order.iter().enumerate() {
+        let target = fences[current];
+        if !target.movable {
+            continue;
+        }
+        let mut y = target.bounds.y;
+        for &earlier in &order[..i] {
+            let source = fences[earlier];
+            if source.display == target.display
+                && (source.expanding || offsets[earlier] > 0)
+                && source.bounds.x < target.bounds.right()
+                && source.bounds.right() > target.bounds.x
+            {
+                let below = source
+                    .bounds
+                    .bottom()
+                    .saturating_add_unsigned(offsets[earlier])
+                    .saturating_add_unsigned(source.gap);
+                y = y.max(below);
+            }
+        }
+        let limit = target
+            .display
+            .bottom()
+            .saturating_sub_unsigned(target.bounds.height);
+        offsets[current] = y.min(limit).saturating_sub(target.bounds.y).max(0) as u32;
+    }
+    offsets
+}
+
+pub fn alignment_lines(
+    bounds: Bounds,
+    area: Bounds,
+    neighbors: impl Iterator<Item = Bounds>,
+    gap: u32,
+) -> [Option<Bounds>; 2] {
+    let (screen_x, screen_y) = (
+        area.x + (area.width / 2) as i32,
+        area.y + (area.height / 2) as i32,
+    );
+    let (x, y, right, bottom) = (bounds.x, bounds.y, bounds.right(), bounds.bottom());
+    let mut vertical = if x == area.x {
+        Some(x)
+    } else if right == area.right() {
+        Some(right - 1)
+    } else {
+        (x + (bounds.width / 2) as i32 == screen_x).then_some(screen_x)
+    };
+    let mut horizontal = if y == area.y {
+        Some(y)
+    } else if bottom == area.bottom() {
+        Some(bottom - 1)
+    } else {
+        (y + (bounds.height / 2) as i32 == screen_y).then_some(screen_y)
+    };
+    for other in neighbors {
+        if vertical.is_none() {
+            if x == other.x || x == other.right().saturating_add_unsigned(gap) {
+                vertical = Some(x);
+            } else if right == other.right() || right == other.x.saturating_sub_unsigned(gap) {
+                vertical = Some(right - 1);
+            }
+        }
+        if horizontal.is_none() {
+            if y == other.y || y == other.bottom().saturating_add_unsigned(gap) {
+                horizontal = Some(y);
+            } else if bottom == other.bottom() || bottom == other.y.saturating_sub_unsigned(gap) {
+                horizontal = Some(bottom - 1);
+            }
+        }
+        if vertical.is_some() && horizontal.is_some() {
+            break;
+        }
+    }
+    [
+        vertical
+            .filter(|&x| area.contains(x, area.y))
+            .map(|x| Bounds {
+                x,
+                width: 1,
+                ..area
+            }),
+        horizontal
+            .filter(|&y| area.contains(area.x, y))
+            .map(|y| Bounds {
+                y,
+                height: 1,
+                ..area
+            }),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
@@ -128,6 +307,12 @@ impl ItemGrid {
             height,
             inset,
         }
+    }
+
+    pub fn limit_columns(mut self, width: u32, maximum: u32) -> Self {
+        self.columns = self.columns.min(maximum.max(1));
+        self.width = width.saturating_sub(self.inset * 2).max(1) / self.columns;
+        self
     }
 
     pub fn cell(self, index: usize, top: i32) -> Bounds {
@@ -243,6 +428,17 @@ impl Scrollbar {
 }
 
 impl Bounds {
+    pub fn overlaps(self, other: Self, gap: u32) -> bool {
+        self.width > 0
+            && self.height > 0
+            && other.width > 0
+            && other.height > 0
+            && self.x < other.right().saturating_add_unsigned(gap)
+            && other.x < self.right().saturating_add_unsigned(gap)
+            && self.y < other.bottom().saturating_add_unsigned(gap)
+            && other.y < self.bottom().saturating_add_unsigned(gap)
+    }
+
     pub fn right(self) -> i32 {
         self.x.saturating_add_unsigned(self.width)
     }
@@ -270,6 +466,40 @@ impl Bounds {
             width,
             height,
         }
+    }
+
+    pub fn transfer(self, source: Self, target: Self) -> Self {
+        let scale = |offset: i32, from: u32, to: u32| {
+            (f64::from(offset) * f64::from(to) / f64::from(from.max(1))).round() as i32
+        };
+        // Map the available travel on each screen so edge distances survive the swap.
+        let place = |start: i32, origin: i32, target_origin: i32, from, to, size| {
+            target_origin.saturating_add(scale(
+                start.saturating_sub(origin),
+                u32::saturating_sub(from, size),
+                u32::saturating_sub(to, size),
+            ))
+        };
+        Self {
+            x: place(
+                self.x,
+                source.x,
+                target.x,
+                source.width,
+                target.width,
+                self.width,
+            ),
+            y: place(
+                self.y,
+                source.y,
+                target.y,
+                source.height,
+                target.height,
+                self.height,
+            ),
+            ..self
+        }
+        .fitted(target)
     }
 
     pub fn snapped(self, area: Self, threshold: u32) -> Option<Edge> {
@@ -424,5 +654,165 @@ mod tests {
             assert!(full.contains(strip.right() - 1, strip.bottom() - 1));
             assert_eq!(strip.snapped(area, 0), Some(edge));
         }
+    }
+
+    #[test]
+    fn display_transfer_keeps_proportional_position_and_edge_alignment() {
+        let source = Bounds {
+            x: -1600,
+            y: -400,
+            width: 1600,
+            height: 900,
+        };
+        let target = Bounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let fence = Bounds {
+            x: -960,
+            y: 300,
+            width: 320,
+            height: 200,
+        };
+        let transferred = fence.transfer(source, target);
+        assert_eq!(
+            transferred,
+            Bounds {
+                x: 800,
+                y: 880,
+                ..fence
+            }
+        );
+        assert_eq!(transferred.transfer(target, source), fence);
+    }
+
+    #[test]
+    fn closest_free_position_keeps_clearance_and_rejects_a_full_display() {
+        let area = Bounds {
+            x: -600,
+            y: 0,
+            width: 600,
+            height: 320,
+        };
+        let desired = Bounds {
+            x: -330,
+            y: 80,
+            width: 160,
+            height: 140,
+        };
+        let neighbor = Bounds {
+            x: -500,
+            y: 60,
+            width: 244,
+            height: 120,
+        };
+        let neighbor_below = Bounds {
+            x: -410,
+            y: 180,
+            width: 150,
+            height: 110,
+        };
+        let edges = [neighbor, neighbor_below];
+        let gap = 8;
+        let result = nearest_open(desired, area, &edges, gap).unwrap();
+        assert_eq!(result, Bounds { x: -248, ..desired });
+        assert_eq!(nearest_open(desired, area, &[area], gap), None);
+    }
+
+    #[test]
+    fn an_opening_fence_pushes_unlocked_neighbors_until_it_rolls_back() {
+        let display = Bounds {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let top = PushFence {
+            bounds: Bounds {
+                x: 5,
+                y: 10,
+                width: 160,
+                height: 160,
+            },
+            display,
+            expanding: true,
+            movable: true,
+            gap: 8,
+        };
+        let middle = PushFence {
+            bounds: Bounds {
+                y: 100,
+                height: 65,
+                ..top.bounds
+            },
+            expanding: false,
+            ..top
+        };
+        let bottom = PushFence {
+            bounds: Bounds {
+                y: 200,
+                ..middle.bounds
+            },
+            ..middle
+        };
+        let locked = PushFence {
+            bounds: Bounds {
+                y: 260,
+                ..middle.bounds
+            },
+            movable: false,
+            ..middle
+        };
+        assert_eq!(push_offsets(&[top, middle, bottom, locked]), [0, 78, 51, 0]);
+        let closed = PushFence {
+            bounds: Bounds {
+                height: 32,
+                ..top.bounds
+            },
+            expanding: false,
+            ..top
+        };
+        assert_eq!(push_offsets(&[closed, middle, bottom, locked]), [0; 4]);
+    }
+
+    #[test]
+    fn guides_follow_the_work_area_center_and_aligned_fence_edges() {
+        let area = Bounds {
+            x: -1800,
+            y: 0,
+            width: 1800,
+            height: 800,
+        };
+        let bounds = Bounds {
+            x: -1100,
+            y: 250,
+            width: 400,
+            height: 200,
+        };
+        let other = Bounds {
+            x: -660,
+            y: 250,
+            width: 350,
+            height: 200,
+        };
+        let lines = alignment_lines(bounds, area, std::iter::once(other), 8);
+        assert_eq!(
+            lines[0],
+            Some(Bounds {
+                x: -900,
+                width: 1,
+                ..area
+            })
+        );
+        assert_eq!(
+            lines[1],
+            Some(Bounds {
+                y: 250,
+                height: 1,
+                ..area
+            })
+        );
     }
 }

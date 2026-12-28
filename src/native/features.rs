@@ -86,6 +86,10 @@ impl App {
 
     pub(super) fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
+        self.sync_visibility();
+    }
+
+    pub(super) fn sync_visibility(&self) {
         // SAFETY: These windows belong to the fence UI thread. Hide their backdrop together
         // with the foreground so the desktop is left clear.
         unsafe {
@@ -94,7 +98,9 @@ impl App {
                 for hwnd in std::iter::once(panel.hwnd)
                     .chain(panel.backdrop.as_ref().map(glass::Backdrop::hwnd))
                 {
-                    let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    if IsWindowVisible(hwnd).as_bool() != visible {
+                        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    }
                 }
             }
         }
@@ -117,8 +123,8 @@ impl App {
         });
         let paths = organize::references(paths);
         let hidden = self.hidden;
-        self.set_hidden(false);
         self.peeking = true;
+        self.set_hidden(false);
         self.peek_order(true);
         let path = interface::find(&self.look, paths);
         self.peek_order(false);
@@ -126,6 +132,46 @@ impl App {
         self.set_hidden(hidden);
         if let Some(path) = path {
             self.action(self.control, Action::Explorer(path))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tick_tab_hover(
+        &mut self,
+        now: Instant,
+        point: POINT,
+        under: HWND,
+    ) -> Result<(), String> {
+        let candidate = if self.interaction.switch_tabs_on_hover
+            && self.drag.is_none()
+            && self.reference_drag.is_none()
+            && self.scroll_drag.is_none()
+            && self.marquee.is_none()
+            && self.editor.is_none()
+        {
+            match self.hit(under, window::local(under, point)) {
+                Some((Hit::Tab(tab), scene)) if scene.active != tab => {
+                    Some(scene.tabs[tab].id.clone())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(id) = candidate else {
+            self.tab_hover = None;
+            return Ok(());
+        };
+        if let Some((hwnd, tab, started)) = &self.tab_hover
+            && *hwnd == under
+            && *tab == id
+        {
+            if now.duration_since(*started) >= Duration::from_millis(330) {
+                self.tab_hover = None;
+                self.action(under, Action::Tab(id))?;
+            }
+        } else {
+            self.tab_hover = Some((under, id, now));
         }
         Ok(())
     }
@@ -194,7 +240,30 @@ impl App {
             window::Key::Undo => self.undo(),
             window::Key::Redo => self.redo(),
             window::Key::Filter => self.action(hwnd, Action::Filter),
-            window::Key::Rename => self.action(hwnd, Action::Rename),
+            window::Key::Rename => {
+                let paths = window::scene(hwnd)
+                    .filter(|scene| scene.compact.is_none())
+                    .map_or_else(Vec::new, |scene| scene.selected_paths());
+                match paths.as_slice() {
+                    [] => self.action(hwnd, Action::Rename),
+                    [path] => self.action(hwnd, Action::RenameItem(path.clone())),
+                    _ => Ok(()),
+                }
+            }
+            window::Key::NextFence(back) => {
+                let mut visible: Vec<_> = self
+                    .panels
+                    .iter()
+                    .filter(|panel| self.is_visible(&panel.id))
+                    .collect();
+                visible.sort_by_key(|panel| (panel.full.y, panel.full.x));
+                if let Some(index) = visible.iter().position(|panel| panel.hwnd == hwnd) {
+                    let count = visible.len();
+                    let target = visible[(index + if back { count - 1 } else { 1 }) % count];
+                    window::focus(target.hwnd);
+                }
+                Ok(())
+            }
             window::Key::Backspace => {
                 if let Some(scene) = window::scene(hwnd)
                     && let Some(query) = self.filters.get_mut(&scene.tabs[scene.active].id)
@@ -238,6 +307,8 @@ impl App {
                     || self.marquee.is_some()
                 {
                     self.handle(Event::Cancel(hwnd))?;
+                } else if !self.selected_fences.is_empty() {
+                    self.clear_fence_selection();
                 } else if let Some(scene) = window::scene(hwnd) {
                     let id = scene.tabs[scene.active].id.as_str();
                     if self.filters.remove(id).is_some() {
@@ -254,6 +325,7 @@ impl App {
             }
             window::Key::SelectAll
             | window::Key::OpenSelection
+            | window::Key::PreviewSelection
             | window::Key::ToggleSelection
             | window::Key::MoveSelection(..) => self.file_key(hwnd, key),
             window::Key::Back => self.action(hwnd, Action::Navigate(Navigate::Back)),
@@ -270,6 +342,138 @@ impl App {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn select_fences(&mut self, area: Bounds) {
+        let selected = self
+            .panels
+            .iter()
+            .filter(|panel| {
+                self.is_visible(&panel.id)
+                    && area.width > 0
+                    && area.height > 0
+                    && area.x < panel.shown.right()
+                    && area.right() > panel.shown.x
+                    && area.y < panel.shown.bottom()
+                    && area.bottom() > panel.shown.y
+            })
+            .map(|panel| panel.id.clone())
+            .collect();
+        self.set_fence_selection(selected);
+    }
+
+    pub(super) fn clear_fence_selection(&mut self) {
+        self.set_fence_selection(HashSet::new());
+    }
+
+    fn set_fence_selection(&mut self, selected: HashSet<String>) {
+        let previous = std::mem::replace(&mut self.selected_fences, selected);
+        for index in 0..self.panels.len() {
+            let id = &self.panels[index].id;
+            if previous.contains(id) != self.selected_fences.contains(id) {
+                self.draw(index);
+            }
+        }
+    }
+
+    pub(super) fn move_fence_selection(
+        &mut self,
+        members: &[(HWND, Bounds)],
+        dx: i32,
+        dy: i32,
+        point: POINT,
+    ) {
+        let first = members[0].1;
+        let extent = members.iter().fold(first, |all, (_, bounds)| {
+            let x = all.x.min(bounds.x);
+            let y = all.y.min(bounds.y);
+            Bounds {
+                x,
+                y,
+                width: x.abs_diff(all.right().max(bounds.right())),
+                height: y.abs_diff(all.bottom().max(bounds.bottom())),
+            }
+        });
+        let area = system::work_at(point);
+        let proposed = Bounds {
+            x: extent.x.saturating_add(dx),
+            y: extent.y.saturating_add(dy),
+            ..extent
+        };
+        let bounded = proposed.fitted(area);
+        let dx = if extent.width <= area.width {
+            bounded.x.saturating_sub(extent.x)
+        } else {
+            dx
+        };
+        let dy = if extent.height <= area.height {
+            bounded.y.saturating_sub(extent.y)
+        } else {
+            dy
+        };
+        for (hwnd, original) in members {
+            let Some(index) = self.index(*hwnd) else {
+                continue;
+            };
+            let panel = &mut self.panels[index];
+            let compact = panel.compact().is_some();
+            panel.full = Bounds {
+                x: original.x.saturating_add(dx),
+                y: original.y.saturating_add(dy),
+                ..*original
+            };
+            panel.open = true;
+            panel.progress = 1.;
+            panel.edge = None;
+            panel.shown = panel.full;
+            panel.place();
+            if compact {
+                self.draw(index);
+            }
+        }
+    }
+
+    pub(super) fn finish_fence_selection(
+        &mut self,
+        drag: Drag,
+        commit: bool,
+    ) -> Result<(), String> {
+        let docking = self.layout.appearance().snapping.monitor_edges && !override_snap();
+        for (hwnd, original) in std::iter::once((drag.hwnd, drag.base)).chain(drag.companions) {
+            let Some(index) = self.index(hwnd) else {
+                continue;
+            };
+            let panel = &mut self.panels[index];
+            let zone = self.layout.zone_mut(&panel.id).expect("panel owner");
+            let bounds = if commit { panel.full } else { original };
+            let area = system::work_for(bounds);
+            let fitted = place_zone(bounds, None, area, panel.dpi);
+            if commit {
+                let edge = docking.then(|| fitted.snapped(area, 0)).flatten();
+                if edge != zone.dock {
+                    zone.dock_open = false;
+                }
+                zone.dock = edge;
+                zone.bounds.x = fitted.x;
+                zone.bounds.y = fitted.y;
+            }
+            panel.full = place_zone(bounds, zone.dock, area, panel.dpi);
+            panel.edge = zone.dock;
+            panel.dock_open = zone.dock_open;
+            panel.open = panel.roll_edge().is_none();
+            panel.armed = false;
+            panel.hover_started = None;
+            panel.hover_lost = None;
+            panel.progress = if panel.open { 1. } else { 0. };
+            panel.shown = tween(panel.strip(), panel.full, panel.progress);
+            panel.place();
+            self.draw(index);
+        }
+        self.anchor();
+        if commit {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub(super) fn type_filter(&mut self, hwnd: HWND, unit: u16) {
@@ -364,6 +568,28 @@ impl App {
                     return self.action(hwnd, Action::Open(path));
                 }
                 return Ok(());
+            }
+            window::Key::PreviewSelection => {
+                if self
+                    .filters
+                    .get(&scene.tabs[scene.active].id)
+                    .is_some_and(|filter| !filter.is_empty())
+                {
+                    return Ok(());
+                }
+                if let Some(path) = cursor.map(|i| scene.paths[i].clone()).or_else(|| {
+                    scene
+                        .paths
+                        .iter()
+                        .find(|path| selection.files.contains(*path))
+                        .cloned()
+                }) {
+                    if selection.files.contains(&path) {
+                        preview::toggle(path);
+                    } else {
+                        selection.only(&path);
+                    }
+                }
             }
             window::Key::MoveSelection(key, modifiers) => {
                 let bounds = self.panels[index].full;
@@ -473,77 +699,24 @@ impl App {
                     ..Filter::default()
                 },
             ),
-            SmartPreset::Custom => {
-                let Some(filter) = self.choose_filter(hwnd)? else {
-                    return Ok(());
-                };
-                ("Smart fence", filter)
-            }
+            SmartPreset::Custom => ("Smart fence", Filter::default()),
+        };
+        let search = Self::default_smart_search(root, filter);
+        let (title, search) = if matches!(preset, SmartPreset::Custom) {
+            let Some(edited) = self.smart_editor(title, &search)? else {
+                return Ok(());
+            };
+            edited
+        } else {
+            (title.into(), search)
         };
         self.new_zone(
             cursor(),
             None,
-            ZoneContent::Smart {
-                search: SmartSearch {
-                    root,
-                    recursive: true,
-                    filter,
-                },
-            },
-            Some(title.into()),
+            ZoneContent::Smart { search },
+            Some(title),
             true,
         )
-    }
-
-    fn choose_filter(&self, hwnd: HWND) -> Result<Option<Filter>, String> {
-        let keys = [
-            "Name contains",
-            "Extensions",
-            "Wildcard",
-            "Minimum size in MB",
-            "Modified or created in the last days",
-        ];
-        let rows = keys
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| Row::item(label, Mark::Sort, i))
-            .collect();
-        let Some(item) = self.menu(hwnd, cursor(), rows) else {
-            return Ok(None);
-        };
-        let hints = ["Invoice", "pdf, docx", "invoice-*.pdf", "100", "7"];
-        let Some(text) = interface::text(&self.look, keys[item], String::new(), hints[item], false)
-        else {
-            return Ok(None);
-        };
-        let value = text.trim();
-        if value.is_empty() {
-            return Ok(None);
-        }
-        let mut filter = Filter::default();
-        match item {
-            0 => filter.name = value.into(),
-            1 => {
-                filter.extensions = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            }
-            2 => filter.wildcard = value.into(),
-            3 => {
-                filter.min_bytes = value
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|mb| mb.checked_mul(1 << 20))
-            }
-            _ => filter.days = value.parse::<u32>().ok(),
-        }
-        if !filter.valid() || filter == Filter::default() {
-            return Err("Enter a valid sorting condition.".into());
-        }
-        Ok(Some(filter))
     }
 
     pub(super) fn add_rule(
@@ -570,16 +743,19 @@ impl App {
             let Some(source) = system::pick_folder(hwnd) else {
                 return Ok(());
             };
-            let Some(filter) = self.choose_filter(hwnd)? else {
-                return Ok(());
-            };
-            (source, filter)
+            (source, Filter::default())
         };
-        let rule = Rule {
+        let mut rule = Rule {
             source,
             target: target.into(),
             filter,
         };
+        if sample.is_none() {
+            let Some(edited) = self.rule_editor(&rule)? else {
+                return Ok(());
+            };
+            rule = edited;
+        }
         if !self.layout.rules.contains(&rule) {
             self.layout.rules.insert(0, rule);
         }
@@ -649,12 +825,7 @@ impl App {
         if let Some(path) = self.menu(hwnd, cursor(), rows) {
             let mut snapshot = system::read_copy(&path)?;
             snapshot.appearance = self.layout.appearance.clone();
-            if self.undo.len() == 20 {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(self.layout.clone());
-            self.redo.clear();
-            self.restore(snapshot)?;
+            self.record_restore(snapshot)?;
         }
         Ok(())
     }
@@ -686,12 +857,169 @@ impl App {
             return Ok(());
         };
         let layout = system::read_copy(&path)?;
-        if self.undo.len() == 20 {
-            self.undo.pop_front();
-        }
-        self.undo.push_back(self.layout.clone());
+        self.record_restore(layout)
+    }
+
+    fn record_restore(&mut self, layout: Layout) -> Result<(), String> {
+        let previous = self.layout.clone();
+        system::save(&self.path, &layout)?;
+        self.push_undo(previous, None);
         self.redo.clear();
-        self.restore(layout)
+        self.load_layout_state(layout)
+    }
+
+    pub(super) fn rename_item(&mut self, path: PathBuf) -> Result<(), String> {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err("This file name cannot be edited.".into());
+        };
+        if let Some(value) = interface::text(
+            &self.look,
+            "Rename file or folder",
+            name.to_owned(),
+            "File name",
+            false,
+        ) {
+            self.commit_file_rename(&path, &value)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_file_rename(&mut self, path: &Path, name: &str) -> Result<(), String> {
+        if name.is_empty()
+            || name.ends_with([' ', '.'])
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
+        {
+            return Err("Enter a valid Windows file name.".into());
+        }
+        let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
+            return Err("This file cannot be renamed.".into());
+        };
+        let destination = parent.join(name);
+        if destination == path {
+            return Ok(());
+        }
+        let mut layout = self.layout.clone();
+        layout.remap_path(path, &destination);
+        self.persist_change(&layout, Some((path, &destination)))?;
+        self.push_undo(self.layout.clone(), Some((path.to_owned(), destination)));
+        self.redo.clear();
+        self.load_layout_state(layout)
+    }
+
+    pub(super) fn open_folder_tab(&mut self, hwnd: HWND, path: PathBuf) -> Result<(), String> {
+        let Some(index) = self.index(hwnd).filter(|_| path.is_dir()) else {
+            return Ok(());
+        };
+        let owner = self.panels[index].id.clone();
+        let bounds = self.layout.zone(&owner).expect("panel owner").bounds;
+        let id = self.next_fence_id();
+        let title = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        self.append_zone(
+            id.clone(),
+            title,
+            bounds,
+            None,
+            ZoneContent::Folder { path },
+        );
+        self.layout.merge(&id, &owner);
+        self.layout.select(&id);
+        self.reconcile()?;
+        self.save()
+    }
+
+    pub(super) fn copy_into_portal(&self, id: &str, paths: Vec<PathBuf>) {
+        let Some(zone) = self
+            .layout
+            .zone(id)
+            .filter(|zone| zone.style.portal_copy_drop)
+        else {
+            return;
+        };
+        let Some(Source::Folder(path)) = self.source(zone) else {
+            return;
+        };
+        let mut unique = HashSet::new();
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|item| item.is_absolute() && unique.insert(item.clone()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let tx = self.portal_copy_tx.clone();
+        std::thread::spawn(move || {
+            // SAFETY: The fresh worker owns this STA. Ole keeps it alive for all Shell calls.
+            let result = match unsafe { OleInitialize(None) } {
+                Ok(()) => {
+                    let _ole = Ole;
+                    system::copy_paths(&paths, &path)
+                }
+                Err(error) => Err(format!(
+                    "Could not initialize the Windows copy operation. {error}"
+                )),
+            };
+            let _ = tx.send((path, result));
+        });
+    }
+
+    pub(super) fn display_menu() -> Option<Row<Action>> {
+        let displays = system::work_areas();
+        let label = |index: usize, area: Bounds| {
+            format!(
+                "Display {} ({} × {}, {}, {})",
+                index + 1,
+                area.width,
+                area.height,
+                area.x,
+                area.y
+            )
+        };
+        let groups = displays
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &first)| {
+                let targets = displays
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .map(|(target, &other)| {
+                        Row::item(
+                            label(target, other),
+                            Mark::Stack,
+                            Action::SwapDisplays(first, other),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (!targets.is_empty()).then(|| Row::group(label(index, first), Mark::Stack, targets))
+            })
+            .collect::<Vec<_>>();
+        (!groups.is_empty()).then(|| Row::group("Swap display layouts", Mark::Stack, groups))
+    }
+
+    pub(super) fn swap_displays(&mut self, first: Bounds, second: Bounds) -> Result<(), String> {
+        let mut layout = self.layout.clone();
+        for zone in &mut layout.zones {
+            let source = system::work_for(zone.bounds);
+            let target = if source == first {
+                second
+            } else if source == second {
+                first
+            } else {
+                continue;
+            };
+            let bounds = zone.bounds.transfer(source, target);
+            zone.bounds = zone.dock.map_or(bounds, |edge| edge.anchor(bounds, target));
+        }
+        if layout != self.layout {
+            self.record_restore(layout)?;
+        }
+        Ok(())
     }
 
     pub(super) fn zoom(&mut self, hwnd: HWND, delta: i16) -> Result<(), String> {

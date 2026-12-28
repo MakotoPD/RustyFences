@@ -5,12 +5,17 @@ mod glass;
 mod icons;
 mod interface;
 mod menu;
+mod organizer_ui;
 mod pdf_thumbnail;
+mod preview;
 mod rename;
+mod script;
 mod selection;
+mod shell_menu;
 mod system;
 #[cfg(test)]
 mod tests;
+mod tooltip;
 mod view;
 mod window;
 
@@ -26,12 +31,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 use system::{Look, cursor, dpi, px};
-use view::{HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
+use view::{DropMode, HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
 use window::{Command, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -354,6 +359,13 @@ struct Drag {
     resize: bool,
     tab: Option<String>,
     moved: bool,
+    companions: Vec<(HWND, Bounds)>,
+}
+
+impl Drag {
+    fn includes(&self, hwnd: HWND) -> bool {
+        self.hwnd == hwnd || self.companions.iter().any(|(window, _)| *window == hwnd)
+    }
 }
 struct ReferenceDrag {
     hwnd: HWND,
@@ -380,9 +392,11 @@ struct Drawing {
     hwnd: HWND,
     area: Bounds,
     start: Option<POINT>,
+    select: bool,
 }
 
 type FolderResult = (Source, Result<Vec<Entry>, String>);
+type PortalCopyResult = (PathBuf, Result<(), String>);
 #[derive(Default)]
 struct Folder {
     entries: Vec<Entry>,
@@ -411,6 +425,7 @@ enum SmartPreset {
 enum Action {
     Create,
     Draw,
+    SelectFences,
     Quit,
     Rename,
     Remove,
@@ -435,6 +450,10 @@ enum Action {
     Rule(PathBuf),
     NewRule,
     ClearRules,
+    ManageRules,
+    EditSmart,
+    PortalCopyDrop,
+    ToggleEmptyFences,
     Undo,
     Redo,
     SaveSnapshot,
@@ -451,13 +470,21 @@ enum Action {
     LargeIcons,
     NewNote,
     NewClock,
+    NewScript,
+    EditScript,
+    RunScript,
+    StopScript,
     EditNote,
     Desktop(Option<[u8; 16]>),
     MoveReferences { paths: Vec<PathBuf>, target: String },
     CopyItems(Vec<PathBuf>),
     ItemProperties(PathBuf),
+    ShellMenu(Vec<PathBuf>),
     PasteReferences,
     Open(PathBuf),
+    OpenFolderTab(PathBuf),
+    RenameItem(PathBuf),
+    SwapDisplays(Bounds, Bounds),
     RemoveItems(Vec<PathBuf>),
     Sort(SortOrder),
     ReverseSort,
@@ -468,15 +495,17 @@ struct App {
     path: PathBuf,
     layout: Layout,
     recorded: Layout,
-    undo: VecDeque<Layout>,
-    redo: Vec<Layout>,
+    undo: VecDeque<HistoryStep>,
+    redo: Vec<HistoryStep>,
     host_look: Look,
     look: Look,
     look_file: system::LookFile,
     panels: Vec<Panel>,
     scroll: HashMap<String, Scroll>,
+    scripts: HashMap<String, script::ScriptRun>,
     scroll_drag: Option<ScrollDrag>,
     selections: HashMap<String, Rc<RefCell<Selection>>>,
+    selected_fences: HashSet<String>,
     marquee: Option<Marquee>,
     interaction: Interaction,
     pending_char: Option<(HWND, u16)>,
@@ -484,6 +513,8 @@ struct App {
     filters: HashMap<String, String>,
     assignments: HashMap<String, Vec<PathBuf>>,
     hidden: bool,
+    reveal_empty: bool,
+    tab_hover: Option<(HWND, String, Instant)>,
     peeking: bool,
     desktops: desktops::Desktops,
     desktop_tx: mpsc::Sender<desktops::Desktops>,
@@ -493,6 +524,8 @@ struct App {
     daily_backup: bool,
     backup_date: Option<String>,
     drag: Option<Drag>,
+    guides: window::Guides,
+    tooltip: tooltip::Tooltip,
     reference_drag: Option<ReferenceDrag>,
     drawing: Option<Drawing>,
     editor: Option<rename::Editor>,
@@ -507,10 +540,18 @@ struct App {
     folders: HashMap<Source, Folder>,
     folder_tx: mpsc::Sender<FolderResult>,
     folder_rx: mpsc::Receiver<FolderResult>,
+    portal_copy_tx: mpsc::Sender<PortalCopyResult>,
+    portal_copy_rx: mpsc::Receiver<PortalCopyResult>,
+}
+
+struct HistoryStep {
+    layout: Layout,
+    rename: Option<(PathBuf, PathBuf)>,
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.tooltip = Default::default();
         self.editor.take();
         self.frame_clock.take();
         if let Some(drawing) = self.drawing.take() {
@@ -535,6 +576,7 @@ impl App {
         look_file: system::LookFile,
     ) -> Self {
         let (folder_tx, folder_rx) = mpsc::channel();
+        let (portal_copy_tx, portal_copy_rx) = mpsc::channel();
         let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
         let appearance = layout.appearance();
@@ -554,8 +596,10 @@ impl App {
             look_file,
             panels: Vec::new(),
             scroll: HashMap::new(),
+            scripts: HashMap::new(),
             scroll_drag: None,
             selections: HashMap::new(),
+            selected_fences: HashSet::new(),
             marquee: None,
             interaction,
             pending_char: None,
@@ -563,6 +607,8 @@ impl App {
             filters: HashMap::new(),
             assignments: HashMap::new(),
             hidden: false,
+            reveal_empty: false,
+            tab_hover: None,
             peeking: false,
             desktops: desktops::Desktops::default(),
             desktop_tx,
@@ -572,6 +618,8 @@ impl App {
             daily_backup: false,
             backup_date: None,
             drag: None,
+            guides: window::Guides::default(),
+            tooltip: tooltip::Tooltip::default(),
             reference_drag: None,
             drawing: None,
             editor: None,
@@ -586,6 +634,8 @@ impl App {
             folders: HashMap::new(),
             folder_tx,
             folder_rx,
+            portal_copy_tx,
+            portal_copy_rx,
         }
     }
 
@@ -608,11 +658,8 @@ impl App {
                     }
                 }
             }
-            if self.undo.len() == 20 {
-                self.undo.pop_front();
-            }
-            self.undo
-                .push_back(std::mem::replace(&mut self.recorded, self.layout.clone()));
+            let previous = std::mem::replace(&mut self.recorded, self.layout.clone());
+            self.push_undo(previous, None);
             self.redo.clear();
         }
         self.write_layout()
@@ -625,22 +672,26 @@ impl App {
         Ok(())
     }
 
-    fn restore(&mut self, layout: Layout) -> Result<(), String> {
+    fn load_layout_state(&mut self, layout: Layout) -> Result<(), String> {
         self.layout = layout;
         self.recorded = self.layout.clone();
+        self.dirty = false;
         self.scroll.clear();
+        self.scripts.clear();
         self.selections.clear();
+        self.selected_fences.clear();
         self.portals.clear();
         self.filters.clear();
+        self.folders.clear();
         self.refresh_look();
         self.update_assignments();
-        self.recreate_panels()?;
-        self.write_layout()
+        self.recreate_panels()
     }
 
     fn recreate_panels(&mut self) -> Result<(), String> {
         self.editor.take();
         self.drag = None;
+        self.guides.hide();
         self.reference_drag = None;
         self.scroll_drag = None;
         self.marquee = None;
@@ -670,20 +721,101 @@ impl App {
     fn is_visible(&self, id: &str) -> bool {
         self.on_desktop(id)
             && (!self.hidden || self.layout.zone(id).is_some_and(|zone| zone.keep_visible))
+            && (self.reveal_empty || self.peeking || !self.hides_when_empty(id))
+    }
+
+    fn hides_when_empty(&self, id: &str) -> bool {
+        let Some(owner) = self.layout.zone(id).filter(|zone| zone.style.hide_empty) else {
+            return false;
+        };
+        let tabs = self
+            .layout
+            .stack(id)
+            .map_or(std::slice::from_ref(&owner.id), |stack| {
+                stack.tabs.as_slice()
+            });
+        tabs.iter()
+            .filter_map(|tab| self.layout.zone(tab))
+            .all(|zone| match &zone.content {
+                ZoneContent::Group { items } => {
+                    items.is_empty() && self.assignments.get(&zone.id).is_none_or(Vec::is_empty)
+                }
+                ZoneContent::Folder { path } => self.source_is_empty(&Source::Folder(path.clone())),
+                ZoneContent::Smart { search } => {
+                    self.source_is_empty(&Source::Smart(search.clone()))
+                }
+                _ => false,
+            })
+    }
+
+    fn source_is_empty(&self, source: &Source) -> bool {
+        self.folders.get(source).is_some_and(|folder| {
+            folder.scanned.is_some() && folder.note.is_none() && folder.entries.is_empty()
+        })
     }
 
     fn undo(&mut self) -> Result<(), String> {
-        if let Some(layout) = self.undo.pop_back() {
-            self.redo.push(self.layout.clone());
-            self.restore(layout)?;
-        }
-        Ok(())
+        self.change_history(true)
     }
 
     fn redo(&mut self) -> Result<(), String> {
-        if let Some(layout) = self.redo.pop() {
-            self.undo.push_back(self.layout.clone());
-            self.restore(layout)?;
+        self.change_history(false)
+    }
+
+    fn push_undo(&mut self, layout: Layout, rename: Option<(PathBuf, PathBuf)>) {
+        if self.undo.len() == 20 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(HistoryStep { layout, rename });
+    }
+
+    fn change_history(&mut self, undo: bool) -> Result<(), String> {
+        let Some(step) = (if undo {
+            self.undo.back()
+        } else {
+            self.redo.last()
+        }) else {
+            return Ok(());
+        };
+        let reverse = step
+            .rename
+            .as_ref()
+            .map(|(from, to)| (to.as_path(), from.as_path()));
+        self.persist_change(&step.layout, reverse)?;
+        let former = self.layout.clone();
+        let step = if undo {
+            self.undo.pop_back()
+        } else {
+            self.redo.pop()
+        }
+        .expect("history entry persisted");
+        let reverse = step.rename.map(|(from, to)| (to, from));
+        if undo {
+            self.redo.push(HistoryStep {
+                layout: former,
+                rename: reverse,
+            });
+        } else {
+            self.push_undo(former, reverse);
+        }
+        self.load_layout_state(step.layout)
+    }
+
+    fn persist_change(
+        &self,
+        layout: &Layout,
+        rename: Option<(&Path, &Path)>,
+    ) -> Result<(), String> {
+        if let Some((from, to)) = rename {
+            system::rename_path(from, to)?;
+        }
+        if let Err(error) = system::save(&self.path, layout) {
+            if let Some((from, to)) = rename
+                && let Err(rollback) = system::rename_path(to, from)
+            {
+                return Err(format!("{error}\n{rollback}"));
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -727,7 +859,7 @@ impl App {
         for index in 0..self.panels.len() {
             self.draw(index);
         }
-        self.anchor();
+        self.sync_visibility();
         self.refresh_folders();
         Ok(())
     }
@@ -818,6 +950,27 @@ impl App {
                 .iter()
                 .map(|rule| Source::Folder(rule.source.clone())),
         );
+        for owner in self
+            .layout
+            .zones
+            .iter()
+            .filter(|zone| zone.style.hide_empty)
+        {
+            let tabs = self
+                .layout
+                .stack(&owner.id)
+                .map_or(std::slice::from_ref(&owner.id), |stack| {
+                    stack.tabs.as_slice()
+                });
+            sources.extend(
+                tabs.iter()
+                    .filter_map(|tab| match &self.layout.zone(tab)?.content {
+                        ZoneContent::Folder { path } => Some(Source::Folder(path.clone())),
+                        ZoneContent::Smart { search } => Some(Source::Smart(search.clone())),
+                        _ => None,
+                    }),
+            );
+        }
         self.folders
             .retain(|source, entry| sources.contains(source) || entry.loading);
         for source in sources {
@@ -836,8 +989,23 @@ impl App {
             }
             folder.loading = true;
             let tx = self.folder_tx.clone();
+            let needs_shortcuts =
+                match &source {
+                    Source::Smart(search) => !search.filter.shortcut_target.is_empty(),
+                    Source::Folder(path) => self.layout.rules.iter().any(|rule| {
+                        &rule.source == path && !rule.filter.shortcut_target.is_empty()
+                    }),
+                    Source::Files(_) => false,
+                };
             std::thread::spawn(move || {
-                let result = organize::scan(&source).map_err(|error| error.to_string());
+                // SAFETY: A new scanner thread owns the COM apartment and all shortcut calls.
+                let result = if needs_shortcuts && unsafe { OleInitialize(None) }.is_ok() {
+                    let _ole = Ole;
+                    organize::scan_with_shortcuts(&source, system::shortcut_target)
+                } else {
+                    organize::scan(&source)
+                }
+                .map_err(|error| error.to_string());
                 let _ = tx.send((source, result));
             });
         }
@@ -921,7 +1089,13 @@ impl App {
                     }
                 }),
                 custom_picture: zone.title_icon.is_some(),
-                accepts_files: matches!(zone.content, ZoneContent::Group { .. }),
+                drop_mode: match &zone.content {
+                    ZoneContent::Group { .. } => Some(DropMode::Reference),
+                    ZoneContent::Folder { .. } if zone.style.portal_copy_drop => {
+                        Some(DropMode::Copy)
+                    }
+                    _ => None,
+                },
             })
             .collect();
         let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
@@ -941,6 +1115,7 @@ impl App {
         };
         let widget = match &zone.content {
             ZoneContent::Note { text } => Some(Widget::Note(text.clone())),
+            ZoneContent::Script { .. } => Some(Widget::Script(self.script_text(active))),
             ZoneContent::Clock => {
                 let (time, date) = system::clock_text();
                 Some(Widget::Clock { time, date })
@@ -1035,7 +1210,13 @@ impl App {
         };
         let appearance = self.layout.appearance();
         let show_names = style.show_names.unwrap_or(!appearance.hide_file_names);
-        let look = self.look.clone();
+        let mut look = self.look.clone();
+        if let Some(size) = style.text_percent {
+            look.text_percent = size.clamp(80, 175);
+        }
+        if let Some(font) = zone.font.as_ref().filter(|font| !font.trim().is_empty()) {
+            look.font.clone_from(font);
+        }
         if tabs.len() > 1 {
             for id in ids.iter().filter(|id| id.as_str() != active) {
                 if let Some(Zone {
@@ -1070,7 +1251,7 @@ impl App {
         let focused =
             window::scene(panel.hwnd).is_some_and(|previous| previous.selection.borrow().active);
         selection.borrow_mut().active = focused;
-        let scene = Scene {
+        let mut scene = Scene {
             tabs,
             active: selected,
             paths,
@@ -1082,6 +1263,7 @@ impl App {
             query,
             details,
             locked: self.layout.zone(&panel.id).is_some_and(|zone| zone.locked),
+            fence_selected: self.selected_fences.contains(&panel.id),
             note,
             style,
             look,
@@ -1105,6 +1287,37 @@ impl App {
             can_pin: panel.foldable_edge().is_some(),
             dpi: panel.dpi,
         };
+        let previous_auto = window::scene(panel.hwnd).is_some_and(|old| old.style.auto_height);
+        let manual = self.layout.zone(&panel.id).expect("panel owner").bounds;
+        let panel = &mut self.panels[index];
+        let dragging = self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.includes(panel.hwnd));
+        if !dragging
+            && ((style.auto_height && scene.widget.is_none())
+                || (previous_auto && !style.auto_height))
+        {
+            let area = system::work_for(panel.full);
+            let desired = if style.auto_height {
+                Bounds {
+                    height: scene.fit_height(panel.full.width),
+                    ..panel.full
+                }
+            } else {
+                Bounds {
+                    height: manual.height,
+                    ..panel.full
+                }
+            };
+            let full = place_zone(desired, panel.edge, area, panel.dpi);
+            if panel.full != full {
+                panel.full = full;
+                panel.shown = tween(panel.strip(), full, panel.progress);
+                scene.full = panel.roll_edge().is_some().then_some(full);
+                panel.place();
+            }
+        }
         window::show_scene(panel.hwnd, scene);
     }
 
@@ -1115,7 +1328,7 @@ impl App {
             }
             Command::Open => Ok(()),
             Command::Create(point) => self.new_fence(point, None, None, false),
-            Command::Draw => self.start_drawing(),
+            Command::Draw => self.start_drawing(false),
             Command::Settings => self.action(self.control, Action::Settings),
             Command::Peek => self.peek(),
             Command::ToggleHidden => {
@@ -1123,6 +1336,7 @@ impl App {
                 Ok(())
             }
             Command::DesktopClick => {
+                self.clear_fence_selection();
                 if self.layout.appearance().desktop_double_click {
                     self.set_hidden(!self.hidden);
                 }
@@ -1162,14 +1376,7 @@ impl App {
         if self.hidden {
             self.set_hidden(false);
         }
-        while self
-            .layout
-            .zone(&format!("fence-{}", self.next_id))
-            .is_some()
-        {
-            self.next_id += 1;
-        }
-        let id = format!("fence-{}", self.next_id);
+        let id = self.next_fence_id();
         let area = system::work_at(point);
         let bounds = drawn.unwrap_or(Bounds {
             x: if centered {
@@ -1200,21 +1407,13 @@ impl App {
         } else {
             None
         };
-        self.layout.zones.push(Zone {
-            id: id.clone(),
-            title,
-            bounds,
-            dock,
-            rolled: false,
-            dock_open: false,
-            locked: false,
-            desktop: None,
-            keep_visible: false,
-            content,
-            title_icon: None,
-            style: Style::default(),
-        });
-        self.next_id += 1;
+        let desired = dock.map_or(bounds, |edge| edge.anchor(bounds, area));
+        let (bounds, dock) = self
+            .clear_placement(desired, dock, area, system::dpi_at(point), None)
+            .ok_or(
+                "There is no room for this fence. Allow overlaps or make space on the display.",
+            )?;
+        self.append_zone(id.clone(), title, bounds, dock, content);
         if let Err(error) = self.add_panel(&id) {
             self.layout.remove(&id);
             return Err(error);
@@ -1224,7 +1423,44 @@ impl App {
         self.save()
     }
 
-    fn start_drawing(&mut self) -> Result<(), String> {
+    fn append_zone(
+        &mut self,
+        id: String,
+        title: String,
+        bounds: Bounds,
+        dock: Option<Edge>,
+        content: ZoneContent,
+    ) {
+        self.layout.zones.push(Zone {
+            id,
+            title,
+            bounds,
+            dock,
+            rolled: false,
+            dock_open: false,
+            locked: false,
+            desktop: None,
+            keep_visible: false,
+            font: None,
+            content,
+            title_icon: None,
+            style: Style::default(),
+        });
+        self.next_id += 1;
+    }
+
+    fn next_fence_id(&mut self) -> String {
+        while self
+            .layout
+            .zone(&format!("fence-{}", self.next_id))
+            .is_some()
+        {
+            self.next_id += 1;
+        }
+        format!("fence-{}", self.next_id)
+    }
+
+    fn start_drawing(&mut self, select: bool) -> Result<(), String> {
         if self.drawing.is_some() {
             return Ok(());
         }
@@ -1235,6 +1471,7 @@ impl App {
             hwnd,
             area,
             start: None,
+            select,
         });
         Ok(())
     }
@@ -1248,6 +1485,14 @@ impl App {
         window::DRAW_BOX.set(None);
         if let Some((start, end)) = drawing.start.zip(finish) {
             let area = rectangle(start, end);
+            if drawing.select {
+                self.select_fences(Bounds {
+                    x: area.x + drawing.area.x,
+                    y: area.y + drawing.area.y,
+                    ..area
+                });
+                return Ok(());
+            }
             if area.width >= 24 && area.height >= 24 {
                 let screen = POINT {
                     x: start.x + drawing.area.x,
@@ -1278,17 +1523,27 @@ impl App {
             }
             Event::TrayRestart => window::tray(self.control, true),
             Event::Tray => {
+                self.tooltip.reset();
                 let mut rows = vec![
                     Row::item("Create fence", Mark::Add, Action::Create),
                     Row::item("Draw fence…", Mark::Draw, Action::Draw),
+                    Row::item("Select fences by area…", Mark::Draw, Action::SelectFences),
                     Row::item(
                         "Create folder fence…",
                         Mark::Icon(Icon::Folder),
                         Action::NewFolder,
                     ),
                     Self::smart_menu(),
+                    Row::item("Manage sorting rules…", Mark::Sort, Action::ManageRules),
+                    Row::choice(
+                        "Show empty fences",
+                        Mark::Open,
+                        self.reveal_empty,
+                        Action::ToggleEmptyFences,
+                    ),
                     Row::item("Create note…", Mark::Edit, Action::NewNote),
                     Row::item("Create clock", Mark::Add, Action::NewClock),
+                    Row::item("Create script fence…", Mark::Add, Action::NewScript),
                     Row::Separator,
                     Row::item("Peek and search…", Mark::Open, Action::Peek),
                     Row::item(
@@ -1312,11 +1567,14 @@ impl App {
                         ],
                     ),
                 ];
+                if let Some(displays) = Self::display_menu() {
+                    rows.push(displays);
+                }
                 if !self.undo.is_empty() {
-                    rows.push(Row::item("Undo layout change", Mark::Reset, Action::Undo));
+                    rows.push(Row::item("Undo", Mark::Reset, Action::Undo));
                 }
                 if !self.redo.is_empty() {
-                    rows.push(Row::item("Redo layout change", Mark::Reset, Action::Redo));
+                    rows.push(Row::item("Redo", Mark::Reset, Action::Redo));
                 }
                 rows.extend([
                     Row::Separator,
@@ -1470,7 +1728,9 @@ impl App {
                         Hit::Item(item) if !self.interaction.single_click_files => {
                             self.action(hwnd, Action::Open(scene.paths[item].clone()))?
                         }
-                        Hit::Title | Hit::Tab(_) => self.action(hwnd, Action::Roll)?,
+                        Hit::Title | Hit::Tab(_) if self.interaction.double_click_roll => {
+                            self.action(hwnd, Action::Roll)?;
+                        }
                         Hit::Resize => self.action(hwnd, Action::Fit)?,
                         Hit::Note(_) | Hit::Body
                             if matches!(scene.widget, Some(Widget::Note(_))) =>
@@ -1485,6 +1745,7 @@ impl App {
                 }
             }
             Event::Context(hwnd, point) => {
+                self.tooltip.reset();
                 self.context(hwnd, point)?;
                 self.anchor();
             }
@@ -1527,6 +1788,7 @@ impl App {
                         );
                         self.update_assignments();
                         self.draw(index);
+                        self.sync_visibility();
                         self.save()?;
                     }
                 }
@@ -1541,7 +1803,11 @@ impl App {
                     self.action(hwnd, Action::MoveReferences { paths, target })?;
                 }
             }
-            Event::Key(hwnd, key) => self.key(hwnd, key)?,
+            Event::CopyDrop(target, paths) => self.copy_into_portal(&target, paths),
+            Event::Key(hwnd, key) => {
+                self.tooltip.reset();
+                self.key(hwnd, key)?;
+            }
             Event::Character(hwnd, unit) => self.type_filter(hwnd, unit),
             Event::Focus(hwnd, active) => {
                 if let Some(scene) = window::scene(hwnd) {
@@ -1554,7 +1820,10 @@ impl App {
                 }
             }
             Event::Zoom(hwnd, delta) => self.zoom(hwnd, delta)?,
-            Event::Wheel(hwnd, delta) => self.scroll_wheel(hwnd, delta),
+            Event::Wheel(hwnd, delta) => {
+                self.tooltip.reset();
+                self.scroll_wheel(hwnd, delta);
+            }
             Event::Refresh => self.refresh_display(),
             Event::GlassPaintFailed(hwnd) => {
                 if let Some(index) = self.index(hwnd) {
@@ -1577,6 +1846,7 @@ impl App {
     }
 
     fn press_with_modifiers(&mut self, hwnd: HWND, point: POINT, modifiers: Modifiers) {
+        self.tooltip.reset();
         let Some(index) = self.index(hwnd) else {
             return;
         };
@@ -1585,6 +1855,20 @@ impl App {
         };
         window::focus(hwnd);
         self.header_press = matches!(hit, Hit::Sort | Hit::Roll | Hit::Tabs).then_some((hwnd, hit));
+        if matches!(hit, Hit::Title | Hit::Tab(_)) && modifiers.ctrl {
+            let id = self.panels[index].id.clone();
+            if !self.selected_fences.remove(&id) {
+                self.selected_fences.insert(id);
+            }
+            self.draw(index);
+            return;
+        }
+        let moving_selection = self.selected_fences.contains(&self.panels[index].id)
+            && matches!(hit, Hit::Title | Hit::Tab(_))
+            && self.selected_fences.len() > 1;
+        if !moving_selection && !self.selected_fences.is_empty() {
+            self.clear_fence_selection();
+        }
         if matches!(hit, Hit::Scrollbar)
             && let Some(bar) = scene.scrollbar(view::client(hwnd))
         {
@@ -1648,16 +1932,32 @@ impl App {
             return;
         }
         if !scene.locked && matches!(hit, Hit::Title | Hit::Resize | Hit::Tab(_)) {
+            let companions = if moving_selection {
+                self.panels
+                    .iter()
+                    .filter(|panel| {
+                        panel.hwnd != hwnd
+                            && self.selected_fences.contains(&panel.id)
+                            && self.is_visible(&panel.id)
+                            && self.layout.zone(&panel.id).is_some_and(|zone| !zone.locked)
+                    })
+                    .map(|panel| (panel.hwnd, panel.full))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tab = match hit {
+                Hit::Tab(index) if companions.is_empty() => Some(scene.tabs[index].id.clone()),
+                _ => None,
+            };
             self.drag = Some(Drag {
                 hwnd,
                 start: cursor(),
                 base: self.panels[index].full,
                 resize: matches!(hit, Hit::Resize),
-                tab: match hit {
-                    Hit::Tab(index) => Some(scene.tabs[index].id.clone()),
-                    _ => None,
-                },
+                tab,
                 moved: false,
+                companions,
             });
             window::capture(hwnd);
         }
@@ -1708,7 +2008,10 @@ impl App {
                 }
                 let p = window::local(panel.hwnd, point);
                 let scene = window::scene(panel.hwnd)?;
-                let id = scene.drop_tab(view::client(panel.hwnd), p.x, p.y)?;
+                let (id, mode) = scene.drop_tab(view::client(panel.hwnd), p.x, p.y)?;
+                if mode != DropMode::Reference {
+                    return None;
+                }
                 (id != drag.id).then(|| id.to_owned())
             });
         if let Some(target) = target {
@@ -1812,6 +2115,13 @@ impl App {
         if drag.tab.is_some() {
             return;
         }
+        if !drag.companions.is_empty() {
+            let members: Vec<_> = std::iter::once((drag.hwnd, drag.base))
+                .chain(drag.companions.iter().copied())
+                .collect();
+            self.move_fence_selection(&members, dx, dy, point);
+            return;
+        }
         let index = self
             .panels
             .iter()
@@ -1867,6 +2177,20 @@ impl App {
             next.width = next.width.max(px(MIN_WIDTH, panel.dpi));
             next.height = next.height.max(px(MIN_HEIGHT, panel.dpi));
         }
+        let snapping = self.layout.appearance().snapping;
+        if snapping.guide_lines {
+            let area = system::work_for(next);
+            let guides = rustyfences::placement::alignment_lines(
+                next,
+                area,
+                self.panels
+                    .iter()
+                    .filter(|other| other.hwnd != dragged && self.is_visible(&other.id))
+                    .map(|other| other.shown),
+                px(snapping.gap.min(32), self.panels[index].dpi),
+            );
+            self.guides.show(guides, self.look.accent());
+        }
         let panel = &mut self.panels[index];
         if panel.shown == next && panel.open && panel.edge.is_none() {
             return;
@@ -1894,7 +2218,11 @@ impl App {
         let Some(drag) = self.drag.take() else {
             return Ok(());
         };
+        self.guides.hide();
         window::release(drag.hwnd);
+        if !drag.companions.is_empty() && drag.moved {
+            return self.finish_fence_selection(drag, commit);
+        }
         if let Some(tab) = drag.tab {
             if commit && !drag.moved {
                 self.action(drag.hwnd, Action::Tab(tab))?;
@@ -1949,7 +2277,7 @@ impl App {
             self.layout.merge_at(&id, &target, slot);
             self.reconcile()?;
         } else {
-            let panel = &mut self.panels[index];
+            let panel = &self.panels[index];
             let area = if drag.resize {
                 system::work_for(drag.base)
             } else {
@@ -1964,7 +2292,12 @@ impl App {
             let edge = (snapping.monitor_edges && !features::override_snap())
                 .then(|| fitted.snapped(area, px(snapping.distance.clamp(1, 48), panel.dpi)))
                 .flatten();
-            panel.full = edge.map(|edge| edge.anchor(fitted, area)).unwrap_or(fitted);
+            let desired = edge.map_or(fitted, |edge| edge.anchor(fitted, area));
+            let clearance = self.clear_placement(desired, edge, area, panel.dpi, Some(drag.hwnd));
+            let (full, edge) = clearance
+                .unwrap_or_else(|| (drag.base, self.layout.zone(&id).expect("panel owner").dock));
+            let panel = &mut self.panels[index];
+            panel.full = full;
             panel.edge = edge;
             panel.armed = false;
             panel.hover_started = None;
@@ -1983,12 +2316,46 @@ impl App {
         self.save()
     }
 
+    fn clear_placement(
+        &self,
+        desired: Bounds,
+        edge: Option<Edge>,
+        area: Bounds,
+        dpi: u32,
+        ignored: Option<HWND>,
+    ) -> Option<(Bounds, Option<Edge>)> {
+        let settings = self.layout.appearance().snapping;
+        if settings.allow_overlap {
+            return Some((desired, edge));
+        }
+        let neighbors: Vec<_> = self
+            .panels
+            .iter()
+            .filter(|panel| {
+                Some(panel.hwnd) != ignored
+                    && self.is_visible(&panel.id)
+                    && panel.shown.overlaps(area, 0)
+            })
+            .map(|panel| panel.shown)
+            .collect();
+        let bounds = rustyfences::placement::nearest_open(
+            desired,
+            area,
+            &neighbors,
+            px(settings.gap.min(32), dpi),
+        )?;
+        Some((
+            bounds,
+            edge.filter(|edge| edge.anchor(bounds, area) == bounds),
+        ))
+    }
+
     fn drop_target(&self, dragged: HWND, point: POINT) -> Option<(String, usize)> {
         let panel = self
             .panels
             .iter()
             .rev()
-            .filter(|panel| panel.hwnd != dragged)
+            .filter(|panel| panel.hwnd != dragged && self.is_visible(&panel.id))
             .find(|panel| {
                 let title = panel.compact().map_or_else(
                     || Bounds {
@@ -2060,6 +2427,20 @@ impl App {
             }
             let paths = scene.selected_paths();
             rows.push(Row::item("Open", Mark::Open, Action::Open(path.clone())));
+            if paths.len() == 1 {
+                rows.push(Row::item(
+                    "Rename file or folder…",
+                    Mark::Edit,
+                    Action::RenameItem(path.clone()),
+                ));
+                if path.is_dir() {
+                    rows.push(Row::item(
+                        "Open folder in a new tab",
+                        Mark::Stack,
+                        Action::OpenFolderTab(path.clone()),
+                    ));
+                }
+            }
             rows.push(Row::item(
                 "Copy",
                 Mark::Stack,
@@ -2076,6 +2457,11 @@ impl App {
                 "Properties",
                 Mark::Settings,
                 Action::ItemProperties(path.clone()),
+            ));
+            rows.push(Row::item(
+                "Windows file menu…",
+                Mark::Open,
+                Action::ShellMenu(paths.clone()),
             ));
             if !scene.folder {
                 rows.push(Row::item(
@@ -2120,6 +2506,12 @@ impl App {
             rows.push(Row::Separator);
         }
         if let Some(portal) = &scene.portal {
+            rows.push(Row::choice(
+                "Copy dropped files into this folder",
+                Mark::Stack,
+                style.portal_copy_drop,
+                Action::PortalCopyDrop,
+            ));
             if portal.back {
                 rows.push(Row::item(
                     "Go back",
@@ -2210,6 +2602,26 @@ impl App {
         }
         if matches!(scene.widget, Some(Widget::Note(_))) {
             rows.push(Row::item("Edit note…", Mark::Edit, Action::EditNote));
+        }
+        if matches!(scene.widget, Some(Widget::Script(_))) {
+            let running = self.scripts.contains_key(&scene.tabs[scene.active].id);
+            rows.push(Row::item(
+                if running {
+                    "Refresh script"
+                } else {
+                    "Run script"
+                },
+                Mark::Reset,
+                Action::RunScript,
+            ));
+            if running {
+                rows.push(Row::item("Stop script", Mark::Close, Action::StopScript));
+            }
+            rows.push(Row::item(
+                "Script settings…",
+                Mark::Edit,
+                Action::EditScript,
+            ));
         }
         if scene.widget.is_none() {
             rows.push(Row::item("Filter files…", Mark::Sort, Action::Filter));
@@ -2336,6 +2748,17 @@ impl App {
                 ));
             }
         }
+        if self
+            .layout
+            .zone(&scene.tabs[scene.active].id)
+            .is_some_and(|zone| matches!(zone.content, ZoneContent::Smart { .. }))
+        {
+            rows.push(Row::item(
+                "Edit smart fence…",
+                Mark::Edit,
+                Action::EditSmart,
+            ));
+        }
         rows.extend([
             Row::Separator,
             Row::item("Create fence", Mark::Add, Action::Create),
@@ -2405,6 +2828,10 @@ impl App {
     fn action(&mut self, hwnd: HWND, action: Action) -> Result<(), String> {
         match action {
             Action::ItemProperties(path) => return system::file_properties(hwnd, &path),
+            Action::ShellMenu(paths) => return shell_menu::open(hwnd, cursor(), &paths),
+            Action::RenameItem(path) => return self.rename_item(path),
+            Action::OpenFolderTab(path) => return self.open_folder_tab(hwnd, path),
+            Action::SwapDisplays(first, second) => return self.swap_displays(first, second),
             Action::CopyItems(paths) => {
                 return window::copy_files(&paths).map_err(|error| error.to_string());
             }
@@ -2417,6 +2844,7 @@ impl App {
             }
             Action::Create => return self.new_fence(cursor(), None, None, true),
             Action::Draw => return self.command(Command::Draw),
+            Action::SelectFences => return self.start_drawing(true),
             Action::Undo => return self.undo(),
             Action::Redo => return self.redo(),
             Action::Peek => return self.peek(),
@@ -2434,6 +2862,12 @@ impl App {
                 return Ok(());
             }
             Action::Smart(preset) => return self.smart(hwnd, preset),
+            Action::ManageRules => return self.manage_rules(hwnd),
+            Action::ToggleEmptyFences => {
+                self.reveal_empty = !self.reveal_empty;
+                self.sync_visibility();
+                return Ok(());
+            }
             Action::NewNote => {
                 if let Some(text) = interface::text(
                     &self.look,
@@ -2464,6 +2898,7 @@ impl App {
                     true,
                 );
             }
+            Action::NewScript => return self.configure_script(hwnd, None),
             Action::Settings | Action::FenceOptions => {
                 if let Some(look) = self.look_file.refresh() {
                     self.host_look = look;
@@ -2484,6 +2919,7 @@ impl App {
                         title: zone.title.clone(),
                         style: zone.style,
                         title_icon: zone.title_icon.clone(),
+                        font: zone.font.clone(),
                     })
                     .collect();
                 if let Some(settings) = interface::settings(
@@ -2500,6 +2936,7 @@ impl App {
                             }
                             zone.style = fence.style;
                             zone.title_icon = fence.title_icon;
+                            zone.font = fence.font;
                         }
                     }
                     self.refresh_folders();
@@ -2544,6 +2981,18 @@ impl App {
         let owner = self.panels[index].id.clone();
         let active = self.active(&owner).to_owned();
         match action {
+            Action::EditScript => return self.configure_script(hwnd, Some(&active)),
+            Action::RunScript => {
+                if self.start_script(&active) {
+                    self.draw(index);
+                }
+                return Ok(());
+            }
+            Action::StopScript => {
+                self.scripts.remove(&active);
+                self.draw(index);
+                return Ok(());
+            }
             Action::Rename => {
                 self.editor.take();
                 let panel = &mut self.panels[index];
@@ -2623,6 +3072,7 @@ impl App {
             Action::LargeIcons => return self.zoom(hwnd, 120),
             Action::Rule(ref path) => return self.add_rule(hwnd, &active, Some(path)),
             Action::NewRule => return self.add_rule(hwnd, &active, None),
+            Action::EditSmart => return self.edit_smart(hwnd, &active),
             Action::ClearRules => {
                 self.layout.rules.retain(|rule| rule.target != active);
             }
@@ -2740,6 +3190,9 @@ impl App {
                     }
                 }
                 Action::Names(show) => zone.style.show_names = show,
+                Action::PortalCopyDrop if matches!(zone.content, ZoneContent::Folder { .. }) => {
+                    zone.style.portal_copy_drop = !zone.style.portal_copy_drop;
+                }
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
@@ -2767,6 +3220,9 @@ impl App {
         self.scroll.retain(|id, _| self.layout.zone(id).is_some());
         self.selections
             .retain(|id, _| self.layout.zone(id).is_some());
+        self.selected_fences
+            .retain(|id| self.layout.zone(id).is_some());
+        self.scripts.retain(|id, _| self.layout.zone(id).is_some());
         self.update_assignments();
         self.reconcile()?;
         self.save()
@@ -2781,6 +3237,7 @@ impl App {
             self.panels[index].sync_material(material, self.look.dark());
             self.draw(index);
         }
+        self.sync_visibility();
         self.save()
     }
 
@@ -2807,7 +3264,7 @@ impl App {
             if self
                 .drag
                 .as_ref()
-                .is_none_or(|drag| drag.hwnd != panel.hwnd)
+                .is_none_or(|drag| !drag.includes(panel.hwnd))
             {
                 let zone = self.layout.zone(&panel.id).expect("panel owner");
                 panel.full = place_zone(
@@ -2826,6 +3283,7 @@ impl App {
         let time = now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
         if self.drawing.is_some() {
+            self.tooltip.reset();
             // SAFETY: Only reads the current state of Escape so the overlay can also cancel if it lost focus.
             if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
                 self.end_drawing(None)?;
@@ -2854,7 +3312,16 @@ impl App {
                 self.set_hidden(self.hidden);
             }
         }
-        let mut refresh = icons::collect();
+        let mut refresh = icons::collect() | self.tick_scripts(now);
+        while let Ok((path, result)) = self.portal_copy_rx.try_recv() {
+            if let Some(folder) = self.folders.get_mut(&Source::Folder(path)) {
+                folder.scanned = None;
+            }
+            self.refresh_folders();
+            if let Err(error) = result {
+                report(Some(self.control), &error);
+            }
+        }
         if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
             self.last_refresh = now;
             if let Some(look) = self.look_file.refresh() {
@@ -2889,12 +3356,25 @@ impl App {
         }
         if listings_changed {
             self.update_assignments();
+            self.sync_visibility();
             refresh = true;
         }
         let point = cursor();
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };
+        self.tick_tab_hover(now, point, under)?;
         let scrolling = self.tick_panels(now, time, point, under, refresh);
+        if self.interaction.file_tooltips
+            && !scrolling
+            && self.drag.is_none()
+            && self.reference_drag.is_none()
+            && self.marquee.is_none()
+            && self.editor.is_none()
+        {
+            self.tooltip.tick(self.control, under, point, now);
+        } else {
+            self.tooltip.reset();
+        }
         if scrolling
             || self.panels.iter().any(|panel| {
                 panel.roll_edge().is_some() && panel.progress > 0. && panel.progress < 1.
@@ -2916,8 +3396,13 @@ impl App {
         let material = self.look.material(self.layout.appearance().material);
         let dark = self.look.dark();
         let animate = self.look.animations();
-        let mut scrolling = false;
-        for index in 0..self.panels.len() {
+        let roll_seconds = f32::from(self.interaction.roll_duration.clamp(140, 600)) / 1000.;
+        let open_delay =
+            Duration::from_millis(u64::from(self.interaction.hover_open_delay.min(2000)));
+        let close_delay =
+            Duration::from_millis(u64::from(self.interaction.hover_close_delay.min(2000)));
+        let mut updates = vec![None; self.panels.len()];
+        for (index, update) in updates.iter_mut().enumerate() {
             if !self.is_visible(&self.panels[index].id) {
                 continue;
             }
@@ -2925,7 +3410,7 @@ impl App {
             if self
                 .drag
                 .as_ref()
-                .is_some_and(|drag| drag.hwnd == panel.hwnd)
+                .is_some_and(|drag| drag.includes(panel.hwnd))
                 || self
                     .editor
                     .as_ref()
@@ -2946,7 +3431,11 @@ impl App {
             let title_changed = title_hot != std::mem::replace(&mut panel.title_hot, title_hot);
             let previous = panel.compact();
             if panel.roll_edge().is_some() {
-                let strip = panel.strip();
+                let mut strip = panel.strip();
+                let previous_show = tween(strip, panel.full, panel.progress);
+                strip.y = strip
+                    .y
+                    .saturating_add(panel.shown.y.saturating_sub(previous_show.y));
                 let on_title = hovered && strip.contains(point.x, point.y);
                 if !strip.contains(point.x, point.y) {
                     panel.armed = true;
@@ -2955,7 +3444,7 @@ impl App {
                     panel.open = true;
                 } else if self.interaction.hover_peek && on_title && panel.armed && !panel.open {
                     let start = panel.hover_started.get_or_insert(now);
-                    if now.duration_since(*start) >= Duration::from_millis(140) {
+                    if now.duration_since(*start) >= open_delay {
                         panel.open = true;
                     }
                 } else {
@@ -2965,38 +3454,87 @@ impl App {
                     panel.hover_lost = None;
                 } else if panel.open {
                     let lost = panel.hover_lost.get_or_insert(now);
-                    if now.duration_since(*lost) >= Duration::from_millis(210) {
+                    if now.duration_since(*lost) >= close_delay {
                         panel.open = false;
                     }
                 }
                 let goal = if panel.open { 1. } else { 0. };
                 if animate {
-                    panel.progress += (goal - panel.progress).clamp(-time / 0.24, time / 0.28);
+                    panel.progress += (goal - panel.progress)
+                        .clamp(-time / (roll_seconds * 0.86), time / roll_seconds);
                 } else {
                     panel.progress = goal;
                 }
             } else {
                 panel.progress = 1.;
             }
-            let next = tween(panel.strip(), panel.full, panel.progress);
+            *update = Some((
+                hovered,
+                material_changed || title_changed || previous != panel.compact(),
+            ));
+        }
+
+        let push = self.expansion_offsets(&updates);
+        let mut scrolling = false;
+        for (index, update) in updates.into_iter().enumerate() {
+            let Some((hovered, redraw)) = update else {
+                continue;
+            };
+            let panel = &mut self.panels[index];
+            let mut next = tween(panel.strip(), panel.full, panel.progress);
+            if let Some(offset) = push.get(&index) {
+                next.y = next.y.saturating_add_unsigned(*offset);
+            }
             let changed = next != panel.shown;
+            let rescaled = next.width != panel.shown.width || next.height != panel.shown.height;
             if changed {
                 panel.shown = next;
                 panel.place();
             }
-            if refresh
-                || material_changed
-                || title_changed
-                || previous != panel.compact()
-                || changed && matches!(panel.progress, 0. | 1.)
-            {
+            if refresh || redraw || rescaled && matches!(panel.progress, 0. | 1.) {
                 self.draw(index);
-            } else if changed {
+            } else if rescaled {
                 window::repaint(panel.hwnd);
             }
             scrolling |= self.update_scroll(index, time, hovered, animate);
         }
         scrolling
+    }
+
+    fn expansion_offsets(&self, updates: &[Option<(bool, bool)>]) -> HashMap<usize, u32> {
+        if !self.interaction.push_expanded || self.drag.is_some() {
+            return HashMap::new();
+        }
+        let settings = self.layout.appearance().snapping;
+        let (indices, fences): (Vec<_>, Vec<_>) = updates
+            .iter()
+            .enumerate()
+            .filter(|(_, update)| update.is_some())
+            .map(|(index, _)| {
+                let panel = &self.panels[index];
+                let strip = panel.strip();
+                let bounds = tween(strip, panel.full, panel.progress);
+                let expanding =
+                    panel.roll_edge() == Some(Edge::Top) && bounds.height > strip.height;
+                let movable = panel.edge.is_none()
+                    && self.layout.zone(&panel.id).is_some_and(|zone| !zone.locked);
+                (
+                    index,
+                    rustyfences::placement::PushFence {
+                        bounds,
+                        display: system::work_for(panel.full),
+                        expanding,
+                        movable,
+                        gap: px(settings.gap.min(32), panel.dpi),
+                    },
+                )
+            })
+            .unzip();
+        indices
+            .into_iter()
+            .zip(rustyfences::placement::push_offsets(&fences))
+            .filter(|&(_, offset)| offset > 0)
+            .collect()
     }
 }
 

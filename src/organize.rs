@@ -18,13 +18,42 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub days: Option<u32>,
+    #[serde(skip_serializing_if = "EntryKind::is_any")]
+    pub kind: EntryKind,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shortcut_target: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    #[default]
+    Any,
+    File,
+    Folder,
+    Shortcut,
+}
+
+impl EntryKind {
+    fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
 }
 
 impl Filter {
     pub fn matches(&self, item: &Entry, now: SystemTime) -> bool {
         let name = item.path.file_name().unwrap_or_default().to_string_lossy();
-        name_matches(&name, &self.name)
+        let kind_matches = match self.kind {
+            EntryKind::Any => true,
+            EntryKind::File => !item.folder,
+            EntryKind::Folder => item.folder,
+            EntryKind::Shortcut => !item.folder && is_shortcut(&item.path),
+        };
+        kind_matches
+            && name_matches(&name, &self.name)
             && (self.extensions.is_empty()
                 || (!item.folder
                     && self.extensions.iter().any(|extension| {
@@ -37,6 +66,14 @@ impl Filter {
             && self
                 .min_bytes
                 .is_none_or(|size| !item.folder && item.bytes >= size)
+            && self
+                .max_bytes
+                .is_none_or(|size| !item.folder && item.bytes <= size)
+            && (self.shortcut_target.is_empty()
+                || item
+                    .shortcut
+                    .as_ref()
+                    .is_some_and(|target| name_matches(target, &self.shortcut_target)))
             && self.days.is_none_or(|days| {
                 item.newest.is_some_and(|date| {
                     now.duration_since(date).unwrap_or_default()
@@ -47,6 +84,10 @@ impl Filter {
 
     pub fn valid(&self) -> bool {
         self.days != Some(0)
+            && self
+                .min_bytes
+                .zip(self.max_bytes)
+                .is_none_or(|(min, max)| min <= max)
             && self
                 .extensions
                 .iter()
@@ -98,7 +139,14 @@ pub struct SmartSearch {
     pub recursive: bool,
     #[serde(default)]
     pub filter: Filter,
+    #[serde(default = "default_result_limit")]
+    pub limit: usize,
 }
+
+pub const fn default_result_limit() -> usize {
+    200
+}
+pub const MAX_RESULTS: usize = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,9 +181,17 @@ pub struct Entry {
     pub folder: bool,
     pub bytes: u64,
     pub newest: Option<SystemTime>,
+    pub shortcut: Option<String>,
 }
 
 pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
+    scan_with_shortcuts(source, |_| None)
+}
+
+pub fn scan_with_shortcuts(
+    source: &Source,
+    mut shortcut_target: impl FnMut(&Path) -> Option<String>,
+) -> std::io::Result<Vec<Entry>> {
     let (root, search) = match source {
         Source::Folder(path) => (path, None),
         Source::Smart(search) => (&search.root, Some(search)),
@@ -148,6 +204,7 @@ pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
                         folder: meta.is_dir(),
                         bytes: meta.len(),
                         newest: meta.modified().ok(),
+                        shortcut: None,
                     })
                 })
                 .collect());
@@ -175,6 +232,11 @@ pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
                 dirs.push_back(path.clone());
             }
             let meta = item.metadata().ok();
+            let shortcut = if !file_type.is_dir() && is_shortcut(&path) {
+                shortcut_target(&path)
+            } else {
+                None
+            };
             let entry = Entry {
                 path,
                 folder: file_type.is_dir(),
@@ -182,16 +244,20 @@ pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
                 newest: meta
                     .as_ref()
                     .and_then(|meta| meta.created().ok().max(meta.modified().ok())),
+                shortcut,
             };
-            if search.is_none_or(|search| !entry.folder && search.filter.matches(&entry, now)) {
+            if search.is_none_or(|search| {
+                (!entry.folder || search.filter.kind == EntryKind::Folder)
+                    && search.filter.matches(&entry, now)
+            }) {
                 entries.push(entry);
             }
         }
         dir = std::iter::from_fn(|| dirs.pop_front()).find_map(|path| std::fs::read_dir(path).ok());
     }
-    if search.is_some() {
+    if let Some(search) = search {
         entries.sort_by(|a, b| b.newest.cmp(&a.newest).then_with(|| a.path.cmp(&b.path)));
-        entries.truncate(200);
+        entries.truncate(search.limit.clamp(1, MAX_RESULTS));
     } else {
         entries.sort_by_cached_key(|entry| {
             entry
@@ -203,6 +269,14 @@ pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
         });
     }
     Ok(entries)
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("lnk") || extension.eq_ignore_ascii_case("url")
+        })
 }
 
 fn is_link(item: &std::fs::DirEntry) -> bool {
@@ -282,6 +356,7 @@ mod tests {
             folder: false,
             bytes: 42,
             newest: None,
+            shortcut: None,
         };
         let source = PathBuf::from("inbox");
         let rules = [
@@ -320,5 +395,29 @@ mod tests {
         assert!(!history.can_forward());
         history.up();
         assert_eq!(history.path(), root);
+    }
+
+    #[test]
+    fn shortcut_target_and_size_filters_apply_together() {
+        let filter = Filter {
+            kind: EntryKind::Shortcut,
+            min_bytes: Some(12),
+            max_bytes: Some(40),
+            shortcut_target: "project".into(),
+            ..Filter::default()
+        };
+        let mut entry = Entry {
+            path: "Project.lnk".into(),
+            folder: false,
+            bytes: 24,
+            newest: None,
+            shortcut: Some("D:\\PROJECT\\plan.pdf".into()),
+        };
+        assert!(filter.matches(&entry, SystemTime::now()));
+        entry.bytes = 41;
+        assert!(!filter.matches(&entry, SystemTime::now()));
+        entry.bytes = 24;
+        entry.shortcut = None;
+        assert!(!filter.matches(&entry, SystemTime::now()));
     }
 }

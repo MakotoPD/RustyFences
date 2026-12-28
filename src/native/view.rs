@@ -3,7 +3,7 @@ use super::{
     selection::Selection,
     system::{Look, bounds, color, px, rect, wide},
 };
-use rustyfences::layout::{Bounds, Icon, ItemView, Style};
+use rustyfences::layout::{Alignment, Bounds, Icon, ItemView, Style};
 use rustyfences::placement::{Edge, ItemGrid, Scrollbar, tab_rects, tab_slot};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -23,7 +23,13 @@ pub struct Tab {
     pub icon: Icon,
     pub image: Option<PathBuf>,
     pub custom_picture: bool,
-    pub accepts_files: bool,
+    pub drop_mode: Option<DropMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropMode {
+    Reference,
+    Copy,
 }
 
 #[derive(Clone)]
@@ -37,6 +43,7 @@ pub struct Portal {
 #[derive(Clone)]
 pub enum Widget {
     Note(String),
+    Script(String),
     Clock { time: String, date: String },
 }
 
@@ -53,6 +60,7 @@ pub struct Scene {
     pub query: String,
     pub details: Vec<String>,
     pub locked: bool,
+    pub fence_selected: bool,
     pub note: Option<String>,
     pub style: Style,
     pub look: Look,
@@ -187,7 +195,7 @@ impl Scene {
     }
 
     pub fn title_highlight(&self, width: u32, height: u32) -> Option<Bounds> {
-        (self.title_hot || self.compact.is_some())
+        (self.title_hot || self.fence_selected || self.compact.is_some())
             .then(|| {
                 let pad = px(4, self.dpi);
                 block(
@@ -254,6 +262,9 @@ impl Scene {
     }
 
     fn grid_pitch(&self, icon: u32) -> u32 {
+        if let Some(gap) = self.style.icon_gap {
+            return px(icon + u32::from(gap.clamp(8, 72)), self.dpi);
+        }
         px(
             (icon + 23).max(if self.look.compact_items { 75 } else { 89 }),
             self.dpi,
@@ -272,17 +283,22 @@ impl Scene {
         let p = |d| px(d, self.dpi);
         let icon = self.icon_size();
         match self.style.item_view {
-            ItemView::Grid => ItemGrid::new(
-                width,
-                p(9),
-                self.grid_pitch(icon),
-                if self.show_names {
-                    p(if self.look.compact_items { 63 } else { 74 })
-                        .max(p(icon + 10) + self.look.text_px(17, self.dpi) * 2)
-                } else {
-                    p(icon + 10)
-                },
-            ),
+            ItemView::Grid => {
+                let grid = ItemGrid::new(
+                    width,
+                    p(9),
+                    self.grid_pitch(icon),
+                    if self.show_names {
+                        p(if self.look.compact_items { 63 } else { 74 })
+                            .max(p(icon + 10) + self.look.text_px(17, self.dpi) * 2)
+                    } else {
+                        p(icon + 10)
+                    },
+                );
+                self.style.grid_columns.map_or(grid, |columns| {
+                    grid.limit_columns(width, u32::from(columns))
+                })
+            }
             ItemView::List | ItemView::Details => {
                 ItemGrid::new(width, p(8), u32::MAX, self.row_height())
             }
@@ -397,7 +413,7 @@ impl Scene {
 
     fn content_height(&self, width: u32) -> u32 {
         match &self.widget {
-            Some(Widget::Note(text)) => u32::try_from(text.lines().count())
+            Some(Widget::Note(text) | Widget::Script(text)) => u32::try_from(text.lines().count())
                 .unwrap_or(u32::MAX)
                 .saturating_mul(self.row_height()),
             Some(Widget::Clock { .. }) => 0,
@@ -527,7 +543,9 @@ impl Scene {
     pub fn fit_height(&self, width: u32) -> u32 {
         let grid = self.item_grid(width);
         let height = match &self.widget {
-            Some(Widget::Note(text)) => text.lines().count().max(1) as u32 * self.row_height(),
+            Some(Widget::Note(text) | Widget::Script(text)) => {
+                text.lines().count().max(1) as u32 * self.row_height()
+            }
             Some(Widget::Clock { .. }) => px(92, self.dpi),
             None => self.paths.len().div_ceil(grid.columns as usize).max(1) as u32 * grid.height,
         };
@@ -536,7 +554,7 @@ impl Scene {
             .saturating_add(px(10, self.dpi))
     }
 
-    pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<&str> {
+    pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<(&str, DropMode)> {
         if self.compact.is_some() {
             return None;
         }
@@ -544,10 +562,8 @@ impl Scene {
             Hit::Tab(index) => index,
             _ => self.active,
         };
-        self.tabs
-            .get(index)
-            .filter(|tab| tab.accepts_files)
-            .map(|tab| tab.id.as_str())
+        let tab = self.tabs.get(index)?;
+        tab.drop_mode.map(|mode| (tab.id.as_str(), mode))
     }
 }
 
@@ -727,7 +743,7 @@ impl Text<'_> {
         });
     }
 
-    fn file_name(&self, area: Bounds, value: &str, rgb: [u8; 3]) {
+    fn file_name(&self, area: Bounds, value: &str, rgb: [u8; 3], align: DRAW_TEXT_FORMAT) {
         self.with_font(rgb, false, 0, || {
             let mut r = rect(area);
             let mut text: Vec<u16> = value.encode_utf16().collect();
@@ -737,7 +753,7 @@ impl Text<'_> {
                     self.dc,
                     &mut text,
                     &mut r,
-                    DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    align | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
         });
@@ -798,6 +814,14 @@ impl Text<'_> {
                 let _ = DeleteObject(handle.into());
             }
         }
+    }
+}
+
+fn align(value: Alignment) -> DRAW_TEXT_FORMAT {
+    match value {
+        Alignment::Left => DT_LEFT,
+        Alignment::Center => DT_CENTER,
+        Alignment::Right => DT_RIGHT,
     }
 }
 
@@ -891,7 +915,13 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 selected.custom_picture,
             );
         }
-        text.draw(scene.title_caption(b.width), &selected.title, ink, true);
+        text.draw_aligned(
+            scene.title_caption(b.width),
+            &selected.title,
+            ink,
+            true,
+            align(scene.style.title_align.unwrap_or(Alignment::Left)),
+        );
     }
     if scene.compact.is_some() {
         text.draw_aligned(
@@ -1022,8 +1052,8 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     if let Some(widget) = &scene.widget {
         let top = scene.item_top();
         match widget {
-            Widget::Note(value) => {
-                if value.is_empty() {
+            Widget::Note(value) | Widget::Script(value) => {
+                if value.is_empty() && matches!(widget, Widget::Note(_)) {
                     labels.draw(
                         block(p(12), top, b.width.saturating_sub(p(24)), row_height),
                         "Double-click to edit the note",
@@ -1182,7 +1212,12 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     scene.look.text_px(17, scene.dpi) * 2,
                 );
                 if scene.show_names {
-                    labels.file_name(name, &label, label_color);
+                    labels.file_name(
+                        name,
+                        &label,
+                        label_color,
+                        align(scene.style.label_align.unwrap_or(Alignment::Center)),
+                    );
                 }
             } else {
                 let alternate = !(start + index).is_multiple_of(2);
@@ -1203,12 +1238,24 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     icons::thumbnail(path),
                 );
                 if scene.show_names {
-                    let details_width =
-                        if scene.style.item_view == ItemView::Details && tile.width > p(240) {
-                            (tile.width / 2).min(p(215))
-                        } else {
-                            0
-                        };
+                    let details_width = if scene.style.item_view == ItemView::Details
+                        && tile.width > p(145)
+                    {
+                        scene.style.details_width.map_or_else(
+                            || {
+                                if tile.width > p(240) {
+                                    (tile.width / 2).min(p(215))
+                                } else {
+                                    0
+                                }
+                            },
+                            |percent| {
+                                tile.width.saturating_mul(u32::from(percent.clamp(20, 72))) / 100
+                            },
+                        )
+                    } else {
+                        0
+                    };
                     labels.draw(
                         at(
                             x + p(31),
