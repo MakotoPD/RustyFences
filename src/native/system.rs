@@ -536,7 +536,11 @@ fn read_layout(file: File) -> Result<Layout, String> {
 }
 
 pub fn save(path: &Path, layout: &Layout) -> Result<(), String> {
-    fn write(path: &Path, layout: &Layout) -> Result<(), Box<dyn std::error::Error>> {
+    save_json(path, layout)
+}
+
+pub fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    fn write(path: &Path, value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(path.parent().ok_or("missing configuration directory")?)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -547,7 +551,7 @@ pub fn save(path: &Path, layout: &Layout) -> Result<(), String> {
             .open(&temporary)?;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, layout)?;
+            serde_json::to_writer_pretty(&mut writer, value)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
             writer.get_ref().sync_all()?;
@@ -574,7 +578,7 @@ pub fn save(path: &Path, layout: &Layout) -> Result<(), String> {
         committed?;
         Ok(())
     }
-    write(path, layout).map_err(|error| format!("{}: {error}", path.display()))
+    write(path, value).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
@@ -890,6 +894,12 @@ impl LookFile {
 
     pub fn available(&self) -> bool {
         self.stamp.is_some()
+    }
+
+    pub fn desktop_icons_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("rustyfences-desktop-icons.json"))
     }
 
     pub fn refresh(&mut self) -> Option<Look> {

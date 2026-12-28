@@ -89,7 +89,7 @@ impl App {
         self.sync_visibility();
     }
 
-    pub(super) fn sync_visibility(&self) {
+    pub(super) fn sync_visibility(&mut self) {
         // SAFETY: These windows belong to the fence UI thread. Hide their backdrop together
         // with the foreground so the desktop is left clear.
         unsafe {
@@ -105,6 +105,7 @@ impl App {
             }
         }
         self.anchor();
+        self.refresh_desktop_icons();
     }
 
     pub(super) fn peek(&mut self) -> Result<(), String> {
@@ -1020,6 +1021,58 @@ impl App {
             self.record_restore(layout)?;
         }
         Ok(())
+    }
+
+    pub(super) fn display_profile(&mut self, hwnd: HWND, save: bool) -> Result<(), String> {
+        let mut displays = system::work_areas();
+        if displays.is_empty() {
+            return Err("Windows did not report any connected displays.".into());
+        }
+        displays.sort_by_key(|area| (area.x, area.y, area.width, area.height));
+        let mut fingerprint = 0xcbf29ce484222325u64;
+        for area in displays {
+            let center = POINT {
+                x: area.x.saturating_add_unsigned(area.width / 2),
+                y: area.y.saturating_add_unsigned(area.height / 2),
+            };
+            let coordinates = [
+                area.x.to_le_bytes(),
+                area.y.to_le_bytes(),
+                area.width.to_le_bytes(),
+                area.height.to_le_bytes(),
+                system::dpi_at(center).to_le_bytes(),
+            ];
+            for byte in coordinates.into_iter().flatten() {
+                fingerprint = (fingerprint ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+        let file = self
+            .path
+            .with_file_name("display-profiles")
+            .join(format!("{fingerprint:016x}.json"));
+        if save {
+            if file.is_file() {
+                let rows = vec![Row::item(
+                    "Replace the saved layout for these displays",
+                    Mark::Reset,
+                    (),
+                )];
+                if self.menu(hwnd, cursor(), rows).is_none() {
+                    return Ok(());
+                }
+            }
+            system::save(&file, &self.layout)
+        } else {
+            if !file.is_file() {
+                return Err("There is no saved layout for these displays.".into());
+            }
+            let mut profile = system::read_copy(&file)?;
+            profile.appearance = self.layout.appearance.clone();
+            if profile != self.layout {
+                self.record_restore(profile)?;
+            }
+            Ok(())
+        }
     }
 
     pub(super) fn zoom(&mut self, hwnd: HWND, delta: i16) -> Result<(), String> {

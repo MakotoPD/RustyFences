@@ -453,6 +453,21 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.layout.zone(&empty_id).unwrap().bounds, original);
         assert_eq!(app.layout.zone(&companion_id).unwrap().bounds, other);
 
+        let publication = directory.join("desktop-icons.json");
+        app.desktop_icons = desktop_icons::DesktopIcons::new(Some(publication.clone()), ctrl);
+        app.interaction.hide_grouped_desktop_icons = true;
+        app.refresh_desktop_icons();
+        let payload: serde_json::Value = serde_json::from_slice(&fs::read(&publication).unwrap()).unwrap();
+        assert_eq!(payload["controller"], ctrl.0 as usize);
+        assert!(payload["paths"].as_array().unwrap().iter().any(|path| path.as_str().unwrap() == source.to_string_lossy()));
+        // SAFETY: The call only reads the isolated test controller's publication marker.
+        let property = || unsafe { GetPropW(ctrl, w!("rustyfiles.RustyFencesDesktopIcons")) };
+        assert_eq!(property().0, ctrl.0);
+        app.interaction.hide_grouped_desktop_icons = false;
+        app.refresh_desktop_icons();
+        assert!(property().is_invalid());
+        fs::remove_file(publication).unwrap();
+
         drop(app);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();

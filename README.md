@@ -31,6 +31,7 @@ Open the RustyFences menu from its icon in the Windows system tray.
 - Use **Hide fences** in the tray or double-click blank space on the patched RustyFiles desktop. Use the same gesture again to reveal them. The **Stay visible when fences are hidden** option exempts a fence. Where Windows exposes virtual desktop information, the fence menu also lets you select a desktop.
 - Use **Undo** and **Redo** in the tray, or Ctrl+Z and Ctrl+Y with a fence focused, for layout changes and file renames performed by RustyFences. In the tray, **Layout snapshots** saves and restores named snapshots and imports or exports full JSON configurations. Automatic snapshots preserve the previous layout before the first saved change of the day.
 - **Swap display layouts** exchanges fence positions between two connected monitors. **Show empty fences** temporarily reveals fences hidden by **Hide when empty**.
+- **Display profiles** saves a layout for the current monitor arrangement, work areas, and scaling. Restore a saved layout from the same menu.
 - Ctrl-click fence titles or use **Select fences by area…** from the tray to select more than one fence. Drag a selected title to move unlocked fences together. Press Esc to clear the selection.
 
 The layout is saved to `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use a separate test directory. When launched with `RUSTYFILES_CONFIG_DIR`, RustyFences uses the `rustyfences` subdirectory of that profile.
@@ -50,6 +51,8 @@ Open **Settings…** from the tray or a fence and choose **Apply** to update all
 
 The RustyFiles patch adds **Create fence** to both desktop background menus when the add-on is installed. It creates a fence at the click position and forwards blank desktop double-clicks to the running add-on. [Patch](integration/rustyfiles-create-fence.patch) · [Test profile setup](integration/README.md)
 
+With the patched host, enable **Hide grouped RustyFiles desktop icons** to show grouped items through their fences. RustyFiles reveals each desktop tile again when the last visible fence containing that item is hidden or the add-on closes.
+
 ## Build and test
 
 ```powershell
@@ -61,5 +64,7 @@ cargo run --locked -- check-config examples/layout.json
 ```
 
 `check-config` validates the layout, tab references, and nonempty paths. The Win32 test runs on a separate, hidden Windows desktop. The packaging script writes a ZIP to `dist` and prints its SHA-256 and size.
+
+Run `rustyfences.exe config show` or `rustyfences.exe fence list` to print the current profile as JSON, or pass a layout path to inspect another profile. Use `--show-fences`, `--hide-fences`, `--select-fences`, or `--quit` to control the running add-on.
 
 The icon is embedded in `rustyfences.exe` and displayed in the Windows system tray. Tagged releases also include the original PNG as a separate asset for the RustyFiles add-on catalog. [Original icon](assets/rustyfences.png)

@@ -184,10 +184,124 @@ index 043f1f9..a705468 100644
          match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
              Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
 diff --git a/crates/rf-app/src/shell/desktop/view.rs b/crates/rf-app/src/shell/desktop/view.rs
-index 51614c8..3b1be19 100644
+index 51614c8..6226e28 100644
 --- a/crates/rf-app/src/shell/desktop/view.rs
 +++ b/crates/rf-app/src/shell/desktop/view.rs
-@@ -1664,7 +1664,7 @@ impl Render for DesktopView {
+@@ -52,6 +52,42 @@ pub(super) enum Msg {
+     Changed(Vec<ItemChange>),
+     Wallpaper { wp: Box<Wallpaper>, force: bool },
+     VirtualNames(Vec<(VirtualKind, String)>),
++    FenceIcons(BTreeSet<String>),
++}
++
++fn fence_path_key(path: &std::path::Path) -> String {
++    let path = path.to_string_lossy().to_lowercase();
++    if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
++        return format!(r"\\{unc}");
++    }
++    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
++}
++
++fn read_fence_icons(file: &std::path::Path) -> BTreeSet<String> {
++    use std::io::Read as _;
++    use windows::Win32::Foundation::HWND;
++    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
++    use windows::core::w;
++
++    #[derive(serde::Deserialize)]
++    struct Published {
++        version: u8,
++        controller: usize,
++        paths: Vec<std::path::PathBuf>,
++    }
++    let state: Option<Published> = std::fs::File::open(file)
++        .ok()
++        .and_then(|file| serde_json::from_reader(file.take(2 * 1024 * 1024)).ok());
++    let Some(state) = state.filter(|state| state.version == 1 && state.controller != 0) else {
++        return BTreeSet::new();
++    };
++    let controller = HWND(state.controller as *mut _);
++    // SAFETY: GetPropW only looks up a Win32 property. An invalid or closed HWND returns no mark.
++    let mark = unsafe { GetPropW(controller, w!("rustyfiles.RustyFencesDesktopIcons")) };
++    if mark.0 != controller.0 {
++        return BTreeSet::new();
++    }
++    state.paths.iter().filter(|path| path.is_absolute()).map(|path| fence_path_key(path)).collect()
+ }
+ 
+ /// A mouse press on an item that may become a drag.
+@@ -369,6 +405,7 @@ pub struct DesktopView {
+     snow_checked: Option<Instant>,
+     pub(super) load_note: Option<String>,
+     pub(super) tx: mpsc::UnboundedSender<Msg>,
++    fence_icons: BTreeSet<String>,
+ }
+ 
+ fn now_ms() -> i64 {
+@@ -412,6 +449,27 @@ impl DesktopView {
+             }
+         })
+         .detach();
++        if crate::addons::installed("rustyfences").is_some()
++            && let Some(root) = crate::addons::root()
++        {
++            let file = root.join("rustyfences-desktop-icons.json");
++            let binding = tx.clone();
++            cx.spawn(async move |this, cx| {
++                loop {
++                    if this.update(cx, |_, _| {}).is_err() {
++                        break;
++                    }
++                    let path = file.clone();
++                    let icons = cx.background_executor()
++                        .spawn(async move { read_fence_icons(&path) })
++                        .await;
++                    if binding.unbounded_send(Msg::FenceIcons(icons)).is_err() {
++                        break;
++                    }
++                    cx.background_executor().timer(Duration::from_millis(650)).await;
++                }
++            }).detach();
++        }
+         (images, tx)
+     }
+ 
+@@ -533,6 +591,7 @@ impl DesktopView {
+             snow_checked: None,
+             load_note: None,
+             tx,
++            fence_icons: BTreeSet::new(),
+         }
+     }
+ 
+@@ -726,6 +785,14 @@ impl DesktopView {
+                 self.wrap.clear();
+                 cx.notify();
+             }
++            Msg::FenceIcons(icons) => {
++                if icons != self.fence_icons && self.drag.is_none() && self.press.is_none() && self.renaming.is_none() {
++                    self.fence_icons = icons;
++                    self.rebuild_placed();
++                    self.sel.retain_existing(&self.placed);
++                    cx.notify();
++                }
++            }
+         }
+     }
+ 
+@@ -835,6 +902,11 @@ impl DesktopView {
+             .items
+             .iter()
+             .filter_map(|it| {
++                if !self.fence_icons.is_empty()
++                    && b.dir_of(it.origin).is_some_and(|dir| self.fence_icons.contains(&fence_path_key(&dir.join(&it.name))))
++                {
++                    return None;
++                }
+                 let p = self.resolved.placed.get(&it.id).filter(|p| p.monitor == b.canvas)?;
+                 let r = grid.cell_rect(p.cell).offset(p.dx, p.dy);
+                 Some(Placed { id: it.id.clone(), cell: p.cell, hit: tl.hit(r.left, r.top) })
+@@ -1664,7 +1736,7 @@ impl Render for DesktopView {
          let area = if live_wallpaper { area } else { area.bg(p.card_bg) };
          let area = area
              .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.on_background_down(ev, window, cx)))

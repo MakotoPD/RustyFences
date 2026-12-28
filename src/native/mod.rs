@@ -1,3 +1,4 @@
+mod desktop_icons;
 mod desktops;
 mod features;
 mod frame_clock;
@@ -113,6 +114,10 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
             Some("--desktop-double-click") => command = Command::DesktopClick,
             Some("--undo") => command = Command::Undo,
             Some("--redo") => command = Command::Redo,
+            Some("--hide-fences") => command = Command::Hide,
+            Some("--show-fences") => command = Command::Show,
+            Some("--select-fences") => command = Command::SelectFences,
+            Some("--quit") => command = Command::Quit,
             Some("--theme") => {
                 if let Some(theme) = args.next().and_then(|arg| arg.to_str())
                     && matches!(theme, "light" | "dark" | "black")
@@ -140,10 +145,16 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let identity = identity.finish();
     let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
     let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
-    if matches!(command, Command::ToggleHidden | Command::DesktopClick) {
+    if matches!(
+        command,
+        Command::ToggleHidden | Command::DesktopClick | Command::Hide | Command::Quit
+    ) {
         // SAFETY: The profile-specific controller class is terminated and Win32 only looks it up.
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
-            let _ = window::send(hwnd, command);
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }
+            && !window::send(hwnd, command)
+            && !matches!(command, Command::DesktopClick)
+        {
+            return Err("The running instance did not accept the request.".into());
         }
         return Ok(());
     }
@@ -231,6 +242,11 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
             }
         }
     }
+}
+
+pub fn current_config() -> Result<Layout, String> {
+    let path = system::config_path()?;
+    system::load(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 struct Panel {
@@ -488,6 +504,8 @@ enum Action {
     OpenFolderTab(PathBuf),
     RenameItem(PathBuf),
     SwapDisplays(Bounds, Bounds),
+    SaveDisplayProfile,
+    RestoreDisplayProfile,
     RemoveItems(Vec<PathBuf>),
     Sort(SortOrder),
     ReverseSort,
@@ -526,6 +544,7 @@ struct App {
     desktop_rx: mpsc::Receiver<desktops::Desktops>,
     desktop_pending: bool,
     desktop_watch: bool,
+    desktop_icons: desktop_icons::DesktopIcons,
     daily_backup: bool,
     backup_date: Option<String>,
     drag: Option<Drag>,
@@ -557,6 +576,7 @@ struct HistoryStep {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.desktop_icons.clear();
         self.tooltip = Default::default();
         self.editor.take();
         self.frame_clock.take();
@@ -589,6 +609,8 @@ impl App {
         let interaction = appearance.interaction;
         let look = host_look.resolved(&appearance);
         look.apply_glass();
+        let desktop_icons =
+            desktop_icons::DesktopIcons::new(look_file.desktop_icons_path(), control);
         layout.appearance = Some(appearance);
         Self {
             control,
@@ -621,6 +643,7 @@ impl App {
             desktop_rx,
             desktop_pending: false,
             desktop_watch: false,
+            desktop_icons,
             daily_backup: false,
             backup_date: None,
             drag: None,
@@ -676,6 +699,7 @@ impl App {
         self.dirty = true;
         system::save(&self.path, &self.layout)?;
         self.dirty = false;
+        self.refresh_desktop_icons();
         Ok(())
     }
 
@@ -1404,6 +1428,12 @@ impl App {
             }
             Command::Undo => self.undo(),
             Command::Redo => self.redo(),
+            Command::Hide | Command::Show => {
+                self.set_hidden(matches!(command, Command::Hide));
+                Ok(())
+            }
+            Command::SelectFences => self.start_drawing(true),
+            Command::Quit => self.action(self.control, Action::Quit),
         }
     }
 
@@ -1636,6 +1666,22 @@ impl App {
                             Row::Separator,
                             Row::item("Import configuration…", Mark::Open, Action::Import),
                             Row::item("Export configuration…", Mark::Open, Action::Export),
+                        ],
+                    ),
+                    Row::group(
+                        "Display profiles",
+                        Mark::Stack,
+                        vec![
+                            Row::item(
+                                "Save layout for connected displays",
+                                Mark::Add,
+                                Action::SaveDisplayProfile,
+                            ),
+                            Row::item(
+                                "Restore layout for connected displays",
+                                Mark::Reset,
+                                Action::RestoreDisplayProfile,
+                            ),
                         ],
                     ),
                 ];
@@ -2916,6 +2962,8 @@ impl App {
             Action::RenameItem(path) => return self.rename_item(path),
             Action::OpenFolderTab(path) => return self.open_folder_tab(hwnd, path),
             Action::SwapDisplays(first, second) => return self.swap_displays(first, second),
+            Action::SaveDisplayProfile => return self.display_profile(hwnd, true),
+            Action::RestoreDisplayProfile => return self.display_profile(hwnd, false),
             Action::CopyItems(paths) => {
                 return window::copy_files(&paths).map_err(|error| error.to_string());
             }

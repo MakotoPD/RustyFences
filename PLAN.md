@@ -22,7 +22,7 @@
 
 ## Open decisions
 
-- Should RustyFiles hide icons that belong to a group? Its desktop could apply this in its icon rendering. Changes to file attributes or shared desktop permissions require a separate decision and a way to undo them.
+- RustyFiles can hide icons that belong to visible group fences through its desktop view. System-wide handling of desktop icons requires its own integration decision.
 - Dragging between groups moves references. Agree on file operations for dragging onto the desktop or into a folder portal, including conflict handling.
 - System-wide indexing and Windows file-dialog integration require their own integration work.
 
@@ -50,12 +50,12 @@ The comparison follows `docs/FEATURES.md` at revision `7301651` of the upstream 
 
 | Area | Available in RustyFences | Parity work |
 | --- | --- | --- |
-| Desktop and fences | Desktop menu creation, draw-to-create, assisted desktop or folder organization, snap, alignment guides, optional overlap prevention for single fences, temporary push under hover previews, lock, fit, adjustable roll and hover behavior, quick hide, virtual desktops, Peek, auto-height, auto-hide, group selection and movement, and swapping layouts between connected displays | Desktop icon ownership through the RustyFiles host, automatic first-run onboarding, desktop marquee during normal desktop use, collision handling for group movement, and desktop and virtual desktop transition options |
+| Desktop and fences | Desktop menu creation, opt-in icon ownership in the patched RustyFiles desktop view, draw-to-create, assisted desktop or folder organization, snap, alignment guides, optional overlap prevention for single fences, temporary push under hover previews, lock, fit, adjustable roll and hover behavior, quick hide, virtual desktops, Peek, auto-height, auto-hide, group selection and movement, and swapping layouts between connected displays | Automatic first-run onboarding, desktop marquee during normal desktop use, collision handling for group movement, and desktop and virtual desktop transition options |
 | Views and appearance | Grid, List and Details, date grouping, folders-first sorting, adjustable and individually hideable Details columns, thumbnails and labels, title icons, tint, shared material and opacity, scrollbars, per-fence typography and alignment, icon spacing, and maximum grid columns | Extra palettes, resize reflow animations, and per-state appearance options |
 | Tabs and folders | Stack, detach, reorder, keyboard cycling, optional hover switching, reference drops on tabs, optional native copy drops on folder fences or tabs, folder navigation, opening a folder in another tab, and type-to-filter | Tab rail positions and portal file operations beyond copies |
 | Item handling | File selection and marquee, keyboard navigation and focus between fences, file tooltips, clipboard, drag copies and links, batch reference moves and removals, properties, containing folders, Windows classic file menu, file and folder renames with undo/redo, and Space to preview through Seer or QuickLook | Shell actions integrated into the themed menus, file-operation and undo coverage beyond rename, and navigation within open external previews |
 | Rules, search and smart fences | Reference routing, rule editor and priority, name, wildcard, file type, size, age and shortcut target predicates, editable smart searches and result limits, filter and Peek search | Everything and pinyin indexing and system dialog navigation |
-| Settings, profiles and CLI | Appearance, Liquid Glass, snapping and interaction settings, searchable settings, batch fence appearance and behavior, JSON import/export, snapshots, automatic backups, display swaps, and basic CLI | Complete command and schema coverage, migration, per-monitor profiles, plus RustyFiles catalog options for startup and update behavior |
+| Settings, profiles and CLI | Appearance, Liquid Glass, snapping and interaction settings, searchable settings, batch fence appearance and behavior, JSON import/export, snapshots, automatic backups, display swaps and manual display profiles, CLI visibility controls, and JSON inspection | Complete command and schema coverage, migration, automatic profile switching with stable monitor identities, plus RustyFiles catalog options for startup and update behavior |
 | Built-in tools | Notes, to-dos, clocks, and opt-in script fences with plain-text output, periodic updates, and manual refresh | Script output controls and actions, streaming scripts, and tool-specific settings |
 
 Plugin support is outside the RustyFences scope.

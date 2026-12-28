@@ -10,7 +10,7 @@ use std::process::ExitCode;
 #[cfg(windows)]
 mod native;
 
-const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y> | --draw-fence | --settings | --peek | --toggle-fences | --undo | --redo]\n       rustyfences check-config <layout.json>";
+const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y> | --draw-fence | --select-fences | --settings | --peek]\n       rustyfences [--show-fences | --hide-fences | --toggle-fences | --undo | --redo | --quit]\n       rustyfences check-config <layout.json>\n       rustyfences config show [layout.json]\n       rustyfences fence list [layout.json]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -25,6 +25,31 @@ fn main() -> ExitCode {
             if let Err(error) = check_config(Path::new(path)) {
                 eprintln!("{error}");
                 return ExitCode::FAILURE;
+            }
+        }
+        [command, verb, rest @ ..]
+            if (command == "config" && verb == "show")
+                || (command == "fence" && verb == "list") =>
+        {
+            let result = match rest {
+                [] => current_config(),
+                [path] => read_config(Path::new(path)),
+                _ => Err("Supply at most one layout path.".into()),
+            };
+            let result = result.and_then(|layout| {
+                if command == "fence" {
+                    serde_json::to_string_pretty(&layout.zones)
+                } else {
+                    serde_json::to_string_pretty(&layout)
+                }
+                .map_err(|error| error.to_string())
+            });
+            match result {
+                Ok(output) => println!("{output}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
         _ => {
@@ -45,6 +70,12 @@ fn main() -> ExitCode {
 }
 
 fn check_config(path: &Path) -> Result<(), String> {
+    let layout = read_config(path)?;
+    println!("Valid layout: {} zone(s).", layout.zones.len());
+    Ok(())
+}
+
+fn read_config(path: &Path) -> Result<Layout, String> {
     let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let layout: Layout = serde_json::from_reader(BufReader::new(file))
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -52,6 +83,15 @@ fn check_config(path: &Path) -> Result<(), String> {
         .validate()
         .map_err(|error| format!("{}: {error}", path.display()))?;
 
-    println!("Valid layout: {} zone(s).", layout.zones.len());
-    Ok(())
+    Ok(layout)
+}
+
+#[cfg(windows)]
+fn current_config() -> Result<Layout, String> {
+    native::current_config()
+}
+
+#[cfg(not(windows))]
+fn current_config() -> Result<Layout, String> {
+    Err("Supply a layout.json path when running outside Windows.".into())
 }

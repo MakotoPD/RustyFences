@@ -86,6 +86,7 @@ enum Choice {
     DoubleClickRoll,
     PushExpanded,
     FileTooltips,
+    HostDesktopIcons,
     SnapEdges,
     SnapFences,
     SnapCenter,
@@ -182,6 +183,10 @@ impl Page {
                 ("Double-click titles to roll up", "toggle collapse"),
                 ("Push fences below a preview", "open roll overlap"),
                 ("Show file tooltips", "hover full file name path"),
+                (
+                    "Hide grouped RustyFiles desktop icons",
+                    "hide desktop icons duplicated by fences",
+                ),
             ],
             Self::Fences => &[
                 ("Fence", "tab group"),
@@ -616,6 +621,9 @@ impl SettingsView {
             Choice::DoubleClickRoll => names(&ON_OFF, self.draft.interaction.double_click_roll),
             Choice::PushExpanded => names(&ON_OFF, self.draft.interaction.push_expanded),
             Choice::FileTooltips => names(&ON_OFF, self.draft.interaction.file_tooltips),
+            Choice::HostDesktopIcons => {
+                names(&ON_OFF, self.draft.interaction.hide_grouped_desktop_icons)
+            }
             Choice::SnapEdges => names(&ON_OFF, self.draft.snapping.monitor_edges),
             Choice::SnapFences => names(&ON_OFF, self.draft.snapping.other_fences),
             Choice::SnapCenter => names(&ON_OFF, self.draft.snapping.center_lines),
@@ -717,6 +725,9 @@ impl SettingsView {
             Choice::DoubleClickRoll => self.draft.interaction.double_click_roll = index == 1,
             Choice::PushExpanded => self.draft.interaction.push_expanded = index == 1,
             Choice::FileTooltips => self.draft.interaction.file_tooltips = index == 1,
+            Choice::HostDesktopIcons => {
+                self.draft.interaction.hide_grouped_desktop_icons = index == 1
+            }
             Choice::SnapEdges => self.draft.snapping.monitor_edges = index == 1,
             Choice::SnapFences => self.draft.snapping.other_fences = index == 1,
             Choice::SnapCenter => self.draft.snapping.center_lines = index == 1,
@@ -1293,6 +1304,11 @@ impl Render for SettingsView {
                     "Push fences below a preview",
                 ),
                 (Choice::FileTooltips, I::FileText, "Show file tooltips"),
+                (
+                    Choice::HostDesktopIcons,
+                    I::Monitor,
+                    "Hide grouped RustyFiles desktop icons",
+                ),
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))

@@ -41,6 +41,10 @@ pub enum Command {
     DesktopClick,
     Undo,
     Redo,
+    Hide,
+    Show,
+    SelectFences,
+    Quit,
 }
 
 pub enum Event {
@@ -233,6 +237,10 @@ pub fn send(hwnd: HWND, command: Command) -> bool {
         Command::Undo => [6, 0, 0],
         Command::Redo => [7, 0, 0],
         Command::DesktopClick => [8, 0, 0],
+        Command::Hide => [9, 0, 0],
+        Command::Show => [10, 0, 0],
+        Command::SelectFences => [11, 0, 0],
+        Command::Quit => [12, 0, 0],
     };
     let data = COPYDATASTRUCT {
         dwData: IPC,
@@ -284,6 +292,10 @@ unsafe extern "system" fn control_proc(
                 6 => Command::Undo,
                 7 => Command::Redo,
                 8 => Command::DesktopClick,
+                9 => Command::Hide,
+                10 => Command::Show,
+                11 => Command::SelectFences,
+                12 => Command::Quit,
                 _ => return LRESULT(0),
             };
             queue(Event::Command(command));
