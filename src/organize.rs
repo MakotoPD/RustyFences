@@ -171,7 +171,7 @@ pub fn route<'a>(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Folder(PathBuf),
-    Smart(SmartSearch),
+    Smart(SmartSearch, bool),
     Files(Vec<PathBuf>),
 }
 
@@ -182,6 +182,7 @@ pub struct Entry {
     pub bytes: u64,
     pub newest: Option<SystemTime>,
     pub shortcut: Option<String>,
+    pub hidden: bool,
 }
 
 pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
@@ -192,20 +193,22 @@ pub fn scan_with_shortcuts(
     source: &Source,
     mut shortcut_target: impl FnMut(&Path) -> Option<String>,
 ) -> std::io::Result<Vec<Entry>> {
-    let (root, search) = match source {
-        Source::Folder(path) => (path, None),
-        Source::Smart(search) => (&search.root, Some(search)),
+    let (root, search, show_hidden) = match source {
+        Source::Folder(path) => (path, None, true),
+        Source::Smart(search, show_hidden) => (&search.root, Some(search), *show_hidden),
         Source::Files(paths) => {
             return Ok(paths
                 .iter()
-                .filter_map(|path| {
-                    std::fs::metadata(path).ok().map(|meta| Entry {
+                .map(|path| {
+                    let metadata = std::fs::symlink_metadata(path).ok();
+                    Entry {
                         path: path.clone(),
-                        folder: meta.is_dir(),
-                        bytes: meta.len(),
-                        newest: meta.modified().ok(),
+                        folder: metadata.as_ref().is_some_and(is_directory),
+                        bytes: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+                        newest: metadata.as_ref().and_then(|meta| meta.modified().ok()),
                         shortcut: None,
-                    })
+                        hidden: metadata.as_ref().is_some_and(is_hidden),
+                    }
                 })
                 .collect());
         }
@@ -225,13 +228,17 @@ pub fn scan_with_shortcuts(
                 continue;
             };
             let path = item.path();
+            let meta = item.metadata().ok();
+            let hidden = meta.as_ref().is_some_and(is_hidden);
+            if hidden && !show_hidden {
+                continue;
+            }
             if file_type.is_dir()
                 && search.is_some_and(|search| search.recursive)
-                && !is_link(&item)
+                && meta.as_ref().is_some_and(|meta| !is_reparse(meta))
             {
                 dirs.push_back(path.clone());
             }
-            let meta = item.metadata().ok();
             let shortcut = if !file_type.is_dir() && is_shortcut(&path) {
                 shortcut_target(&path)
             } else {
@@ -239,12 +246,13 @@ pub fn scan_with_shortcuts(
             };
             let entry = Entry {
                 path,
-                folder: file_type.is_dir(),
+                folder: file_type.is_dir() || meta.as_ref().is_some_and(is_directory),
                 bytes: meta.as_ref().map_or(0, std::fs::Metadata::len),
                 newest: meta
                     .as_ref()
                     .and_then(|meta| meta.created().ok().max(meta.modified().ok())),
                 shortcut,
+                hidden,
             };
             if search.is_none_or(|search| {
                 (!entry.folder || search.filter.kind == EntryKind::Folder)
@@ -279,17 +287,43 @@ fn is_shortcut(path: &Path) -> bool {
         })
 }
 
-fn is_link(item: &std::fs::DirEntry) -> bool {
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const REPARSE_POINT: u32 = 0x400;
-        item.metadata()
-            .map_or(true, |meta| meta.file_attributes() & REPARSE_POINT != 0)
+        meta.file_attributes() & REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
-        item.file_type().map_or(true, |kind| kind.is_symlink())
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_hidden(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        meta.file_attributes() & HIDDEN != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_directory(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const DIRECTORY: u32 = 0x10;
+        meta.file_attributes() & DIRECTORY != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_dir()
     }
 }
 
@@ -411,6 +445,7 @@ mod tests {
             bytes: 42,
             newest: None,
             shortcut: None,
+            hidden: false,
         };
         let source = PathBuf::from("inbox");
         let rules = [
@@ -466,6 +501,7 @@ mod tests {
             bytes: 24,
             newest: None,
             shortcut: Some("D:\\PROJECT\\plan.pdf".into()),
+            hidden: false,
         };
         assert!(filter.matches(&entry, SystemTime::now()));
         entry.bytes = 41;

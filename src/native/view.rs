@@ -8,6 +8,7 @@ use rustyfences::placement::{
     Edge, ItemGrid, ItemSection, Scrollbar, SectionedGrid, tab_rects, tab_slot,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -61,6 +62,7 @@ pub struct Scene {
     pub widget: Option<Widget>,
     pub query: String,
     pub details: Vec<FileDetails>,
+    pub hidden_files: HashSet<PathBuf>,
     pub sections: Vec<ItemSection>,
     pub locked: bool,
     pub fence_selected: bool,
@@ -1210,6 +1212,15 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         }
         for (index, tile) in grid.visible(viewport, top) {
             let path = &scene.paths[index];
+            let hidden = scene.hidden_files.contains(path);
+            let opacity = if hidden { 128 } else { 255 };
+            let file_label = if !hidden {
+                label_color
+            } else if label_mask.is_some() {
+                label_color.map(|channel| channel / 2)
+            } else {
+                mix(body, label_color, 50)
+            };
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -1270,7 +1281,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     .clamp(24, 96);
                 let size = p(logical_edge).min(tile.width);
                 let icon = at(x + (tile.width - size) / 2, p(5), size, size);
-                images.add(icon, path, preview);
+                images.add_with_opacity(icon, path, preview, opacity);
                 let name = at(
                     x + p(3),
                     size + p(7),
@@ -1281,7 +1292,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     labels.file_name(
                         name,
                         &label,
-                        label_color,
+                        file_label,
                         align(scene.style.label_align.unwrap_or(Alignment::Center)),
                     );
                 }
@@ -1298,10 +1309,11 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                         },
                     );
                 }
-                images.add(
+                images.add_with_opacity(
                     at(x + p(6), (row_height - p(18)) / 2, p(18), p(18)),
                     path,
                     icons::thumbnail(path),
+                    opacity,
                 );
                 if scene.show_names {
                     let widths = scene.details_columns(tile.width);
@@ -1314,7 +1326,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                             row_height,
                         ),
                         &label,
-                        label_color,
+                        file_label,
                         false,
                     );
                     if details_width > 0
@@ -1330,7 +1342,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                                 labels.draw(
                                     at(column, 0, width - p(6), row_height),
                                     value,
-                                    label_color,
+                                    file_label,
                                     false,
                                 );
                             }

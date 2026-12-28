@@ -109,19 +109,17 @@ impl App {
     }
 
     pub(super) fn peek(&mut self) -> Result<(), String> {
-        let paths = self.layout.zones.iter().flat_map(|zone| {
-            let mut paths = Vec::new();
-            if let ZoneContent::Group { items } = &zone.content {
-                paths.extend(items);
-                paths.extend(self.assignments.get(&zone.id).into_iter().flatten());
-            }
-            if let Some(source) = self.source(zone)
-                && let Some(folder) = self.folders.get(&source)
-            {
-                paths.extend(folder.entries.iter().map(|entry| &entry.path));
-            }
-            paths
-        });
+        let paths = self
+            .layout
+            .zones
+            .iter()
+            .filter_map(|zone| {
+                self.source(zone)
+                    .and_then(|source| self.folders.get(&source))
+            })
+            .flat_map(|folder| &folder.entries)
+            .filter(|entry| self.interaction.show_hidden_files || !entry.hidden)
+            .map(|entry| &entry.path);
         let paths = organize::references(paths);
         let hidden = self.hidden;
         self.peeking = true;
@@ -886,6 +884,9 @@ impl App {
     }
 
     pub(super) fn commit_file_rename(&mut self, path: &Path, name: &str) -> Result<(), String> {
+        if !paths::usable(path) {
+            return Err("The file needs an absolute filesystem path.".into());
+        }
         if name.is_empty()
             || name.ends_with([' ', '.'])
             || name

@@ -1,12 +1,14 @@
 mod desktop_icons;
 mod desktops;
 mod features;
+mod folders;
 mod frame_clock;
 mod glass;
 mod icons;
 mod interface;
 mod menu;
 mod organizer_ui;
+mod paths;
 mod pdf_thumbnail;
 mod preview;
 mod rename;
@@ -412,15 +414,7 @@ struct Drawing {
     select: bool,
 }
 
-type FolderResult = (Source, Result<Vec<Entry>, String>);
 type PortalCopyResult = (PathBuf, Result<(), String>);
-#[derive(Default)]
-struct Folder {
-    entries: Vec<Entry>,
-    note: Option<String>,
-    loading: bool,
-    scanned: Option<Instant>,
-}
 
 #[derive(Clone, Copy)]
 enum Navigate {
@@ -561,9 +555,8 @@ struct App {
     last_refresh: Instant,
     dirty: bool,
     next_id: u64,
-    folders: HashMap<Source, Folder>,
-    folder_tx: mpsc::Sender<FolderResult>,
-    folder_rx: mpsc::Receiver<FolderResult>,
+    folders: HashMap<Source, folders::Folder>,
+    folder_engine: folders::FolderEngine,
     portal_copy_tx: mpsc::Sender<PortalCopyResult>,
     portal_copy_rx: mpsc::Receiver<PortalCopyResult>,
     desktop_suggestions: Option<organizer_ui::PendingSuggestions>,
@@ -601,7 +594,6 @@ impl App {
         host_look: Look,
         look_file: system::LookFile,
     ) -> Self {
-        let (folder_tx, folder_rx) = mpsc::channel();
         let (portal_copy_tx, portal_copy_rx) = mpsc::channel();
         let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
@@ -661,8 +653,7 @@ impl App {
             dirty: false,
             next_id: 1,
             folders: HashMap::new(),
-            folder_tx,
-            folder_rx,
+            folder_engine: folders::FolderEngine::default(),
             portal_copy_tx,
             portal_copy_rx,
             desktop_suggestions: None,
@@ -768,20 +759,23 @@ impl App {
         tabs.iter()
             .filter_map(|tab| self.layout.zone(tab))
             .all(|zone| match &zone.content {
-                ZoneContent::Group { items } => {
-                    items.is_empty() && self.assignments.get(&zone.id).is_none_or(Vec::is_empty)
-                }
-                ZoneContent::Folder { path } => self.source_is_empty(&Source::Folder(path.clone())),
-                ZoneContent::Smart { search } => {
-                    self.source_is_empty(&Source::Smart(search.clone()))
-                }
+                ZoneContent::Group { .. }
+                | ZoneContent::Folder { .. }
+                | ZoneContent::Smart { .. } => self
+                    .source(zone)
+                    .is_none_or(|source| self.source_is_empty(&source)),
                 _ => false,
             })
     }
 
     fn source_is_empty(&self, source: &Source) -> bool {
         self.folders.get(source).is_some_and(|folder| {
-            folder.scanned.is_some() && folder.note.is_none() && folder.entries.is_empty()
+            folder.scanned.is_some()
+                && folder.note.is_none()
+                && folder
+                    .entries
+                    .iter()
+                    .all(|entry| entry.hidden && !self.interaction.show_hidden_files)
         })
     }
 
@@ -969,79 +963,6 @@ impl App {
         system::sync_desktop(&windows, system::scratch_preview_property().as_deref());
     }
 
-    fn refresh_folders(&mut self) {
-        let mut sources: HashSet<_> = self
-            .panels
-            .iter()
-            .filter_map(|panel| self.source(self.layout.zone(self.active(&panel.id))?))
-            .collect();
-        sources.extend(
-            self.layout
-                .rules
-                .iter()
-                .map(|rule| Source::Folder(rule.source.clone())),
-        );
-        for owner in self
-            .layout
-            .zones
-            .iter()
-            .filter(|zone| zone.style.hide_empty)
-        {
-            let tabs = self
-                .layout
-                .stack(&owner.id)
-                .map_or(std::slice::from_ref(&owner.id), |stack| {
-                    stack.tabs.as_slice()
-                });
-            sources.extend(
-                tabs.iter()
-                    .filter_map(|tab| match &self.layout.zone(tab)?.content {
-                        ZoneContent::Folder { path } => Some(Source::Folder(path.clone())),
-                        ZoneContent::Smart { search } => Some(Source::Smart(search.clone())),
-                        _ => None,
-                    }),
-            );
-        }
-        self.folders
-            .retain(|source, entry| sources.contains(source) || entry.loading);
-        for source in sources {
-            let folder = self.folders.entry(source.clone()).or_default();
-            let interval = if matches!(source, Source::Smart(_)) {
-                6
-            } else {
-                2
-            };
-            if folder.loading
-                || folder
-                    .scanned
-                    .is_some_and(|last| last.elapsed() < Duration::from_secs(interval))
-            {
-                continue;
-            }
-            folder.loading = true;
-            let tx = self.folder_tx.clone();
-            let needs_shortcuts =
-                match &source {
-                    Source::Smart(search) => !search.filter.shortcut_target.is_empty(),
-                    Source::Folder(path) => self.layout.rules.iter().any(|rule| {
-                        &rule.source == path && !rule.filter.shortcut_target.is_empty()
-                    }),
-                    Source::Files(_) => false,
-                };
-            std::thread::spawn(move || {
-                // SAFETY: A new scanner thread owns the COM apartment and all shortcut calls.
-                let result = if needs_shortcuts && unsafe { OleInitialize(None) }.is_ok() {
-                    let _ole = Ole;
-                    organize::scan_with_shortcuts(&source, system::shortcut_target)
-                } else {
-                    organize::scan(&source)
-                }
-                .map_err(|error| error.to_string());
-                let _ = tx.send((source, result));
-            });
-        }
-    }
-
     fn source(&self, zone: &Zone) -> Option<Source> {
         match &zone.content {
             ZoneContent::Folder { path } => Some(Source::Folder(
@@ -1050,16 +971,17 @@ impl App {
                     .filter(|visit| visit.root() == path)
                     .map_or_else(|| path.clone(), |visit| visit.path().to_owned()),
             )),
-            ZoneContent::Smart { search } => Some(Source::Smart(search.clone())),
-            ZoneContent::Group { items }
-                if zone.style.item_view == ItemView::Details
-                    || zone.style.sort.uses_metadata()
-                    || zone.style.group_by_date
-                    || zone.style.folders_first =>
-            {
-                Some(Source::Files(organize::references(items.iter().chain(
-                    self.assignments.get(&zone.id).into_iter().flatten(),
-                ))))
+            ZoneContent::Smart { search } => Some(Source::Smart(
+                search.clone(),
+                self.interaction.show_hidden_files,
+            )),
+            ZoneContent::Group { items } => {
+                let paths = organize::references(
+                    items
+                        .iter()
+                        .chain(self.assignments.get(&zone.id).into_iter().flatten()),
+                );
+                (!paths.is_empty()).then_some(Source::Files(paths))
             }
             _ => None,
         }
@@ -1068,10 +990,15 @@ impl App {
     fn update_assignments(&mut self) {
         self.assignments.clear();
         let now = SystemTime::now();
-        let mut assigned: HashSet<&PathBuf> = self.layout.rule_exclusions.iter().collect();
+        let mut assigned: HashSet<_> = self
+            .layout
+            .rule_exclusions
+            .iter()
+            .map(|path| paths::comparison(path))
+            .collect();
         for zone in &self.layout.zones {
             if let ZoneContent::Group { items } = &zone.content {
-                assigned.extend(items);
+                assigned.extend(items.iter().map(|path| paths::comparison(path)));
             }
         }
         let sources: HashSet<_> = self.layout.rules.iter().map(|rule| &rule.source).collect();
@@ -1079,7 +1006,7 @@ impl App {
             if let Some(folder) = self.folders.get(&Source::Folder(source.clone())) {
                 for item in &folder.entries {
                     if let Some(target) = organize::route(&self.layout.rules, source, item, now)
-                        && assigned.insert(&item.path)
+                        && assigned.insert(paths::comparison(&item.path))
                     {
                         self.assignments
                             .entry(target.to_owned())
@@ -1156,28 +1083,25 @@ impl App {
             }
             _ => None,
         };
-        let (mut paths, mut note) = match &zone.content {
-            ZoneContent::Group { items } => (
-                organize::references(
-                    items
-                        .iter()
-                        .chain(self.assignments.get(active).into_iter().flatten()),
-                ),
-                None,
+        let (mut paths, mut note) = match listing {
+            Some(folder) if folder.scanned.is_some() => (
+                folder
+                    .entries
+                    .iter()
+                    .filter(|entry| self.interaction.show_hidden_files || !entry.hidden)
+                    .map(|entry| entry.path.clone())
+                    .collect(),
+                folder.note.clone(),
             ),
-            ZoneContent::Folder { .. } | ZoneContent::Smart { .. } => match listing {
-                Some(folder) if folder.scanned.is_some() => (
-                    folder
-                        .entries
-                        .iter()
-                        .map(|entry| entry.path.clone())
-                        .collect(),
-                    folder.note.clone(),
-                ),
-                _ => (Vec::new(), Some("Loading files…".into())),
-            },
+            _ if source.is_some() => (Vec::new(), Some("Loading files…".into())),
             _ => (Vec::new(), None),
         };
+        let hidden_files = listing
+            .into_iter()
+            .flat_map(|folder| &folder.entries)
+            .filter(|entry| entry.hidden)
+            .map(|entry| entry.path.clone())
+            .collect();
         let query = self.filters.get(active).cloned().unwrap_or_default();
         if !query.is_empty() {
             paths.retain(|path| {
@@ -1345,6 +1269,7 @@ impl App {
             widget,
             query,
             details,
+            hidden_files,
             sections,
             locked: self.layout.zone(&panel.id).is_some_and(|zone| zone.locked),
             fence_selected: self.selected_fences.contains(&panel.id),
@@ -1898,13 +1823,9 @@ impl App {
                         ..
                     }) = self.layout.zone_mut(&id)
                     {
-                        let mut known: HashSet<_> = items.iter().cloned().collect();
-                        items.extend(
-                            paths
-                                .into_iter()
-                                .filter(|path| path.is_absolute() && known.insert(path.clone())),
-                        );
+                        paths::extend_references(items, paths);
                         self.update_assignments();
+                        self.refresh_folders();
                         self.draw(index);
                         self.sync_visibility();
                         self.save()?;
@@ -3248,20 +3169,14 @@ impl App {
                         ..
                     }) = self.layout.zone_mut(target)
                 {
-                    let mut known: HashSet<_> = items.iter().cloned().collect();
-                    items.extend(
-                        paths
-                            .iter()
-                            .filter(|path| known.insert((*path).clone()))
-                            .cloned(),
-                    );
+                    paths::extend_references(items, paths.clone());
                     if let Some(Zone {
                         content: ZoneContent::Group { items },
                         ..
                     }) = self.layout.zone_mut(&active)
                     {
-                        let moved: HashSet<_> = paths.iter().collect();
-                        items.retain(|item| !moved.contains(item));
+                        let moved: HashSet<_> = paths.iter().map(|path| paths::key(path)).collect();
+                        items.retain(|item| !moved.contains(&paths::key(item)));
                     }
                 }
             }
@@ -3347,13 +3262,10 @@ impl App {
                 }
                 Action::RemoveItems(paths) => {
                     if let ZoneContent::Group { items } = &mut zone.content {
-                        let removed: HashSet<_> = paths.iter().collect();
-                        items.retain(|item| !removed.contains(item));
-                        let mut known: HashSet<_> =
-                            self.layout.rule_exclusions.iter().cloned().collect();
-                        self.layout
-                            .rule_exclusions
-                            .extend(paths.into_iter().filter(|path| known.insert(path.clone())));
+                        let removed: HashSet<_> =
+                            paths.iter().map(|path| paths::key(path)).collect();
+                        items.retain(|item| !removed.contains(&paths::key(item)));
+                        paths::extend_references(&mut self.layout.rule_exclusions, paths);
                     }
                 }
                 Action::Sort(sort) => zone.style.set_sort(sort),
@@ -3381,6 +3293,7 @@ impl App {
         let material = appearance.material;
         self.layout.appearance = Some(appearance);
         self.refresh_look();
+        self.refresh_folders();
         let material = self.look.material(material);
         for index in 0..self.panels.len() {
             self.panels[index].sync_material(material, self.look.dark());
@@ -3465,7 +3378,7 @@ impl App {
         self.finish_organization()?;
         while let Ok((path, result)) = self.portal_copy_rx.try_recv() {
             if let Some(folder) = self.folders.get_mut(&Source::Folder(path)) {
-                folder.scanned = None;
+                folder.invalidate();
             }
             self.refresh_folders();
             if let Err(error) = result {
@@ -3489,26 +3402,7 @@ impl App {
                 self.dirty = false;
             }
         }
-        let mut listings_changed = false;
-        while let Ok((path, result)) = self.folder_rx.try_recv() {
-            if let Some(folder) = self.folders.get_mut(&path) {
-                folder.loading = false;
-                let first = folder.scanned.is_none();
-                folder.scanned = Some(now);
-                let (entries, note) = match result {
-                    Ok(paths) => (paths, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                };
-                listings_changed |= first || entries != folder.entries || note != folder.note;
-                folder.entries = entries;
-                folder.note = note;
-            }
-        }
-        if listings_changed {
-            self.update_assignments();
-            self.sync_visibility();
-            refresh = true;
-        }
+        refresh |= self.collect_folders(now);
         let point = cursor();
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };

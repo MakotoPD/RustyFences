@@ -93,17 +93,16 @@ impl App {
                     .map_or(zone.id.as_str(), |stack| stack.owner());
                 self.is_visible(owner)
             })
-            .filter_map(|zone| match &zone.content {
-                ZoneContent::Group { items } => Some(
-                    items
-                        .iter()
-                        .chain(self.assignments.get(&zone.id).into_iter().flatten()),
-                ),
-                _ => None,
+            .filter(|zone| matches!(zone.content, ZoneContent::Group { .. }))
+            .filter_map(|zone| {
+                self.source(zone)
+                    .and_then(|source| self.folders.get(&source))
             })
-            .flatten()
-            .filter(|path| path.is_absolute())
-            .cloned()
+            .flat_map(|folder| &folder.entries)
+            .filter(|entry| {
+                entry.path.is_absolute() && (self.interaction.show_hidden_files || !entry.hidden)
+            })
+            .map(|entry| entry.path.clone())
             .collect();
         self.desktop_icons.update(paths);
     }

@@ -255,6 +255,7 @@ pub struct Interaction {
     pub double_click_roll: bool,
     pub push_expanded: bool,
     pub file_tooltips: bool,
+    pub show_hidden_files: bool,
     pub hide_grouped_desktop_icons: bool,
 }
 
@@ -279,6 +280,7 @@ impl Default for Interaction {
             double_click_roll: true,
             push_expanded: false,
             file_tooltips: true,
+            show_hidden_files: false,
             hide_grouped_desktop_icons: false,
         }
     }

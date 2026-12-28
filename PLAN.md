@@ -14,6 +14,13 @@
 - Per-fence view and sorting, reference drops on tabs, manual roll-up, position locking, and fit to contents.
 - Quick hide, virtual desktop binding, notes and clock, undo and redo, snapshots, and configuration import and export.
 
+## Stabilization
+
+- Group drops and saved layouts normalize local short paths and deduplicate existing local Windows objects by file ID. Reparse-point entries retain their own identity. Unavailable paths keep their spelling.
+- Portal and smart scans use debounced filesystem events and a bounded worker pool. A slower verification scan covers missed notifications, unavailable watches, and age-dependent filters.
+- Windows Hidden attributes are respected by every file view. The optional hidden-file view displays those entries at half opacity.
+- Portal copy is available. Shift-move and recycle-only deletion follow the approved policy once their native workflows are verified.
+
 ## Before submitting to the catalog
 
 1. Use a Windows test profile to try the patched RustyFiles menu, dragging references from the desktop, `Win+D`, and restarting the shell. Check DPI changes, a monitor to the left of the primary display, and disconnecting a monitor.

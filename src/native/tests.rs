@@ -4,6 +4,24 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW,
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, SetThreadDesktop,
 };
+
+fn wait_for_items(app: &mut App, hwnd: HWND, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        app.tick().unwrap();
+        let scene = window::scene(hwnd).expect("live test fence");
+        if scene.paths.len() == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} items, got {} with status {:?}",
+            scene.paths.len(),
+            scene.note,
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
 #[test]
 fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
     let name = format!("RustyFencesTest-{}", std::process::id());
@@ -46,7 +64,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
             SetPropW(cover, w!("rustyfiles.DesktopCover"), Some(HANDLE(cover.0))).unwrap();
             let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
         }
-        let directory = std::env::temp_dir().join(&name);
+        let directory = paths::long_path(&std::env::temp_dir()).join(&name);
         fs::create_dir_all(&directory).unwrap();
         let file = directory.join("layout.json");
         let mut app = App::new(
@@ -70,9 +88,13 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(paths.len(), 1);
         assert_eq!(fs::canonicalize(&paths[0]).unwrap(), fs::canonicalize(&source).unwrap());
         drop(data);
-        app.handle(Event::Drop(first, None, vec![source.clone(), source.clone()]))
+        let alias = fs::canonicalize(&source).unwrap();
+        let hard_link = directory.join("same content entry.txt");
+        fs::hard_link(&source, &hard_link).unwrap();
+        app.handle(Event::Drop(first, None, vec![source.clone(), alias, hard_link.clone()]))
             .unwrap();
         assert!(matches!(&app.layout.zones[0].content, ZoneContent::Group { items } if items == std::slice::from_ref(&source)));
+        fs::remove_file(hard_link).unwrap();
         // SAFETY: Both windows are owned by this test thread. Query and change only their z-order.
         unsafe {
             assert_eq!(GetWindow(first, GW_HWNDNEXT).unwrap(), cover);
@@ -225,7 +247,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
                 extensions: vec!["pdf".into()],
                 ..Filter::default()
             },
-        }))
+        }, false))
         .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, preview);
@@ -242,6 +264,12 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let (portal_id, portal_window) = (portal.id.clone(), portal.hwnd);
         app.action(portal_window, Action::Open(nested.clone())).unwrap();
         assert_eq!(app.portals[&portal_id].path(), nested);
+        wait_for_items(&mut app, portal_window, 1);
+        let changed_file = nested.join("changed-outside-rustyfences.txt");
+        fs::write(&changed_file, "watcher fixture").unwrap();
+        wait_for_items(&mut app, portal_window, 2);
+        fs::remove_file(&changed_file).unwrap();
+        wait_for_items(&mut app, portal_window, 1);
         app.action(portal_window, Action::Navigate(Navigate::Back)).unwrap();
         assert_eq!(app.portals[&portal_id].path(), directory);
         app.action(portal_window, Action::Navigate(Navigate::Forward)).unwrap();
@@ -291,6 +319,12 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let fixtures = (0..20).map(|i| directory.join(format!("Scroll-{i}.txt"))).collect();
         app.handle(Event::Drop(hide, None, fixtures)).unwrap();
         app.action(hide, Action::View(ItemView::List)).unwrap();
+        let scroll_id = app.active(&app.panels[app.index(hide).unwrap()].id);
+        let expected = match &app.layout.zone(scroll_id).unwrap().content {
+            ZoneContent::Group { items } => items.len(),
+            _ => panic!("a group holds the scroll fixtures"),
+        };
+        wait_for_items(&mut app, hide, expected);
         let panel = &app.panels[app.index(hide).unwrap()];
         let bounds = view::client(hide);
         let x = px(20, panel.dpi) as i32;
@@ -454,6 +488,28 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.layout.zone(&companion_id).unwrap().bounds, other);
 
         let publication = directory.join("desktop-icons.json");
+        let hidden_file = directory.join("private-fixture.txt");
+        fs::write(&hidden_file, "fixture").unwrap();
+        let hidden_name = system::wide(&hidden_file);
+        // SAFETY: This changes only the attribute of the isolated fixture created above.
+        unsafe {
+            windows::Win32::Storage::FileSystem::SetFileAttributesW(
+                PCWSTR(hidden_name.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN,
+            ).unwrap();
+        }
+        let owner = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
+        app.handle(Event::Drop(owner, None, vec![hidden_file.clone()])).unwrap();
+        wait_for_items(&mut app, owner, 1);
+        assert_eq!(window::scene(owner).unwrap().paths, vec![source.clone()]);
+        let mut appearance = app.layout.appearance();
+        appearance.interaction.show_hidden_files = true;
+        app.apply_appearance(appearance.clone()).unwrap();
+        wait_for_items(&mut app, owner, 2);
+        assert!(window::scene(owner).unwrap().hidden_files.contains(&hidden_file));
+        appearance.interaction.show_hidden_files = false;
+        app.apply_appearance(appearance).unwrap();
+        wait_for_items(&mut app, owner, 1);
         app.desktop_icons = desktop_icons::DesktopIcons::new(Some(publication.clone()), ctrl);
         app.interaction.hide_grouped_desktop_icons = true;
         app.refresh_desktop_icons();
@@ -467,6 +523,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.refresh_desktop_icons();
         assert!(property().is_invalid());
         fs::remove_file(publication).unwrap();
+        fs::remove_file(hidden_file).unwrap();
 
         drop(app);
         window::destroy(cover, false);

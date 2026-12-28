@@ -86,6 +86,7 @@ enum Choice {
     DoubleClickRoll,
     PushExpanded,
     FileTooltips,
+    ShowHiddenFiles,
     HostDesktopIcons,
     SnapEdges,
     SnapFences,
@@ -183,6 +184,10 @@ impl Page {
                 ("Double-click titles to roll up", "toggle collapse"),
                 ("Push fences below a preview", "open roll overlap"),
                 ("Show file tooltips", "hover full file name path"),
+                (
+                    "Show hidden files",
+                    "file attributes half opacity hidden folders",
+                ),
                 (
                     "Hide grouped RustyFiles desktop icons",
                     "hide desktop icons duplicated by fences",
@@ -621,6 +626,7 @@ impl SettingsView {
             Choice::DoubleClickRoll => names(&ON_OFF, self.draft.interaction.double_click_roll),
             Choice::PushExpanded => names(&ON_OFF, self.draft.interaction.push_expanded),
             Choice::FileTooltips => names(&ON_OFF, self.draft.interaction.file_tooltips),
+            Choice::ShowHiddenFiles => names(&ON_OFF, self.draft.interaction.show_hidden_files),
             Choice::HostDesktopIcons => {
                 names(&ON_OFF, self.draft.interaction.hide_grouped_desktop_icons)
             }
@@ -725,6 +731,7 @@ impl SettingsView {
             Choice::DoubleClickRoll => self.draft.interaction.double_click_roll = index == 1,
             Choice::PushExpanded => self.draft.interaction.push_expanded = index == 1,
             Choice::FileTooltips => self.draft.interaction.file_tooltips = index == 1,
+            Choice::ShowHiddenFiles => self.draft.interaction.show_hidden_files = index == 1,
             Choice::HostDesktopIcons => {
                 self.draft.interaction.hide_grouped_desktop_icons = index == 1
             }
@@ -1304,6 +1311,7 @@ impl Render for SettingsView {
                     "Push fences below a preview",
                 ),
                 (Choice::FileTooltips, I::FileText, "Show file tooltips"),
+                (Choice::ShowHiddenFiles, I::FileText, "Show hidden files"),
                 (
                     Choice::HostDesktopIcons,
                     I::Monitor,

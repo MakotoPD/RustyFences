@@ -393,6 +393,7 @@ struct PaintImage {
     bounds: Bounds,
     source_x: i32,
     source_y: i32,
+    opacity: u8,
 }
 
 impl Layer {
@@ -401,6 +402,10 @@ impl Layer {
     }
 
     pub fn add(&mut self, area: Bounds, path: &Path, picture: bool) {
+        self.add_with_opacity(area, path, picture, 255);
+    }
+
+    pub fn add_with_opacity(&mut self, area: Bounds, path: &Path, picture: bool, opacity: u8) {
         if let Some(image) = image(path, area.width.min(area.height), picture) {
             let x = area.x + (area.width - image.width) as i32 / 2;
             let y = area.y + (area.height - image.height) as i32 / 2;
@@ -426,6 +431,7 @@ impl Layer {
                 bounds,
                 source_x: bounds.x - x,
                 source_y: bounds.y - y,
+                opacity,
             });
         }
     }
@@ -436,6 +442,7 @@ impl Layer {
             image,
             source_x,
             source_y,
+            opacity,
         } in self.images
         {
             for iy in 0..bounds.height as i32 {
@@ -454,9 +461,16 @@ impl Layer {
                     let target = &mut canvas[dy as usize * width + dx as usize];
                     let pixel = &image.bgra[source..source + 4];
                     let old = target.to_le_bytes();
-                    let keep = 255 - u16::from(pixel[3]);
+                    let channel = |i| {
+                        if opacity == 255 {
+                            pixel[i]
+                        } else {
+                            ((u16::from(pixel[i]) * u16::from(opacity) + 127) / 255) as u8
+                        }
+                    };
+                    let keep = 255 - u16::from(channel(3));
                     *target = u32::from_le_bytes(std::array::from_fn(|i| {
-                        pixel[i].saturating_add(((u16::from(old[i]) * keep + 127) / 255) as u8)
+                        channel(i).saturating_add(((u16::from(old[i]) * keep + 127) / 255) as u8)
                     }));
                 }
             }
@@ -469,6 +483,7 @@ impl Layer {
             image,
             source_x,
             source_y,
+            opacity,
         } in self.images
         {
             // SAFETY: The temporary DIB has exactly the size of the image, and its pixels and
@@ -514,7 +529,7 @@ impl Layer {
                             h,
                             BLENDFUNCTION {
                                 BlendOp: AC_SRC_OVER as u8,
-                                SourceConstantAlpha: 255,
+                                SourceConstantAlpha: opacity,
                                 AlphaFormat: AC_SRC_ALPHA as u8,
                                 BlendFlags: 0,
                             },

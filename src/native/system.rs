@@ -529,9 +529,10 @@ pub fn read_copy(path: &Path) -> Result<Layout, String> {
 }
 
 fn read_layout(file: File) -> Result<Layout, String> {
-    let layout: Layout =
+    let mut layout: Layout =
         serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?;
     layout.validate()?;
+    super::paths::normalize_layout(&mut layout);
     Ok(layout)
 }
 
