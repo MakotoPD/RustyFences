@@ -3,7 +3,7 @@ use super::{
     system::{Look, bounds, color, px, rect, wide},
 };
 use rustyfences::layout::{Bounds, Icon, ItemView, Style};
-use rustyfences::placement::{Edge, ItemGrid};
+use rustyfences::placement::{Edge, ItemGrid, tab_rects, tab_slot};
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -13,22 +13,13 @@ use windows::core::PCWSTR;
 pub const HEADER: u32 = 36;
 pub const GLASS_KEY: [u8; 3] = [1, 254, 1];
 
-pub fn icon_label(icon: Icon) -> &'static str {
-    match icon {
-        Icon::Grid => "Grid",
-        Icon::Folder => "Folder",
-        Icon::Star => "Star",
-        Icon::Work => "Work",
-        Icon::Archive => "Archive",
-        Icon::Music => "Music",
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub id: String,
     pub title: String,
     pub icon: Icon,
+    pub image: Option<PathBuf>,
+    pub custom_picture: bool,
 }
 
 #[derive(Clone)]
@@ -45,6 +36,8 @@ pub struct Scene {
     pub glass: bool,
     pub layered: bool,
     pub title_opacity: u8,
+    pub show_names: bool,
+    pub full: Option<Bounds>,
     pub compact: Option<Edge>,
     pub dpi: u32,
 }
@@ -93,12 +86,38 @@ impl Scene {
         matches!(self.compact, Some(Edge::Left | Edge::Right))
     }
 
-    fn tab_range(&self, width: u32) -> (usize, usize, u32) {
+    fn tab_range(&self, width: u32) -> (usize, Vec<(f32, f32)>) {
         let room = width.saturating_sub(px(82, self.dpi));
-        let count = ((room / px(98, self.dpi)).max(1) as usize).min(self.tabs.len());
+        let count = ((room / px(68, self.dpi)).max(1) as usize).min(self.tabs.len());
         let start = (self.active / count) * count;
-        let pitch = (room / count as u32).min(px(136, self.dpi));
-        (start, (start + count).min(self.tabs.len()), pitch)
+        let end = (start + count).min(self.tabs.len());
+        let natural: Vec<_> = self.tabs[start..end]
+            .iter()
+            .map(|tab| {
+                let estimate = self
+                    .look
+                    .text_px(7, self.dpi)
+                    .saturating_mul(tab.title.chars().count() as u32);
+                (estimate + px(36, self.dpi)).clamp(px(68, self.dpi), px(156, self.dpi)) as f32
+            })
+            .collect();
+        (
+            start,
+            tab_rects(
+                &natural,
+                px(25, self.dpi) as f32,
+                px(4, self.dpi) as f32,
+                room as f32,
+            ),
+        )
+    }
+
+    pub fn insertion_slot(&self, width: u32, x: i32) -> usize {
+        if self.compact.is_some() || self.tabs.len() == 1 {
+            return self.tabs.len();
+        }
+        let (start, rects) = self.tab_range(width);
+        start + tab_slot(x as f32, &rects)
     }
 
     fn item_top(&self) -> u32 {
@@ -117,8 +136,14 @@ impl Scene {
                 width,
                 p(9),
                 p(if self.look.compact_items { 75 } else { 89 }),
-                p(if self.look.compact_items { 63 } else { 74 })
-                    .max(p(45) + self.look.text_px(14, self.dpi)),
+                if self.show_names {
+                    p(if self.look.compact_items { 63 } else { 74 }).max(
+                        p(if self.look.compact_items { 47 } else { 55 })
+                            + self.look.text_px(16, self.dpi),
+                    )
+                } else {
+                    p(if self.look.compact_items { 50 } else { 58 })
+                },
             ),
             ItemView::List => ItemGrid::new(width, p(8), u32::MAX, self.row_height()),
         }
@@ -144,12 +169,12 @@ impl Scene {
                 if x >= b.width.saturating_sub(px(57, self.dpi)) {
                     return Hit::Tabs;
                 }
-                let (start, end, pitch) = self.tab_range(b.width);
-                if let Some(offset) = x.checked_sub(px(25, self.dpi))
-                    && let Some(column) = offset.checked_div(pitch)
-                    && start + (column as usize) < end
+                let (start, rects) = self.tab_range(b.width);
+                if let Some(i) = rects
+                    .iter()
+                    .position(|&(left, w)| (x as f32) >= left && (x as f32) < left + w)
                 {
-                    return Hit::Tab(start + column as usize);
+                    return Hit::Tab(start + i);
                 }
             }
             return Hit::Title;
@@ -308,9 +333,10 @@ impl Text<'_> {
     }
 }
 
-pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
+pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -> icons::Layer {
+    let mut images = icons::Layer::default();
     if b.width == 0 || b.height == 0 {
-        return;
+        return images;
     }
     let p = |d| px(d, scene.dpi);
     let row_height = scene.row_height();
@@ -318,6 +344,16 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
         dc,
         look: &scene.look,
         dpi: scene.dpi,
+    };
+    let labels = Text {
+        dc: label_mask.unwrap_or(dc),
+        look: text.look,
+        dpi: text.dpi,
+    };
+    let label_color = if label_mask.is_some() {
+        [255; 3]
+    } else {
+        scene.look.text()
     };
     let selected = &scene.tabs[scene.active];
     let accent = scene.accent();
@@ -334,21 +370,27 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
     };
     if scene.vertical_title() {
         fill(dc, b, header);
-        icons::draw_preset(dc, block(p(9), p(8), p(18), p(18)), selected.icon, ink);
+        if let Some(path) = &selected.image {
+            images.add(
+                block(p(9), p(8), p(18), p(18)),
+                path,
+                selected.custom_picture,
+            );
+        }
         text.vertical(b, &selected.title, ink);
-        return;
+        return images;
     }
     let heading = p(HEADER).min(b.height);
     fill(dc, b, if scene.backdrop { GLASS_KEY } else { body });
     fill(dc, block(0, 0, b.width, heading), header);
-    fill(dc, block(0, 0, p(2), heading), rail);
     if scene.tabs.len() == 1 || scene.compact.is_some() {
-        icons::draw_preset(
-            dc,
-            block(p(11), heading.saturating_sub(p(17)) / 2, p(17), p(17)),
-            selected.icon,
-            ink,
-        );
+        if let Some(path) = &selected.image {
+            images.add(
+                block(p(11), heading.saturating_sub(p(18)) / 2, p(18), p(18)),
+                path,
+                selected.custom_picture,
+            );
+        }
         text.draw(
             block(p(36), 0, b.width.saturating_sub(p(69)), heading),
             &selected.title,
@@ -364,7 +406,7 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
             true,
             DT_CENTER,
         );
-        return;
+        return images;
     }
     text.draw(
         block(b.width.saturating_sub(p(27)), 0, p(24), heading),
@@ -374,10 +416,11 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
     );
 
     if scene.tabs.len() > 1 {
-        let (start, end, pitch) = scene.tab_range(b.width);
+        let (start, slots) = scene.tab_range(b.width);
         text.draw_aligned(block(p(4), 0, p(17), heading), "⠿", ink, false, DT_CENTER);
-        for (index, tab) in scene.tabs[start..end].iter().enumerate() {
-            let x = p(25) + index as u32 * pitch;
+        for (index, (left, width)) in slots.into_iter().enumerate() {
+            let tab = &scene.tabs[start + index];
+            let (x, pitch) = (left.round() as u32, width.round() as u32);
             if start + index == scene.active {
                 fill(
                     dc,
@@ -390,12 +433,13 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                     rail,
                 );
             }
-            icons::draw_preset(
-                dc,
-                block(x + p(4), heading.saturating_sub(p(14)) / 2, p(14), p(14)),
-                tab.icon,
-                ink,
-            );
+            if let Some(path) = &tab.image {
+                images.add(
+                    block(x + p(4), heading.saturating_sub(p(16)) / 2, p(16), p(16)),
+                    path,
+                    tab.custom_picture,
+                );
+            }
             text.draw(
                 block(x + p(23), 0, pitch.saturating_sub(p(25)), heading),
                 &tab.title,
@@ -418,7 +462,7 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
         } else {
             "Drop files or folders here"
         });
-        text.draw(
+        labels.draw(
             block(
                 p(17),
                 scene.item_top(),
@@ -426,7 +470,11 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                 row_height,
             ),
             hint,
-            scene.look.muted(),
+            if label_mask.is_some() {
+                [255; 3]
+            } else {
+                scene.look.muted()
+            },
             false,
         );
     } else {
@@ -443,16 +491,25 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                 .to_string_lossy();
             let (x, y) = (tile.x as u32, tile.y as u32);
             if scene.style.item_view == ItemView::Grid {
-                let size = p(if scene.look.compact_items { 32 } else { 38 }).min(tile.width);
+                let preview = icons::thumbnail(path);
+                let logical_edge = match (scene.look.compact_items, preview) {
+                    (true, false) => 32,
+                    (false, false) => 38,
+                    (true, true) => 40,
+                    (false, true) => 48,
+                };
+                let size = p(logical_edge).min(tile.width);
                 let icon = block(x + (tile.width - size) / 2, y + p(5), size, size);
-                icons::draw_file(dc, icon, path, scene.look.text());
+                images.add(icon, path, preview);
                 let name = block(
                     x + p(3),
                     y + size + p(7),
                     tile.width.saturating_sub(p(6)),
                     scene.look.text_px(16, scene.dpi),
                 );
-                text.draw_aligned(name, &label, scene.look.text(), false, DT_CENTER);
+                if scene.show_names {
+                    labels.draw_aligned(name, &label, label_color, false, DT_CENTER);
+                }
             } else {
                 if scene.backdrop || index % 2 == 1 {
                     fill(
@@ -465,37 +522,38 @@ pub fn paint_fence(dc: HDC, b: Bounds, scene: &Scene) {
                         },
                     );
                 }
-                icons::draw_file(
-                    dc,
+                images.add(
                     block(x + p(6), y + (row_height - p(18)) / 2, p(18), p(18)),
                     path,
-                    scene.look.text(),
+                    icons::thumbnail(path),
                 );
-                text.draw(
-                    block(x + p(31), y, tile.width.saturating_sub(p(39)), row_height),
-                    &label,
-                    scene.look.text(),
-                    false,
-                );
+                if scene.show_names {
+                    labels.draw(
+                        block(x + p(31), y, tile.width.saturating_sub(p(39)), row_height),
+                        &label,
+                        label_color,
+                        false,
+                    );
+                }
             }
         }
     }
-    let resize = p(17);
-    icons::draw_grip(
-        dc,
-        block(
-            b.width.saturating_sub(resize),
-            b.height.saturating_sub(resize),
-            resize,
-            resize,
-        ),
-        scene.look.muted(),
-    );
+    if b.width >= p(13) && b.height >= p(13) {
+        for offset in [4, 8] {
+            let size = p(offset);
+            fill(
+                dc,
+                block(b.width - size - p(3), b.height - p(4), size, p(1)),
+                scene.look.muted(),
+            );
+        }
+    }
     fill(
         dc,
         block(0, b.height - 1, b.width, 1),
         mix(body, scene.look.border(), 30),
     );
+    images
 }
 
 pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, Bounds)) {

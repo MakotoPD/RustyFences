@@ -24,6 +24,7 @@ use windows::core::{PCWSTR, Ref, implement, w};
 
 const TRAY: u32 = WM_APP + 1;
 const WAKE: u32 = WM_APP + 2;
+pub const FRAME: u32 = WM_APP + 3;
 const IPC: usize = 0x5246_454e;
 const APP_ICON: usize = 1;
 const FENCE: PCWSTR = w!("RustyFences.Fence");
@@ -41,6 +42,7 @@ pub enum Command {
 pub enum Event {
     Command(Command),
     Tick,
+    Frame,
     Tray,
     TrayRestart,
     Close(HWND),
@@ -185,6 +187,7 @@ unsafe extern "system" fn control_proc(
             return LRESULT(1);
         }
         WM_TIMER => queue(Event::Tick),
+        FRAME => queue(Event::Frame),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => queue(Event::Refresh),
         TRAY if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => {
             queue(Event::Tray)
@@ -214,7 +217,7 @@ unsafe extern "system" fn surface_proc(
                         queue(Event::GlassPaintFailed(hwnd));
                     }
                 } else {
-                    view::paint_fence(dc, b, &scene);
+                    view::paint_fence(dc, None, b, &scene).paint(dc);
                 }
             } else {
                 view::fill(dc, b, [16, 23, 38]);

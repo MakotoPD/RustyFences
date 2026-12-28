@@ -13,10 +13,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
-    ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
@@ -95,6 +95,16 @@ pub fn dpi(hwnd: HWND) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
 
+pub fn dpi_at(point: POINT) -> u32 {
+    let (mut x, mut y) = (96, 96);
+    // SAFETY: The monitor comes from a valid screen point and the DPI outputs are writable.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x.max(96)
+}
+
 pub fn px(value: u32, dpi: u32) -> u32 {
     (value * dpi + 48) / 96
 }
@@ -150,13 +160,29 @@ pub fn pick_font(hwnd: HWND, initial: &str) -> Option<String> {
 }
 
 pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
+    pick_item(hwnd, true)
+}
+
+pub fn pick_icon(hwnd: HWND) -> Option<PathBuf> {
+    pick_item(hwnd, false)
+}
+
+fn pick_item(hwnd: HWND, folder: bool) -> Option<PathBuf> {
     // SAFETY: The UI thread is initialized by OleInitialize and owns hwnd. The string returned by
     // IShellItem is allocated by COM and released after copying it.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog
-            .SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .SetOptions(
+                dialog.GetOptions().ok()?
+                    | FOS_FORCEFILESYSTEM
+                    | if folder {
+                        FOS_PICKFOLDERS
+                    } else {
+                        FOS_FILEMUSTEXIST
+                    },
+            )
             .ok()?;
         dialog.Show(Some(hwnd)).ok()?;
         let path = dialog
@@ -259,18 +285,18 @@ pub fn config_path() -> Result<PathBuf, String> {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
-struct Palette {
-    window: String,
-    card: String,
-    text: String,
-    text_secondary: String,
-    accent: String,
-    accent_text: String,
-    border: String,
-    divider: String,
-    hover: String,
-    pressed: String,
-    danger: String,
+pub struct Palette {
+    pub window: String,
+    pub card: String,
+    pub text: String,
+    pub text_secondary: String,
+    pub accent: String,
+    pub accent_text: String,
+    pub border: String,
+    pub divider: String,
+    pub hover: String,
+    pub pressed: String,
+    pub danger: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -278,13 +304,14 @@ struct Palette {
 pub struct Look {
     pub theme: String,
     material: String,
+    pub menu_material: String,
     pub font: String,
     pub text_percent: u16,
     pub compact_menus: bool,
     pub compact_items: bool,
     animations: Option<bool>,
     accent: String,
-    colors: Palette,
+    pub colors: Palette,
     glass: Option<GlassAppearance>,
 }
 
@@ -293,6 +320,7 @@ impl Default for Look {
         Self {
             theme: "dark".into(),
             material: "solid".into(),
+            menu_material: "automatic".into(),
             font: "Segoe UI".into(),
             text_percent: 100,
             compact_menus: false,
@@ -305,7 +333,7 @@ impl Default for Look {
     }
 }
 
-fn hex_rgba(text: &str) -> Option<[u8; 4]> {
+pub fn hex_rgba(text: &str) -> Option<[u8; 4]> {
     let text = text.strip_prefix('#')?;
     if !text.is_ascii() || !matches!(text.len(), 6 | 8) {
         return None;
@@ -341,10 +369,6 @@ pub struct ChromeColors {
     pub muted: [u8; 3],
     pub accent: [u8; 3],
     pub accent_text: [u8; 3],
-    pub border: [u8; 3],
-    pub divider: [u8; 3],
-    pub hover: [u8; 3],
-    pub pressed: [u8; 3],
     pub danger: [u8; 3],
 }
 
@@ -445,10 +469,6 @@ impl Look {
                 accent,
                 [accent_ink, accent_ink, accent_ink, 255],
             ),
-            border: overlay(&self.colors.border, if dark { 22 } else { 32 }),
-            divider: overlay(&self.colors.divider, 23),
-            hover: overlay(&self.colors.hover, 17),
-            pressed: overlay(&self.colors.pressed, 28),
             danger: hex_rgb(&self.colors.danger).unwrap_or(if dark {
                 [255, 153, 164]
             } else {

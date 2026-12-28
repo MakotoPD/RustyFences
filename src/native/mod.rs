@@ -1,8 +1,9 @@
-mod chrome;
+mod frame_clock;
 mod glass;
 mod icons;
+mod interface;
 mod menu;
-mod settings;
+mod pdf_thumbnail;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
+
+pub use pdf_thumbnail::run as pdf_thumbnail;
 
 const MIN_WIDTH: u32 = 210;
 const MIN_HEIGHT: u32 = 120;
@@ -169,11 +172,12 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
+    app.frame_clock = frame_clock::Clock::spawn(control);
     window::tray(control, true);
     app.reconcile()?;
     app.command(command)?;
     // SAFETY: The timer posts only to our live controller, with no registered callback.
-    if unsafe { SetTimer(Some(control), 1, 16, None) } == 0 {
+    if unsafe { SetTimer(Some(control), 1, 24, None) } == 0 {
         return Err("The fence timer could not start.".into());
     }
     let mut msg = MSG::default();
@@ -336,10 +340,12 @@ enum Action {
     Detach,
     Merge(String),
     Tab(String),
-    Icon(Icon),
+    CustomIcon,
+    AutoIcon,
     Color,
     ResetColor,
     View(ItemView),
+    Names(Option<bool>),
     Settings,
     Folder,
     NewFolder,
@@ -360,6 +366,8 @@ struct App {
     drag: Option<Drag>,
     drawing: Option<Drawing>,
     last_tick: Instant,
+    frame_clock: Option<frame_clock::Clock>,
+    frame_pending: bool,
     last_desktop: Instant,
     last_refresh: Instant,
     dirty: bool,
@@ -371,6 +379,7 @@ struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.frame_clock.take();
         if let Some(drawing) = self.drawing.take() {
             window::destroy(drawing.hwnd, false);
         }
@@ -409,6 +418,8 @@ impl App {
             drag: None,
             drawing: None,
             last_tick: now,
+            frame_clock: None,
+            frame_pending: false,
             last_desktop: now,
             last_refresh: now,
             dirty: false,
@@ -445,7 +456,7 @@ impl App {
             .filter(|zone| {
                 self.layout
                     .stack(&zone.id)
-                    .is_none_or(|stack| stack.tabs[0] == zone.id)
+                    .is_none_or(|stack| stack.owner() == zone.id)
             })
             .map(|zone| zone.id.clone())
             .collect();
@@ -590,6 +601,15 @@ impl App {
                 id: zone.id.clone(),
                 title: zone.title.clone(),
                 icon: zone.style.icon,
+                image: zone
+                    .title_icon
+                    .clone()
+                    .or_else(|| match &zone.content {
+                        ZoneContent::Group { items } => items.first().cloned(),
+                        ZoneContent::Folder { path } => Some(path.clone()),
+                    })
+                    .or_else(|| std::env::current_exe().ok()),
+                custom_picture: zone.title_icon.is_some(),
             })
             .collect();
         let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
@@ -601,7 +621,30 @@ impl App {
                 None => (Vec::new(), true, Some("Loading folder…".into())),
             },
         };
+        let appearance = self.layout.appearance();
+        let show_names = style.show_names.unwrap_or(!appearance.hide_file_names);
         let look = self.look.clone();
+        if tabs.len() > 1 {
+            for id in ids.iter().filter(|id| id.as_str() != active) {
+                if let Some(Zone {
+                    content: ZoneContent::Group { items },
+                    style,
+                    ..
+                }) = self.layout.zone(id)
+                {
+                    let logical_size = if style.item_view == ItemView::List {
+                        18
+                    } else if look.compact_items {
+                        32
+                    } else {
+                        38
+                    };
+                    for path in items.iter().take(6) {
+                        icons::preload(path, px(logical_size, panel.dpi), false);
+                    }
+                }
+            }
+        }
         let panel = &self.panels[index];
         let mut scene = Scene {
             tabs,
@@ -619,7 +662,9 @@ impl App {
                     .as_ref()
                     .is_some_and(|surface| surface.liquid()),
             layered: panel.layered,
-            title_opacity: self.layout.appearance().title_opacity,
+            title_opacity: appearance.title_opacity,
+            show_names,
+            full: panel.edge.is_some().then_some(panel.full),
             compact: panel.compact(),
             dpi: panel.dpi,
         };
@@ -693,6 +738,7 @@ impl App {
             bounds,
             dock,
             content,
+            title_icon: None,
             style: Style::default(),
         });
         self.next_id += 1;
@@ -752,7 +798,11 @@ impl App {
     fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Command(command) => self.command(command)?,
-            Event::Tick => self.tick()?,
+            Event::Tick if !self.frame_pending => self.tick()?,
+            Event::Frame => {
+                self.frame_pending = false;
+                self.tick()?;
+            }
             Event::TrayRestart => window::tray(self.control, true),
             Event::Tray => {
                 let rows = vec![
@@ -997,7 +1047,24 @@ impl App {
             if commit && !drag.moved {
                 self.action(drag.hwnd, Action::Tab(tab))?;
             } else if commit && !drag.base.contains(point.x, point.y) {
-                self.detach_tab_at(&tab, point)?;
+                if let Some((target, slot)) = self.drop_target(drag.hwnd, point) {
+                    self.layout.detach(&tab);
+                    self.layout.merge_at(&tab, &target, slot);
+                    self.reconcile()?;
+                    self.save()?;
+                } else {
+                    self.detach_tab_at(&tab, point)?;
+                }
+            } else if commit
+                && point.y < drag.base.y + px(HEADER, dpi(drag.hwnd)) as i32
+                && let Some(scene) = window::scene(drag.hwnd)
+            {
+                let slot = scene.insertion_slot(drag.base.width, point.x - drag.base.x);
+                self.layout.reorder_tab(&tab, slot);
+                if let Some(index) = self.index(drag.hwnd) {
+                    self.draw(index);
+                }
+                self.save()?;
             }
             self.anchor();
             return Ok(());
@@ -1010,26 +1077,12 @@ impl App {
             return Ok(());
         };
         let id = self.panels[index].id.clone();
-        let target = self
-            .panels
-            .iter()
-            .rev()
-            .find(|panel| {
-                let title = panel.compact().map_or_else(
-                    || Bounds {
-                        height: panel.shown.height.min(px(HEADER, panel.dpi)),
-                        ..panel.shown
-                    },
-                    |_| panel.strip(),
-                );
-                panel.hwnd != drag.hwnd && title.contains(point.x, point.y)
-            })
-            .map(|panel| panel.id.clone());
+        let target = self.drop_target(drag.hwnd, point);
         if commit
             && !drag.resize
-            && let Some(target) = target
+            && let Some((target, slot)) = target
         {
-            self.layout.merge(&id, &target);
+            self.layout.merge_at(&id, &target, slot);
             self.reconcile()?;
         } else {
             let panel = &mut self.panels[index];
@@ -1055,11 +1108,34 @@ impl App {
         self.save()
     }
 
+    fn drop_target(&self, dragged: HWND, point: POINT) -> Option<(String, usize)> {
+        let panel = self
+            .panels
+            .iter()
+            .rev()
+            .filter(|panel| panel.hwnd != dragged)
+            .find(|panel| {
+                let title = panel.compact().map_or_else(
+                    || Bounds {
+                        height: panel.shown.height.min(px(HEADER, panel.dpi)),
+                        ..panel.shown
+                    },
+                    |_| panel.strip(),
+                );
+                title.contains(point.x, point.y)
+            })?;
+        let scene = window::scene(panel.hwnd)?;
+        Some((
+            panel.id.clone(),
+            scene.insertion_slot(panel.shown.width, point.x - panel.shown.x),
+        ))
+    }
+
     fn detach_tab_at(&mut self, tab: &str, point: POINT) -> Result<(), String> {
         let Some(stack) = self.layout.stack(tab) else {
             return Ok(());
         };
-        let owner = self.layout.zone(&stack.tabs[0]).expect("tab stack owner");
+        let owner = self.layout.zone(stack.owner()).expect("tab stack owner");
         let former = owner.bounds;
         let dock = owner.dock;
         let was_owner = owner.id == tab;
@@ -1115,24 +1191,14 @@ impl App {
             Row::group(
                 "Icon",
                 Mark::Icon(Icon::Grid),
-                [
-                    Icon::Grid,
-                    Icon::Folder,
-                    Icon::Star,
-                    Icon::Work,
-                    Icon::Archive,
-                    Icon::Music,
-                ]
-                .into_iter()
-                .map(|icon| {
-                    Row::choice(
-                        view::icon_label(icon),
-                        Mark::Icon(icon),
-                        style.icon == icon,
-                        Action::Icon(icon),
-                    )
-                })
-                .collect(),
+                vec![
+                    Row::item("Choose icon file…", Mark::Open, Action::CustomIcon),
+                    Row::item(
+                        "Use the folder or first item icon",
+                        Mark::Reset,
+                        Action::AutoIcon,
+                    ),
+                ],
             ),
             Row::group(
                 "Color",
@@ -1157,6 +1223,30 @@ impl App {
                         Mark::Sort,
                         style.item_view == ItemView::List,
                         Action::View(ItemView::List),
+                    ),
+                ],
+            ),
+            Row::group(
+                "File names",
+                Mark::Edit,
+                vec![
+                    Row::choice(
+                        "Follow add-on setting",
+                        Mark::Reset,
+                        style.show_names.is_none(),
+                        Action::Names(None),
+                    ),
+                    Row::choice(
+                        "Show names",
+                        Mark::Edit,
+                        style.show_names == Some(true),
+                        Action::Names(Some(true)),
+                    ),
+                    Row::choice(
+                        "Hide names",
+                        Mark::Close,
+                        style.show_names == Some(false),
+                        Action::Names(Some(false)),
                     ),
                 ],
             ),
@@ -1209,13 +1299,15 @@ impl App {
     }
 
     fn menu<T>(&self, owner: HWND, point: POINT, rows: Vec<Row<T>>) -> Option<T> {
-        let appearance = self.layout.appearance();
-        menu::open(
-            owner,
-            point,
+        // SAFETY: A context click belongs to one of this process's windows.
+        unsafe {
+            let _ = SetForegroundWindow(owner);
+        }
+        interface::menu(
             rows,
             &self.look,
-            self.look.material(appearance.material) == Material::LiquidGlass,
+            point,
+            self.look.material(Material::Host) == Material::LiquidGlass,
         )
     }
 
@@ -1228,12 +1320,11 @@ impl App {
                     self.host_look = look;
                     self.refresh_look();
                 }
-                if let Some(appearance) = settings::open(
-                    hwnd,
+                if let Some(appearance) = interface::settings(
                     self.layout.appearance(),
                     &self.host_look,
                     self.look_file.available(),
-                )? {
+                ) {
                     self.apply_appearance(appearance)?;
                 }
                 return Ok(());
@@ -1296,7 +1387,12 @@ impl App {
                         zone.title = title;
                     }
                 }
-                Action::Icon(icon) => zone.style.icon = icon,
+                Action::CustomIcon => {
+                    if let Some(path) = system::pick_icon(hwnd) {
+                        zone.title_icon = Some(path);
+                    }
+                }
+                Action::AutoIcon => zone.title_icon = None,
                 Action::Color => {
                     if let Some(color) = system::pick_color(
                         hwnd,
@@ -1312,6 +1408,7 @@ impl App {
                         self.scroll.remove(&active);
                     }
                 }
+                Action::Names(show) => zone.style.show_names = show,
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
@@ -1430,6 +1527,15 @@ impl App {
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };
         self.tick_panels(now, time, point, under, refresh);
+        if let Some(clock) = &self.frame_clock
+            && self
+                .panels
+                .iter()
+                .any(|panel| panel.edge.is_some() && panel.progress > 0. && panel.progress < 1.)
+        {
+            self.frame_pending = true;
+            clock.request();
+        }
         Ok(())
     }
 

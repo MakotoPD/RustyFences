@@ -2,6 +2,7 @@ use super::{system, view, window};
 use rustyfences::layout::{Bounds, Material};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -121,6 +122,9 @@ struct Bitmap {
     previous: HGDIOBJ,
     bits: *mut u32,
     size: SIZE,
+    presented: SIZE,
+    scene: Weak<view::Scene>,
+    label_mask: Option<Box<Bitmap>>,
 }
 
 thread_local! {
@@ -183,6 +187,9 @@ impl Bitmap {
                     cx: width,
                     cy: height,
                 },
+                presented: SIZE::default(),
+                scene: Weak::new(),
+                label_mask: None,
             })
         }
     }
@@ -199,7 +206,7 @@ impl Drop for Bitmap {
     }
 }
 
-pub fn paint(hwnd: HWND, area: Bounds, scene: &view::Scene) -> windows::core::Result<()> {
+pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core::Result<()> {
     if area.width == 0 || area.height == 0 {
         return Ok(());
     }
@@ -207,13 +214,84 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &view::Scene) -> windows::core::Re
         cx: area.width as i32,
         cy: area.height as i32,
     };
+    // A dock animation uses one expanded frame. Reveal it by changing the displayed crop
+    // instead of rerasterizing text, icons and every alpha pixel at each animation step.
+    let canvas = if scene.compact.is_none() {
+        scene.full.map_or(area, |full| Bounds {
+            width: full.width.max(area.width),
+            height: full.height.max(area.height),
+            ..area
+        })
+    } else {
+        area
+    };
     let handle = hwnd.0 as isize;
     let previous = BITMAPS.with_borrow_mut(|bitmaps| bitmaps.remove(&handle));
-    let bitmap = match previous {
-        Some(bitmap) if bitmap.size.cx == size.cx && bitmap.size.cy == size.cy => bitmap,
-        _ => Bitmap::new(size.cx, size.cy)?,
+    let mut bitmap = match previous {
+        Some(bitmap)
+            if bitmap.size.cx == canvas.width as i32 && bitmap.size.cy == canvas.height as i32 =>
+        {
+            bitmap
+        }
+        _ => Bitmap::new(canvas.width as i32, canvas.height as i32)?,
     };
-    view::paint_fence(bitmap.dc, area, scene);
+    let redraw = bitmap
+        .scene
+        .upgrade()
+        .is_none_or(|last| !Rc::ptr_eq(&last, scene));
+    if redraw {
+        if scene.backdrop && scene.compact.is_none() && bitmap.label_mask.is_none() {
+            bitmap.label_mask = Some(Box::new(Bitmap::new(
+                canvas.width as i32,
+                canvas.height as i32,
+            )?));
+        }
+        render(&bitmap, canvas, scene);
+        bitmap.scene = Rc::downgrade(scene);
+    }
+    let result = if redraw || bitmap.presented.cx != size.cx || bitmap.presented.cy != size.cy {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            BlendFlags: 0,
+        };
+        // SAFETY: UpdateLayeredWindow copies the live DIB buffer synchronously and the crop
+        // is no larger than the backing bitmap.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(bitmap.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    } else {
+        Ok(())
+    };
+    if result.is_ok() {
+        bitmap.presented = size;
+        BITMAPS.with_borrow_mut(|bitmaps| {
+            bitmaps.insert(handle, bitmap);
+        });
+    }
+    result
+}
+
+fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
+    let mask = bitmap
+        .label_mask
+        .as_deref()
+        .filter(|_| scene.backdrop && scene.compact.is_none());
+    if let Some(mask) = mask {
+        view::fill(mask.dc, area, [0; 3]);
+    }
+    let images = view::paint_fence(bitmap.dc, mask.map(|mask| mask.dc), area, scene);
     let wash = premultiplied(
         scene.style.color.unwrap_or_else(|| scene.look.surface()),
         if scene.glass {
@@ -230,59 +308,65 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &view::Scene) -> windows::core::Re
         .min(width / 2)
         .min(height / 2);
     // SAFETY: Flush GDI before borrowing its DIB pixels. The selected bitmap owns width*height
-    // contiguous u32 pixels, and UpdateLayeredWindow copies the live buffer synchronously.
-    let result = unsafe {
+    // contiguous u32 pixels.
+    unsafe {
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(bitmap.bits, width * height);
+        let label_mask = mask.map(|mask| std::slice::from_raw_parts(mask.bits, width * height));
         let title = scene.title_color();
         let ink = scene.title_ink();
-        let accent = premultiplied(scene.accent(), 255);
+        let label_ink = if scene.paths.is_empty() || scene.note.is_some() {
+            scene.look.muted()
+        } else {
+            scene.look.text()
+        };
         let alpha = ((u16::from(scene.title_opacity) * 255 + 50) / 100).max(1) as u8;
         let vertical = scene.vertical_title();
         let heading = system::px(view::HEADER, scene.dpi) as usize;
-        let rail = system::px(3, scene.dpi) as usize;
         for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
             let dy = radius.saturating_sub(y.min(height - 1 - y));
             let is_title = vertical || y < heading;
             for (x, pixel) in row.iter_mut().enumerate() {
                 let dx = radius.saturating_sub(x.min(width - 1 - x));
-                *pixel = if dx * dx + dy * dy > radius * radius {
-                    0
-                } else if is_title && !vertical && x < rail {
-                    accent
-                } else if is_title {
+                let mut value = if is_title {
                     title_pixel(title, ink, alpha, *pixel as u8)
                 } else if *pixel & 0x00ff_ffff == key {
                     wash
                 } else {
                     *pixel | 0xff00_0000
                 };
+                if let Some(mask) = label_mask
+                    && !is_title
+                {
+                    let coverage = mask[y * width + x] as u8;
+                    if coverage != 0 {
+                        value = over_ink(value, label_ink, coverage);
+                    }
+                }
+                *pixel = if dx == 0 || dy == 0 {
+                    value
+                } else {
+                    let coverage =
+                        (radius as f32 + 0.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0., 1.);
+                    u32::from_le_bytes(
+                        value
+                            .to_le_bytes()
+                            .map(|channel| (f32::from(channel) * coverage).round() as u8),
+                    )
+                };
             }
         }
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-            BlendFlags: 0,
-        };
-        UpdateLayeredWindow(
-            hwnd,
-            None,
-            None,
-            Some(&size),
-            Some(bitmap.dc),
-            Some(&POINT::default()),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-    };
-    if result.is_ok() {
-        BITMAPS.with_borrow_mut(|bitmaps| {
-            bitmaps.insert(handle, bitmap);
-        });
+        images.blend(pixels, width, height);
     }
-    result
+}
+
+fn over_ink(base: u32, [r, g, b]: [u8; 3], coverage: u8) -> u32 {
+    let alpha = u16::from(coverage);
+    let under = base.to_le_bytes();
+    let over = [b, g, r, 255];
+    u32::from_le_bytes(std::array::from_fn(|i| {
+        ((u16::from(under[i]) * (255 - alpha) + u16::from(over[i]) * alpha + 127) / 255) as u8
+    }))
 }
 
 fn premultiplied([r, g, b]: [u8; 3], alpha: u8) -> u32 {
@@ -325,6 +409,19 @@ mod tests {
         assert_eq!(
             title_pixel(color, ink, 255, 0).to_le_bytes(),
             [40, 70, 120, 255]
+        );
+    }
+
+    #[test]
+    fn glass_label_edges_blend_with_the_wash_without_green_key_pixels() {
+        let glass = premultiplied([32; 3], 90);
+        assert_eq!(
+            over_ink(glass, [240; 3], 124).to_le_bytes(),
+            [122, 122, 122, 170]
+        );
+        assert_eq!(
+            over_ink(glass, [240; 3], 255).to_le_bytes(),
+            [240, 240, 240, 255]
         );
     }
 }

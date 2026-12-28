@@ -1,6 +1,41 @@
 use crate::layout::Bounds;
 use serde::{Deserialize, Serialize};
 
+/// Slot between tab centres, adapted from PecoFence (Apache-2.0),
+/// crates/app/src/fence_window/tabs.rs, `merge_slot_for`.
+pub fn tab_slot(x: f32, rects: &[(f32, f32)]) -> usize {
+    for (i, (tx, tw)) in rects.iter().enumerate() {
+        if x < tx + tw / 2.0 {
+            return i;
+        }
+    }
+    rects.len()
+}
+
+/// PecoFence's proportional tab widths, with start and spacing supplied by the
+/// RustyFences strip. The rendering and drag hit test share these rectangles.
+pub fn tab_rects(natural: &[f32], start: f32, gap: f32, available: f32) -> Vec<(f32, f32)> {
+    let available = available.max(0.0);
+    let gap_w = gap.min(available / natural.len().max(1) as f32 * 0.2);
+    let gaps = gap_w * natural.len().saturating_sub(1) as f32;
+    let total: f32 = natural.iter().sum::<f32>() + gaps;
+    let factor = if total > available {
+        ((available - gaps) / (total - gaps).max(0.001)).max(0.0)
+    } else {
+        1.0
+    };
+    let mut x = start;
+    natural
+        .iter()
+        .map(|n| {
+            let w = (n * factor).max(0.0);
+            let r = (x, w);
+            x += w + gap_w;
+            r
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {

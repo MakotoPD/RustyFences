@@ -1,71 +1,69 @@
-use super::system::{color, wide};
-use rustyfences::layout::{Bounds, Icon};
+//! Adapted from PecoFence (Apache-2.0), crates/platform/src/shell.rs and
+//! crates/app/src/icons.rs. RustyFences composites original icons and thumbnails
+//! into its layered windows with premultiplied alpha.
+
+use super::system::wide;
+use rustyfences::layout::Bounds;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Read;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Gdi::*;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use windows::Win32::Foundation::{GENERIC_READ, SIZE};
+use windows::Win32::Graphics::{Gdi::*, Imaging::*};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGetFileInfoW};
-use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
-use windows::core::PCWSTR;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::core::{Interface, PCWSTR};
 
-struct FileIcon(isize);
+pub(super) struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
 
-impl Drop for FileIcon {
-    fn drop(&mut self) {
-        // SAFETY: SHGetFileInfoW transfers ownership of this HICON, which we release once.
-        unsafe {
-            let _ = DestroyIcon(HICON(self.0 as *mut _));
-        }
-    }
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: PathBuf,
+    size: u32,
+    picture: bool,
 }
 
 struct Cache {
-    pending: Sender<PathBuf>,
-    completed: Receiver<(PathBuf, Option<FileIcon>)>,
-    icons: HashMap<PathBuf, Option<FileIcon>>,
+    jobs: async_channel::Sender<Key>,
+    results: Receiver<(Key, Option<Image>)>,
+    entries: HashMap<Key, Option<Rc<Image>>>,
 }
 
 impl Cache {
     fn new() -> Self {
-        let (pending, work) = mpsc::channel::<PathBuf>();
-        let (done, completed) = mpsc::channel();
-        std::thread::spawn(move || {
-            // SAFETY: This worker owns its COM apartment, with no UI thread dependencies.
-            if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
-                return;
-            }
-            for path in work {
-                let name = wide(&path);
-                let mut info = SHFILEINFOW::default();
-                // SAFETY: The path is null-terminated, and info is writable for the supplied size.
-                let icon = unsafe {
-                    SHGetFileInfoW(
-                        PCWSTR(name.as_ptr()),
-                        FILE_FLAGS_AND_ATTRIBUTES(0),
-                        Some(&mut info),
-                        size_of::<SHFILEINFOW>() as u32,
-                        SHGFI_ICON,
-                    )
-                };
-                let icon = (icon != 0 && !info.hIcon.is_invalid())
-                    .then(|| FileIcon(info.hIcon.0 as isize));
-                if done.send((path, icon)).is_err() {
-                    break;
+        let (jobs, work) = async_channel::unbounded::<Key>();
+        let (complete, results) = mpsc::channel();
+        for _ in 0..2 {
+            let (work, complete) = (work.clone(), complete.clone());
+            std::thread::spawn(move || {
+                // SAFETY: Each worker initializes and releases its own COM apartment.
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
-            }
-            // SAFETY: Balance the successful COM initialization on this worker.
-            unsafe {
-                CoUninitialize();
-            }
-        });
+                while let Ok(key) = work.recv_blocking() {
+                    let image = shell_image(&key.path, key.size, !key.picture).ok();
+                    if complete.send((key, image)).is_err() {
+                        break;
+                    }
+                }
+                // SAFETY: Balance the successful initialization above.
+                unsafe { CoUninitialize() };
+            });
+        }
         Self {
-            pending,
-            completed,
-            icons: HashMap::new(),
+            jobs,
+            results,
+            entries: HashMap::new(),
         }
     }
 }
@@ -76,143 +74,492 @@ thread_local! {
 
 pub fn collect() -> bool {
     CACHE.with_borrow_mut(|cache| {
-        let Some(cache) = cache else { return false };
+        let Some(cache) = cache else {
+            return false;
+        };
         let mut changed = false;
-        for (path, icon) in cache.completed.try_iter() {
-            if let Some(entry) = cache.icons.get_mut(&path) {
-                changed |= icon.is_some();
-                *entry = icon;
+        for (key, result) in cache.results.try_iter() {
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                changed |= result.is_some();
+                *entry = result.map(Rc::new);
             }
         }
         changed
     })
 }
 
-pub fn draw_file(dc: HDC, area: Bounds, path: &Path, ink: [u8; 3]) {
-    let drawn = CACHE.with_borrow_mut(|cache| {
+pub fn preload(path: &Path, size: u32, picture: bool) {
+    let _ = image(path, size, picture);
+}
+
+fn image(path: &Path, size: u32, picture: bool) -> Option<Rc<Image>> {
+    if size == 0 {
+        return None;
+    }
+    CACHE.with_borrow_mut(|cache| {
         let cache = cache.get_or_insert_with(Cache::new);
-        if cache.icons.len() >= 2048 && !cache.icons.contains_key(path) {
-            cache.icons.clear();
-        }
-        let entry = cache.icons.entry(path.to_owned()).or_insert_with(|| {
-            let _ = cache.pending.send(path.to_owned());
-            None
-        });
-        let Some(icon) = entry.as_ref() else {
-            return false;
+        let key = Key {
+            path: path.to_owned(),
+            size,
+            picture,
         };
-        // SAFETY: The HICON is retained by the cache for the call, and dc is the active paint DC.
-        unsafe {
-            DrawIconEx(
-                dc,
-                area.x,
-                area.y,
-                HICON(icon.0 as *mut _),
-                area.width as i32,
-                area.height as i32,
-                0,
-                None,
-                DI_NORMAL,
-            )
-            .is_ok()
+        if cache.entries.len() >= 2048 && !cache.entries.contains_key(&key) {
+            cache.entries.clear();
         }
-    });
-    if !drawn {
-        draw_symbol(
-            dc,
-            area,
-            ink,
-            &[
-                &[(5, 2), (14, 2), (19, 7), (19, 22), (5, 22), (5, 2)],
-                &[(14, 2), (14, 7), (19, 7)],
-            ],
+        cache
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let _ = cache.jobs.try_send(key);
+                None
+            })
+            .clone()
+    })
+}
+
+pub fn thumbnail(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        [
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "heif", "avif", "tif", "tiff",
+            "svg", "pdf",
+        ]
+        .iter()
+        .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
+fn shell_image(path: &Path, size: u32, icon_only: bool) -> windows::core::Result<Image> {
+    let name = wide(path);
+    // SAFETY: The worker has COM initialized. The shell copies or uses the live, terminated
+    // path during the call, and the bitmap and icon handles below are released after conversion.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("exe"))
+            && let Some(image) = icon_file_image(&factory, path, 0, size)
+        {
+            return Ok(image);
+        }
+        if let Some((source, index)) = shortcut_icon(path, &name)
+            && let Some(image) = icon_file_image(&factory, &source, index, size)
+        {
+            return Ok(image);
+        }
+        let data = SIZE {
+            cx: size as i32,
+            cy: size as i32,
+        };
+        use std::os::windows::fs::MetadataExt;
+        const NOT_HERE: u32 = 0x0044_1000;
+        let is_local = std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.file_attributes() & NOT_HERE == 0);
+        let item = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(name.as_ptr()),
+            None,
         );
+        let convert = |bitmap: HBITMAP| {
+            let result = factory
+                .CreateBitmapFromHBITMAP(
+                    bitmap,
+                    HPALETTE::default(),
+                    WICBitmapUsePremultipliedAlpha,
+                )
+                .and_then(|bitmap| wic_to_bgra(&factory, bitmap.cast()?, size));
+            let _ = DeleteObject(bitmap.into());
+            result
+        };
+        if !icon_only && is_local {
+            if let Ok(item) = &item
+                && let Ok(bitmap) = item.GetImage(data, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)
+                && let Ok(thumb) = convert(bitmap)
+            {
+                return Ok(thumb);
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            {
+                if let Some(thumb) = super::pdf_thumbnail::read(path, size.min(256)) {
+                    return Ok(thumb);
+                }
+            } else if let Ok(decoder) = factory.CreateDecoderFromFilename(
+                PCWSTR(name.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            ) && let Ok(frame) = decoder.GetFrame(0)
+                && let Ok(image) = frame
+                    .cast()
+                    .and_then(|source| wic_to_bgra(&factory, source, size))
+            {
+                return Ok(image);
+            }
+        }
+        if let Ok(item) = item
+            && let Ok(bitmap) = item.GetImage(data, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY)
+            && let Ok(icon) = convert(bitmap)
+        {
+            return Ok(icon);
+        }
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON,
+        );
+        if ok == 0 || info.hIcon.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        icon_to_image(&factory, info.hIcon, size)
     }
 }
 
-pub fn draw_preset(dc: HDC, area: Bounds, icon: Icon, ink: [u8; 3]) {
-    let strokes: &[&[(i32, i32)]] = match icon {
-        Icon::Grid => &[
-            &[(3, 3), (10, 3), (10, 10), (3, 10), (3, 3)],
-            &[(14, 3), (21, 3), (21, 10), (14, 10), (14, 3)],
-            &[(3, 14), (10, 14), (10, 21), (3, 21), (3, 14)],
-            &[(14, 14), (21, 14), (21, 21), (14, 21), (14, 14)],
-        ],
-        Icon::Folder => &[&[(3, 5), (9, 5), (12, 8), (21, 8), (21, 19), (3, 19), (3, 5)]],
-        Icon::Star => &[&[
-            (12, 2),
-            (15, 9),
-            (22, 10),
-            (17, 15),
-            (18, 22),
-            (12, 18),
-            (6, 22),
-            (7, 15),
-            (2, 10),
-            (9, 9),
-            (12, 2),
-        ]],
-        Icon::Work => &[
-            &[(3, 8), (21, 8), (21, 20), (3, 20), (3, 8)],
-            &[(8, 8), (8, 4), (16, 4), (16, 8)],
-            &[(3, 13), (21, 13)],
-            &[(12, 13), (12, 15)],
-        ],
-        Icon::Archive => &[
-            &[(3, 4), (21, 4), (21, 9), (3, 9), (3, 4)],
-            &[(5, 9), (5, 20), (19, 20), (19, 9)],
-            &[(10, 13), (14, 13)],
-        ],
-        Icon::Music => &[
-            &[(9, 18), (9, 5), (20, 3), (20, 16)],
-            &[(9, 8), (20, 6)],
-            &[
-                (9, 17),
-                (7, 16),
-                (4, 17),
-                (3, 20),
-                (6, 21),
-                (9, 19),
-                (9, 17),
-            ],
-            &[
-                (20, 15),
-                (18, 14),
-                (15, 15),
-                (14, 18),
-                (17, 19),
-                (20, 17),
-                (20, 15),
-            ],
-        ],
-    };
-    draw_symbol(dc, area, ink, strokes);
-}
-
-pub fn draw_grip(dc: HDC, area: Bounds, ink: [u8; 3]) {
-    draw_symbol(dc, area, ink, &[&[(5, 20), (20, 5)], &[(13, 20), (20, 13)]]);
-}
-
-pub fn draw_symbol(dc: HDC, area: Bounds, ink: [u8; 3], strokes: &[&[(i32, i32)]]) {
-    // SAFETY: The temporary pen is selected only during painting and is restored and released
-    // before leaving. Polyline copies the points from its length-bounded slice.
+// PecoFence reads an Internet shortcut's IconFile before asking the shell, so Steam
+// shortcuts still show their original icon when Windows has no larger copy cached.
+fn shortcut_icon(path: &Path, name: &[u16]) -> Option<(PathBuf, i32)> {
+    let ext = path.extension()?;
+    if ext.eq_ignore_ascii_case("url") {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(32_768)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            String::from_utf16_lossy(
+                &bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let mut icon = None;
+        let mut index = 0;
+        for line in text.lines() {
+            let Some((key, value)) = line.trim().split_once('=') else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("IconFile") && !value.trim().is_empty() {
+                icon = Some(PathBuf::from(value.trim()));
+            } else if key.eq_ignore_ascii_case("IconIndex") {
+                index = value.trim().parse().unwrap_or_default();
+            }
+        }
+        return icon.map(|icon| (icon, index));
+    }
+    if !ext.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    // SAFETY: The worker owns this COM apartment. Load reads the file without resolving or
+    // launching the shortcut. The wide destination buffer is writable during GetIconLocation.
     unsafe {
-        let pen = CreatePen(PS_SOLID, (area.width / 12).max(1) as i32, color(ink));
-        if pen.is_invalid() {
-            return;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(name.as_ptr()), STGM_READ).ok()?;
+        let mut icon = [0; 1024];
+        let mut index = 0;
+        link.GetIconLocation(&mut icon, &mut index).ok()?;
+        let end = icon.iter().position(|&unit| unit == 0)?;
+        (end > 0).then(|| {
+            (
+                PathBuf::from(std::ffi::OsString::from_wide(&icon[..end])),
+                index,
+            )
+        })
+    }
+}
+
+fn icon_file_image(
+    factory: &IWICImagingFactory,
+    file: &Path,
+    index: i32,
+    size: u32,
+) -> Option<Image> {
+    let src = wide(file);
+    // SAFETY: Both strings are null-terminated during the calls. The shell's owned HICON
+    // is passed to the WIC conversion, which releases it.
+    unsafe {
+        let mut expanded = [0; 2048];
+        let len = ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut expanded));
+        let name = if len != 0 && len as usize <= expanded.len() {
+            &expanded[..]
+        } else {
+            &src
+        };
+        let mut icon = HICON::default();
+        let result = SHDefExtractIconW(
+            PCWSTR(name.as_ptr()),
+            index,
+            0,
+            Some(&mut icon),
+            None,
+            size.clamp(16, 256),
+        );
+        if result.is_err() || icon.is_invalid() {
+            return None;
         }
-        let previous = SelectObject(dc, pen.into());
-        for stroke in strokes {
-            let points: Vec<_> = stroke
+        icon_to_image(factory, icon, size).ok()
+    }
+}
+
+fn icon_to_image(
+    factory: &IWICImagingFactory,
+    icon: HICON,
+    size: u32,
+) -> windows::core::Result<Image> {
+    // SAFETY: The caller transfers the shell's owned HICON. WIC completes the copy before we free it.
+    unsafe {
+        let result = factory
+            .CreateBitmapFromHICON(icon)
+            .and_then(|bitmap| wic_to_bgra(factory, bitmap.cast()?, size));
+        let _ = DestroyIcon(icon);
+        result
+    }
+}
+
+pub(super) fn wic_to_bgra(
+    factory: &IWICImagingFactory,
+    mut source: IWICBitmapSource,
+    max: u32,
+) -> windows::core::Result<Image> {
+    // SAFETY: WIC interfaces are live in this apartment. CopyPixels receives a tightly packed
+    // buffer sized to the dimensions and stride of the converted image.
+    unsafe {
+        let (mut width, mut height) = (0, 0);
+        source.GetSize(&mut width, &mut height)?;
+        let edge = width.max(height).max(1);
+        if edge > max {
+            width = (width * max / edge).max(1);
+            height = (height * max / edge).max(1);
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+            source = scaler.cast()?;
+        }
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )?;
+        let stride = width * 4;
+        let mut bgra = vec![0; (stride * height) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
+        premultiply_if_straight(&mut bgra);
+        Ok(Image {
+            width,
+            height,
+            bgra,
+        })
+    }
+}
+
+// PecoFence: shell icon bitmaps occasionally contain straight alpha even when WIC was
+// told to interpret them as premultiplied.
+fn premultiply_if_straight(bgra: &mut [u8]) {
+    let straight = bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0].max(p[1]).max(p[2]) > p[3]);
+    if straight {
+        for p in bgra.as_chunks_mut::<4>().0 {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Layer(Vec<(i32, i32, Rc<Image>)>);
+
+impl Layer {
+    pub fn add(&mut self, area: Bounds, path: &Path, picture: bool) {
+        if let Some(image) = image(path, area.width.min(area.height), picture) {
+            let x = area.x + (area.width - image.width) as i32 / 2;
+            let y = area.y + (area.height - image.height) as i32 / 2;
+            self.0.push((x, y, image));
+        }
+    }
+
+    pub fn blend(self, canvas: &mut [u32], width: usize, height: usize) {
+        for (x, y, image) in self.0 {
+            for iy in 0..image.height as i32 {
+                let dy = y + iy;
+                if dy < 0 || dy as usize >= height {
+                    continue;
+                }
+                for ix in 0..image.width as i32 {
+                    let dx = x + ix;
+                    if dx < 0 || dx as usize >= width {
+                        continue;
+                    }
+                    let source = ((iy as usize * image.width as usize) + ix as usize) * 4;
+                    let target = &mut canvas[dy as usize * width + dx as usize];
+                    let pixel = &image.bgra[source..source + 4];
+                    let old = target.to_le_bytes();
+                    let keep = 255 - u16::from(pixel[3]);
+                    *target = u32::from_le_bytes(std::array::from_fn(|i| {
+                        pixel[i].saturating_add(((u16::from(old[i]) * keep + 127) / 255) as u8)
+                    }));
+                }
+            }
+        }
+    }
+
+    pub fn paint(self, target: HDC) {
+        for (x, y, image) in self.0 {
+            // SAFETY: The temporary DIB has exactly the size of the image, and its pixels and
+            // DC remain live until AlphaBlend completes. All selected objects are restored.
+            unsafe {
+                let dc = CreateCompatibleDC(Some(target));
+                if dc.is_invalid() {
+                    continue;
+                }
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: image.width as i32,
+                        biHeight: -(image.height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                if let Ok(bitmap) =
+                    CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                {
+                    if !bits.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            image.bgra.as_ptr(),
+                            bits.cast(),
+                            image.bgra.len(),
+                        );
+                        let old = SelectObject(dc, bitmap.into());
+                        let (w, h) = (image.width as i32, image.height as i32);
+                        let _ = AlphaBlend(
+                            target,
+                            x,
+                            y,
+                            w,
+                            h,
+                            dc,
+                            0,
+                            0,
+                            w,
+                            h,
+                            BLENDFUNCTION {
+                                BlendOp: AC_SRC_OVER as u8,
+                                SourceConstantAlpha: 255,
+                                AlphaFormat: AC_SRC_ALPHA as u8,
+                                BlendFlags: 0,
+                            },
+                        );
+                        SelectObject(dc, old);
+                    }
+                    let _ = DeleteObject(bitmap.into());
+                }
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_returns_an_original_icon_with_transparent_pixels() {
+        let result = std::thread::spawn(|| {
+            // SAFETY: No COM objects exist yet on this fresh thread. Balance its initialization
+            // after the shell image and WIC interface have been returned and released.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            }
+            let icon = shell_image(
+                Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/rustyfences.ico"
+                )),
+                38,
+                true,
+            );
+            // SAFETY: Balance the successful call above.
+            unsafe {
+                CoUninitialize();
+            }
+            icon
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(result.width <= 38 && result.height <= 38);
+        assert!(
+            result
+                .bgra
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .map(|&(x, y)| POINT {
-                    x: area.x + x * area.width as i32 / 24,
-                    y: area.y + y * area.height as i32 / 24,
-                })
-                .collect();
-            let _ = Polyline(dc, &points);
-        }
-        SelectObject(dc, previous);
-        let _ = DeleteObject(pen.into());
+                .any(|pixel| pixel[3] == 0)
+        );
+        assert!(
+            result
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0 && pixel[2] > pixel[0])
+        );
+    }
+
+    #[test]
+    fn image_thumbnail_contains_the_pixels_of_the_file() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/rustyfences.png"
+        ));
+        assert!(thumbnail(path));
+        let result = std::thread::spawn(|| {
+            // SAFETY: This fresh worker owns and balances its COM apartment.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            }
+            let image = shell_image(path, 48, false);
+            // SAFETY: The WIC interfaces are released and this balances COM initialization.
+            unsafe {
+                CoUninitialize();
+            }
+            image
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!((result.width, result.height), (48, 48));
+        assert!(
+            result
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 240
+                    && pixel[2] > 180
+                    && pixel[0] < 48
+                    && pixel[2] > pixel[1])
+        );
     }
 }

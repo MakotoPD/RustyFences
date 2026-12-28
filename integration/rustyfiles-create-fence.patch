@@ -1,8 +1,8 @@
 diff --git a/crates/rf-app/src/addon_look.rs b/crates/rf-app/src/addon_look.rs
-index 83351a3..0ea3cb5 100644
+index 83351a3..c46caaf 100644
 --- a/crates/rf-app/src/addon_look.rs
 +++ b/crates/rf-app/src/addon_look.rs
-@@ -65,6 +65,13 @@ pub fn describe(s: &crate::settings::Settings, p: &crate::theme::Palette, font:
+@@ -65,7 +65,15 @@ pub fn describe(s: &crate::settings::Settings, p: &crate::theme::Palette, font:
          "accent": hex(p.accent),
          "font": font,
          "text_percent": s.text_percent,
@@ -14,8 +14,10 @@ index 83351a3..0ea3cb5 100644
 +            rf_settings::AnimPref::Off => Some(false),
 +        },
          "material": material_name(material),
++        "menu_material": s.menu_material,
          "glass": glass,
          "colors": {
+             "window": hex(p.window_bg),
 diff --git a/crates/rf-app/src/shell/desktop/input.rs b/crates/rf-app/src/shell/desktop/input.rs
 index 9609f6b..5f55c24 100644
 --- a/crates/rf-app/src/shell/desktop/input.rs

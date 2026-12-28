@@ -23,6 +23,8 @@ pub struct Zone {
     pub title: String,
     pub bounds: Bounds,
     pub content: ZoneContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_icon: Option<PathBuf>,
     #[serde(default)]
     pub style: Style,
     #[serde(default)]
@@ -48,9 +50,21 @@ pub enum ZoneContent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stack {
-    /// The first zone owns this window's placement. Each tab keeps its own content and style.
+    /// Old layouts use their first tab as the window owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub tabs: Vec<String>,
     pub active: String,
+}
+
+impl Stack {
+    pub fn owner(&self) -> &str {
+        self.owner.as_deref().unwrap_or(&self.tabs[0])
+    }
+
+    fn keep_owner(&mut self, owner: String) {
+        self.owner = (self.tabs[0] != owner).then_some(owner);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -60,6 +74,8 @@ pub struct Style {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "ItemView::is_grid")]
     pub item_view: ItemView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_names: Option<bool>,
     #[serde(rename = "material", skip_serializing)]
     pub legacy_material: Material,
 }
@@ -99,6 +115,8 @@ pub struct Appearance {
     pub compact_items: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animations: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_file_names: bool,
 }
 
 impl Default for Appearance {
@@ -114,6 +132,7 @@ impl Default for Appearance {
             compact_menus: None,
             compact_items: None,
             animations: None,
+            hide_file_names: false,
         }
     }
 }
@@ -238,6 +257,10 @@ impl Layout {
     }
 
     pub fn merge(&mut self, source: &str, target: &str) {
+        self.merge_at(source, target, usize::MAX);
+    }
+
+    pub fn merge_at(&mut self, source: &str, target: &str, slot: usize) {
         if source == target
             || self.zone(source).is_none()
             || self.zone(target).is_none()
@@ -249,9 +272,34 @@ impl Layout {
         }
         let source = self.take_stack(source);
         let mut target = self.take_stack(target);
+        let owner = target.owner().to_owned();
         target.active = source.active;
-        target.tabs.extend(source.tabs);
+        let slot = slot.min(target.tabs.len());
+        target.tabs.splice(slot..slot, source.tabs);
+        target.keep_owner(owner);
         self.stacks.push(target);
+    }
+
+    pub fn reorder_tab(&mut self, id: &str, slot: usize) {
+        let Some(stack) = self
+            .stacks
+            .iter_mut()
+            .find(|stack| stack.tabs.iter().any(|tab| tab == id))
+        else {
+            return;
+        };
+        let index = stack
+            .tabs
+            .iter()
+            .position(|tab| tab == id)
+            .expect("tab in stack");
+        let owner = stack.owner().to_owned();
+        let tab = stack.tabs.remove(index);
+        let slot = slot
+            .saturating_sub(usize::from(index < slot))
+            .min(stack.tabs.len());
+        stack.tabs.insert(slot, tab);
+        stack.keep_owner(owner);
     }
 
     pub fn detach(&mut self, id: &str) {
@@ -263,13 +311,14 @@ impl Layout {
             return;
         };
         let mut stack = self.stacks.remove(index);
-        let owner = self.zone(&stack.tabs[0]).expect("validated stack");
+        let owner = self.zone(stack.owner()).expect("validated stack");
         let (bounds, dock) = (owner.bounds, owner.dock);
-        let was_owner = stack.tabs[0] == id;
+        let was_owner = stack.owner() == id;
         stack.tabs.retain(|tab| tab != id);
         if was_owner && let Some(next) = self.zone_mut(&stack.tabs[0]) {
             next.bounds = bounds;
             next.dock = dock;
+            stack.owner = None;
         }
         if let Some(zone) = self.zone_mut(id) {
             zone.bounds.x = bounds.x.saturating_add(32);
@@ -295,6 +344,7 @@ impl Layout {
             .position(|stack| stack.tabs.iter().any(|tab| tab == id))
             .map(|index| self.stacks.remove(index))
             .unwrap_or_else(|| Stack {
+                owner: None,
                 tabs: vec![id.to_owned()],
                 active: id.to_owned(),
             })
@@ -334,6 +384,13 @@ impl Layout {
             if stack.tabs.len() < 2 || !stack.tabs.contains(&stack.active) {
                 return Err("a tab stack must have at least two tabs and an active member".into());
             }
+            if stack
+                .owner
+                .as_ref()
+                .is_some_and(|owner| !stack.tabs.contains(owner))
+            {
+                return Err("a tab stack's window owner must be one of its members".into());
+            }
             for tab in &stack.tabs {
                 if !ids.contains(tab.as_str()) || !stacked.insert(tab.as_str()) {
                     return Err(format!("invalid or repeated tab: {tab}"));
@@ -367,6 +424,22 @@ mod tests {
 
     fn sample() -> Layout {
         serde_json::from_str(include_str!("../examples/layout.json")).expect("valid example JSON")
+    }
+
+    #[test]
+    fn dropping_before_the_first_tab_does_not_move_the_window() {
+        let mut layout = sample();
+        let from = layout.zones[0].id.clone();
+        let into = layout.zones[1].id.clone();
+        let original = layout.zones[1].bounds;
+        layout.merge_at(&from, &into, 0);
+        let stack = layout.stack(&into).unwrap();
+        assert_eq!(stack.tabs.first(), Some(&from));
+        assert_eq!(stack.owner(), into);
+        layout.reorder_tab(&into, 0);
+        layout.validate().unwrap();
+        assert_eq!(layout.zone(&into).unwrap().bounds, original);
+        assert_eq!(layout.stack(&into).unwrap().owner(), into);
     }
 
     #[test]

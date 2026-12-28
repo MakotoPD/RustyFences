@@ -14,8 +14,9 @@ try {
     $directory = New-Item -ItemType Directory -Path dist -Force
     $zip = Join-Path $directory.FullName "rustyfences-$version-x64.zip"
     $exe = Join-Path $PSScriptRoot 'target\x86_64-pc-windows-msvc\release\rustyfences.exe'
-    $glassLicense = Join-Path $PSScriptRoot 'integration\RustyFiles-LICENSE.txt'
-    Compress-Archive -LiteralPath $exe,$glassLicense -DestinationPath $zip -Force
+    $notices = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'integration') -File -Filter '*.txt' |
+        ForEach-Object FullName
+    Compress-Archive -LiteralPath (@($exe) + @($notices)) -DestinationPath $zip -Force
     [pscustomobject]@{
         path = $zip
         sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
