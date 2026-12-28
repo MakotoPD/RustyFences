@@ -345,6 +345,60 @@ pub fn references<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> 
     paths.filter(|path| seen.insert(*path)).cloned().collect()
 }
 
+pub struct SuggestedGroup {
+    pub title: &'static str,
+    pub items: Vec<PathBuf>,
+}
+
+pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<SuggestedGroup> {
+    let mut groups = [
+        "Shortcuts and apps",
+        "Folders",
+        "Files and documents",
+        "Images and media",
+        "Archives",
+        "Other files",
+    ]
+    .map(|title| SuggestedGroup {
+        title,
+        items: Vec::new(),
+    });
+    for entry in entries {
+        let name = entry.path.file_name().unwrap_or_default();
+        if name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db") {
+            continue;
+        }
+        let extension = entry
+            .path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let category = if entry.folder {
+            1
+        } else {
+            match extension.as_str() {
+                "lnk" | "url" | "exe" | "appref-ms" => 0,
+                "txt" | "md" | "doc" | "docx" | "odt" | "pdf" | "xls" | "xlsx" | "ods" | "ppt"
+                | "pptx" | "odp" | "csv" | "rtf" | "epub" => 2,
+                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" | "bmp" | "tiff"
+                | "mp3" | "mp4" | "mkv" | "wav" | "flac" | "m4a" | "mov" | "avi" | "webm" => 3,
+                "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => 4,
+                _ => 5,
+            }
+        };
+        groups[category].items.push(entry.path);
+    }
+    groups
+        .into_iter()
+        .filter(|group| !group.items.is_empty())
+        .map(|mut group| {
+            group.items.sort_unstable();
+            group
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

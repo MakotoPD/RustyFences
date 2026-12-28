@@ -1,10 +1,12 @@
 use super::{
     icons,
     selection::Selection,
-    system::{Look, bounds, color, px, rect, wide},
+    system::{FileDetails, Look, bounds, color, px, rect, wide},
 };
 use rustyfences::layout::{Alignment, Bounds, Icon, ItemView, Style};
-use rustyfences::placement::{Edge, ItemGrid, Scrollbar, tab_rects, tab_slot};
+use rustyfences::placement::{
+    Edge, ItemGrid, ItemSection, Scrollbar, SectionedGrid, tab_rects, tab_slot,
+};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -58,7 +60,8 @@ pub struct Scene {
     pub portal: Option<Portal>,
     pub widget: Option<Widget>,
     pub query: String,
-    pub details: Vec<String>,
+    pub details: Vec<FileDetails>,
+    pub sections: Vec<ItemSection>,
     pub locked: bool,
     pub fence_selected: bool,
     pub note: Option<String>,
@@ -261,6 +264,29 @@ impl Scene {
         px(height, self.dpi).max(self.look.text_px(14, self.dpi) + px(4, self.dpi))
     }
 
+    fn details_columns(&self, width: u32) -> [u32; 3] {
+        let p = |value| px(value, self.dpi);
+        if self.style.item_view != ItemView::Details || width <= p(145) {
+            return [0; 3];
+        }
+        let widths = self
+            .style
+            .detail_columns()
+            .map(|value| p(u32::from(value.min(220))));
+        let desired = widths.iter().sum::<u32>();
+        let limit = self
+            .style
+            .details_width
+            .map_or(width / 2, |percent| {
+                width.saturating_mul(u32::from(percent.clamp(20, 72))) / 100
+            })
+            .min(width.saturating_sub(p(114)));
+        if desired > limit {
+            return widths.map(|value| (value * limit / desired).max(u32::from(value > 0)));
+        }
+        widths
+    }
+
     fn grid_pitch(&self, icon: u32) -> u32 {
         if let Some(gap) = self.style.icon_gap {
             return px(icon + u32::from(gap.clamp(8, 72)), self.dpi);
@@ -302,6 +328,15 @@ impl Scene {
             ItemView::List | ItemView::Details => {
                 ItemGrid::new(width, p(8), u32::MAX, self.row_height())
             }
+        }
+    }
+
+    fn sectioned(&self, width: u32) -> SectionedGrid<'_> {
+        SectionedGrid {
+            grid: self.item_grid(width),
+            count: self.paths.len(),
+            sections: &self.sections,
+            header: self.row_height(),
         }
     }
 
@@ -392,10 +427,7 @@ impl Scene {
         if matches!(self.widget, Some(Widget::Note(_))) {
             return Hit::Note(((y - self.item_top()) / self.row_height()) as usize);
         }
-        let grid = self.item_grid(b.width);
-        if let Some(index) = grid.at(x, y, self.item_top())
-            && index < self.paths.len()
-        {
+        if let Some(index) = self.sectioned(b.width).at(x, y, self.item_top()) {
             return Hit::Item(index);
         }
         Hit::Body
@@ -418,7 +450,7 @@ impl Scene {
                 .saturating_mul(self.row_height()),
             Some(Widget::Clock { .. }) => 0,
             None if self.note.is_some() => 0,
-            None => self.item_grid(width).content_height(self.paths.len()),
+            None => self.sectioned(width).content_height(),
         }
     }
 
@@ -450,16 +482,49 @@ impl Scene {
     }
 
     pub(super) fn item_scroll_delta(&self, bounds: Bounds, index: usize) -> f32 {
-        let grid = self.item_grid(bounds.width);
-        let top = (index / grid.columns as usize) as i32 * grid.height as i32;
-        let bottom = top + grid.height as i32;
+        let Some(cell) = self.sectioned(bounds.width).cell(index, 0) else {
+            return 0.;
+        };
         let offset = self.scroll_offset(bounds) as i32;
         let page = self.viewport(bounds).height as i32;
-        if top < offset {
-            (top - offset) as f32
+        if cell.y < offset {
+            (cell.y - offset) as f32
         } else {
-            (bottom - offset - page).max(0) as f32
+            (cell.bottom() - offset - page).max(0) as f32
         }
+    }
+
+    pub(super) fn adjacent_row(&self, width: u32, current: usize, down: bool) -> usize {
+        let layout = self.sectioned(width);
+        let Some(start) = layout.cell(current, 0) else {
+            return current;
+        };
+        let mut next = None;
+        let mut row = None;
+        for step in 1..self.paths.len() {
+            let Some(index) = (if down {
+                current.checked_add(step).filter(|&i| i < self.paths.len())
+            } else {
+                current.checked_sub(step)
+            }) else {
+                break;
+            };
+            let Some(cell) = layout.cell(index, 0) else {
+                break;
+            };
+            if cell.y == start.y {
+                continue;
+            }
+            if row.is_some_and(|y| y != cell.y) {
+                break;
+            }
+            row = Some(cell.y);
+            let distance = start.x.abs_diff(cell.x);
+            if next.is_none_or(|(best, _)| distance < best) {
+                next = Some((distance, index));
+            }
+        }
+        next.map_or(current, |(_, index)| index)
     }
 
     pub(super) fn keyboard_menu_point(&self, bounds: Bounds) -> (i32, i32) {
@@ -474,12 +539,13 @@ impl Scene {
                     .position(|path| selection.files.contains(path))
             });
         let viewport = self.viewport(bounds);
-        if let Some(index) = index {
-            let grid = self.item_grid(bounds.width);
-            let area = grid.cell(index, viewport.y - self.scroll_offset(bounds) as i32);
-            if area.bottom() > viewport.y && area.y < viewport.bottom() {
-                return (area.x + px(5, self.dpi) as i32, area.y.max(viewport.y) + 1);
-            }
+        if let Some(area) = index.and_then(|index| {
+            self.sectioned(bounds.width)
+                .cell(index, viewport.y - self.scroll_offset(bounds) as i32)
+        }) && area.bottom() > viewport.y
+            && area.y < viewport.bottom()
+        {
+            return (area.x + px(5, self.dpi) as i32, area.y.max(viewport.y) + 1);
         }
         (px(15, self.dpi) as i32, px(12, self.dpi) as i32)
     }
@@ -489,24 +555,12 @@ impl Scene {
         bounds: Bounds,
         band: Bounds,
     ) -> impl Iterator<Item = PathBuf> + '_ {
-        let grid = self.item_grid(bounds.width);
         let viewport = self.viewport(bounds);
-        let offset = self.scroll_offset(bounds);
-        let start = (offset / grid.height) as usize * grid.columns as usize;
-        let top = viewport.y - (offset % grid.height) as i32;
-        self.paths
-            .iter()
-            .skip(start)
-            .enumerate()
-            .map(move |(i, path)| (grid.cell(i, top), path))
-            .take_while(move |(cell, _)| cell.y < viewport.bottom())
-            .filter(move |(cell, _)| {
-                cell.x < band.right()
-                    && cell.right() > band.x
-                    && cell.y < band.bottom()
-                    && cell.bottom() > band.y
-            })
-            .map(|(_, path)| path.clone())
+        let top = viewport.y - self.scroll_offset(bounds) as i32;
+        self.sectioned(bounds.width)
+            .visible(viewport, top)
+            .filter(move |(_, cell)| cell.overlaps(band, 0))
+            .map(|(index, _)| self.paths[index].clone())
     }
 
     pub fn wheel_distance(&self, bounds: Bounds, delta: i16) -> f32 {
@@ -547,7 +601,7 @@ impl Scene {
                 text.lines().count().max(1) as u32 * self.row_height()
             }
             Some(Widget::Clock { .. }) => px(92, self.dpi),
-            None => self.paths.len().div_ceil(grid.columns as usize).max(1) as u32 * grid.height,
+            None => self.sectioned(width).content_height().max(grid.height),
         };
         self.item_top()
             .saturating_add(height)
@@ -1135,15 +1189,27 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             false,
         );
     } else {
-        let grid = scene.item_grid(b.width);
+        let grid = scene.sectioned(b.width);
         let selection = scene.selection.borrow();
-        let start = (offset / grid.height) as usize * grid.columns as usize;
-        let top = viewport.y - (offset % grid.height) as i32;
-        for (index, path) in scene.paths.iter().skip(start).enumerate() {
-            let tile = grid.cell(index, top);
-            if tile.y >= viewport.bottom() {
-                break;
+        let top = viewport.y - offset as i32;
+        for (header, title) in grid.headers() {
+            let y = top + header as i32;
+            if y + grid.header as i32 > viewport.y && y < viewport.bottom() {
+                labels.draw(
+                    Bounds {
+                        x: p(10) as i32,
+                        y,
+                        width: b.width.saturating_sub(p(20)),
+                        height: grid.header,
+                    },
+                    title,
+                    label_color,
+                    true,
+                );
             }
+        }
+        for (index, tile) in grid.visible(viewport, top) {
+            let path = &scene.paths[index];
             let label = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -1220,7 +1286,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     );
                 }
             } else {
-                let alternate = !(start + index).is_multiple_of(2);
+                let alternate = !index.is_multiple_of(2);
                 if !selected && !keyboard_focus && (scene.backdrop || alternate) {
                     fill(
                         dc,
@@ -1238,24 +1304,8 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     icons::thumbnail(path),
                 );
                 if scene.show_names {
-                    let details_width = if scene.style.item_view == ItemView::Details
-                        && tile.width > p(145)
-                    {
-                        scene.style.details_width.map_or_else(
-                            || {
-                                if tile.width > p(240) {
-                                    (tile.width / 2).min(p(215))
-                                } else {
-                                    0
-                                }
-                            },
-                            |percent| {
-                                tile.width.saturating_mul(u32::from(percent.clamp(20, 72))) / 100
-                            },
-                        )
-                    } else {
-                        0
-                    };
+                    let widths = scene.details_columns(tile.width);
+                    let details_width = widths.iter().sum::<u32>();
                     labels.draw(
                         at(
                             x + p(31),
@@ -1268,19 +1318,24 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                         false,
                     );
                     if details_width > 0
-                        && let Some(details) = scene.details.get(start + index)
+                        && let Some(details) = scene.details.get(index)
                     {
-                        labels.draw(
-                            at(
-                                x + tile.width - details_width,
-                                0,
-                                details_width.saturating_sub(p(6)),
-                                row_height,
-                            ),
-                            details,
-                            label_color,
-                            false,
-                        );
+                        let mut column = x + tile.width - details_width;
+                        for (width, value) in
+                            widths
+                                .into_iter()
+                                .zip([&details.date, &details.kind, &details.size])
+                        {
+                            if width > p(6) {
+                                labels.draw(
+                                    at(column, 0, width - p(6), row_height),
+                                    value,
+                                    label_color,
+                                    false,
+                                );
+                            }
+                            column += width;
+                        }
                     }
                 }
             }

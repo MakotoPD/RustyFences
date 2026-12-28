@@ -341,6 +341,86 @@ impl ItemGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ItemSection {
+    pub start: usize,
+    pub label: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub struct SectionedGrid<'a> {
+    pub grid: ItemGrid,
+    pub count: usize,
+    pub sections: &'a [ItemSection],
+    pub header: u32,
+}
+
+impl SectionedGrid<'_> {
+    fn spans(self) -> impl Iterator<Item = (std::ops::Range<usize>, u32, Option<&'static str>)> {
+        let mut y = 0u32;
+        (0..self.sections.len().max(1)).map(move |index| {
+            let section = self.sections.get(index);
+            let start = section.map_or(0, |section| section.start);
+            let end = self
+                .sections
+                .get(index + 1)
+                .map_or(self.count, |next| next.start);
+            let label = section.map(|section| section.label);
+            let top = y;
+            if label.is_some() {
+                y = y.saturating_add(self.header);
+            }
+            y = y.saturating_add(self.grid.content_height(end - start));
+            (start..end, top, label)
+        })
+    }
+
+    pub fn content_height(self) -> u32 {
+        self.spans().last().map_or(0, |(range, y, label)| {
+            y.saturating_add(self.header * u32::from(label.is_some()))
+                .saturating_add(self.grid.content_height(range.len()))
+        })
+    }
+
+    pub fn headers(self) -> impl Iterator<Item = (u32, &'static str)> {
+        self.spans()
+            .filter_map(|(_, y, label)| label.map(|label| (y, label)))
+    }
+
+    pub fn cell(self, item: usize, top: i32) -> Option<Bounds> {
+        self.spans()
+            .find(|(range, _, _)| range.contains(&item))
+            .map(|(range, y, label)| {
+                self.grid.cell(
+                    item - range.start,
+                    top + (y + self.header * u32::from(label.is_some())) as i32,
+                )
+            })
+    }
+
+    pub fn at(self, x: u32, y: u32, top: u32) -> Option<usize> {
+        self.spans().find_map(|(range, section_y, label)| {
+            let items_top = top + section_y + self.header * u32::from(label.is_some());
+            let inside = self
+                .grid
+                .at(x, y, items_top)
+                .filter(|index| *index < range.len())?;
+            Some(range.start + inside)
+        })
+    }
+
+    pub fn visible(self, viewport: Bounds, top: i32) -> impl Iterator<Item = (usize, Bounds)> {
+        self.spans().flat_map(move |(range, y, label)| {
+            let start_y = top + (y + self.header * u32::from(label.is_some())) as i32;
+            let start_row = viewport.y.saturating_sub(start_y).max(0) as u32 / self.grid.height;
+            let start = start_row as usize * self.grid.columns as usize;
+            (start..range.len())
+                .map(move |index| (range.start + index, self.grid.cell(index, start_y)))
+                .take_while(move |(_, cell)| cell.y < viewport.bottom())
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Scroll {
     position: f32,
@@ -814,5 +894,43 @@ mod tests {
                 ..area
             })
         );
+    }
+
+    #[test]
+    fn date_headers_break_rows_and_are_skipped_by_hit_testing() {
+        let grid = SectionedGrid {
+            grid: ItemGrid::new(340, 9, 88, 74),
+            count: 6,
+            header: 24,
+            sections: &[
+                ItemSection {
+                    start: 0,
+                    label: "Today",
+                },
+                ItemSection {
+                    start: 2,
+                    label: "Yesterday",
+                },
+            ],
+        };
+        assert_eq!(grid.content_height(), 270);
+        assert_eq!(
+            grid.headers().collect::<Vec<_>>(),
+            [(0, "Today"), (98, "Yesterday")]
+        );
+        let viewport = Bounds {
+            x: 0,
+            y: 40,
+            width: 340,
+            height: 110,
+        };
+        let top = viewport.y - 78;
+        let items: Vec<_> = grid.visible(viewport, top).collect();
+        assert_eq!(
+            items.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(grid.at(20, 42, 40), None);
+        assert_eq!(grid.at(20, 40 + 123, 40), Some(2));
     }
 }

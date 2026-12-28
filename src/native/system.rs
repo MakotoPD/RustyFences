@@ -12,7 +12,7 @@ use windows::Win32::Storage::FileSystem::{
     MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -200,44 +200,80 @@ pub fn clock_text() -> (String, String) {
     )
 }
 
-pub fn describe_file(path: &Path, entry: Option<&rustyfences::organize::Entry>) -> String {
+pub fn local_file_date(time: SystemTime) -> Option<rustyfences::date_group::CivilDate> {
+    let seconds = if let Ok(duration) = time.duration_since(SystemTime::UNIX_EPOCH) {
+        i64::try_from(duration.as_secs()).ok()?
+    } else {
+        let duration = SystemTime::UNIX_EPOCH.duration_since(time).ok()?;
+        -i64::try_from(duration.as_secs()).ok()? - i64::from(duration.subsec_nanos() > 0)
+    };
+    let ticks = u64::try_from(seconds.checked_add(11_644_473_600)?)
+        .ok()?
+        .checked_mul(10_000_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut universal, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: Both initialized writable buffers live through Win32's UTC and time-zone conversions.
+    unsafe {
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        FileTimeToSystemTime(&file_time, &mut universal).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &universal, &mut local).ok()?;
+    }
+    Some(rustyfences::date_group::CivilDate {
+        year: local.wYear,
+        month: local.wMonth,
+        day: local.wDay,
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct FileDetails {
+    pub date: String,
+    pub kind: String,
+    pub size: String,
+}
+
+impl FileDetails {
+    pub fn summary(&self) -> String {
+        [&self.kind, &self.size, &self.date]
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+}
+
+pub(super) fn describe_file(
+    path: &Path,
+    entry: Option<&rustyfences::organize::Entry>,
+) -> FileDetails {
     let kind = if entry.is_some_and(|entry| entry.folder) {
         "Folder".into()
     } else {
         path.extension()
             .map_or_else(|| "File".into(), |ext| ext.to_string_lossy().to_uppercase())
     };
-    let Some(entry) = entry.filter(|entry| !entry.folder) else {
-        return kind;
-    };
-    let size = if entry.bytes >= 1048576 {
-        format!("{:.1} MB", entry.bytes as f64 / 1048576.)
-    } else if entry.bytes >= 1024 {
-        format!("{:.1} KB", entry.bytes as f64 / 1024.)
-    } else {
-        format!("{} B", entry.bytes)
-    };
-    let date = entry.newest.and_then(|time| {
-        let secs = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + 11_644_473_600;
-        let raw = secs.checked_mul(10_000_000)?;
-        let file = FILETIME {
-            dwLowDateTime: raw as u32,
-            dwHighDateTime: (raw >> 32) as u32,
-        };
-        let mut date = SYSTEMTIME::default();
-        // SAFETY: The FILETIME buffer is initialized and SYSTEMTIME is writable.
-        unsafe {
-            windows::Win32::System::Time::FileTimeToSystemTime(&file, &mut date).ok()?;
-        }
-        Some(format!(
-            "{:04}-{:02}-{:02}",
-            date.wYear, date.wMonth, date.wDay
-        ))
-    });
-    date.map_or_else(
-        || format!("{kind}  {size}"),
-        |date| format!("{kind}  {size}  {date}"),
-    )
+    let size = entry
+        .filter(|entry| !entry.folder)
+        .map_or_else(String::new, |entry| {
+            if entry.bytes >= 1048576 {
+                format!("{:.1} MB", entry.bytes as f64 / 1048576.)
+            } else if entry.bytes >= 1024 {
+                format!("{:.1} KB", entry.bytes as f64 / 1024.)
+            } else {
+                format!("{} B", entry.bytes)
+            }
+        });
+    let date = entry
+        .and_then(|entry| entry.newest)
+        .and_then(local_file_date)
+        .map_or_else(String::new, |date| {
+            format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+        });
+    FileDetails { date, kind, size }
 }
 
 pub fn px(value: u32, dpi: u32) -> u32 {
@@ -296,6 +332,26 @@ pub fn pick_font(hwnd: HWND, initial: &str) -> Option<String> {
 
 pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
     pick_item(hwnd, true, None)
+}
+
+pub fn desktop_folder() -> Result<PathBuf, String> {
+    if let Some(scratch) = std::env::var_os("RUSTYFILES_DESKTOP_DIR") {
+        let scratch = PathBuf::from(scratch);
+        if scratch.is_absolute() && scratch.is_dir() {
+            return Ok(scratch);
+        }
+        return Err("The RustyFiles scratch desktop directory is unavailable.".into());
+    }
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: The UI thread initialized COM. SHGetKnownFolderPath allocates the returned
+    // terminated string, which is copied into an owned path before freeing it.
+    unsafe {
+        let value = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
+            .map_err(|error| error.to_string())?;
+        let result = PathBuf::from(OsString::from_wide(value.as_wide()));
+        CoTaskMemFree(Some(value.0.cast()));
+        Ok(result)
+    }
 }
 
 pub fn pick_icon(hwnd: HWND) -> Option<PathBuf> {

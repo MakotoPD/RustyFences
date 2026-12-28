@@ -1,6 +1,11 @@
 use super::*;
 use interface::Field;
-use organize::{EntryKind, MAX_RESULTS, default_result_limit};
+use organize::{EntryKind, MAX_RESULTS, SuggestedGroup, default_result_limit};
+
+pub(super) struct PendingSuggestions {
+    point: POINT,
+    results: mpsc::Receiver<Result<Vec<Entry>, String>>,
+}
 
 fn field(label: &'static str, hint: &'static str, value: impl Into<String>) -> Field {
     Field {
@@ -130,6 +135,140 @@ fn absolute_folder(value: &str) -> Result<PathBuf, String> {
 }
 
 impl App {
+    pub(super) fn plan_organization(&mut self, root: PathBuf) {
+        let (sender, results) = mpsc::channel();
+        std::thread::spawn(move || {
+            let entries = organize::scan(&Source::Folder(root.clone()))
+                .map_err(|error| format!("Could not read {}. {error}", root.display()));
+            let _ = sender.send(entries);
+        });
+        self.desktop_suggestions = Some(PendingSuggestions {
+            point: cursor(),
+            results,
+        });
+    }
+
+    pub(super) fn finish_organization(&mut self) -> Result<(), String> {
+        let Some(pending) = &self.desktop_suggestions else {
+            return Ok(());
+        };
+        let entries = match pending.results.try_recv() {
+            Ok(entries) => entries,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The file organizer stopped while scanning.".into())
+            }
+        };
+        let point = self
+            .desktop_suggestions
+            .take()
+            .expect("pending organizer")
+            .point;
+        let suggestions = self.group_suggestions(entries?);
+        if suggestions.is_empty() {
+            return Err("There are no ungrouped files in this folder.".into());
+        }
+        let count = suggestions
+            .iter()
+            .map(|group| group.items.len())
+            .sum::<usize>();
+        let mut rows = vec![Row::item(
+            format!("Create all fences · {count} items"),
+            Mark::Add,
+            None,
+        )];
+        rows.extend(suggestions.iter().enumerate().map(|(index, group)| {
+            Row::item(
+                format!("Create {} · {} items", group.title, group.items.len()),
+                Mark::Add,
+                Some(index),
+            )
+        }));
+        let Some(selection) = self.menu(self.control, point, rows) else {
+            return Ok(());
+        };
+        let chosen = suggestions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, group)| {
+                selection
+                    .is_none_or(|selected| selected == index)
+                    .then_some(group)
+            })
+            .collect();
+        self.apply_suggestions(chosen, point)
+    }
+
+    pub(super) fn group_suggestions(&self, entries: Vec<Entry>) -> Vec<SuggestedGroup> {
+        let key = |path: &Path| path.to_string_lossy().to_lowercase();
+        let mut known: HashSet<_> = self
+            .layout
+            .zones
+            .iter()
+            .filter_map(|zone| match &zone.content {
+                ZoneContent::Group { items } => Some(items.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .chain(self.assignments.values().flatten())
+            .map(|path| key(path))
+            .collect();
+        organize::suggested_groups(
+            entries
+                .into_iter()
+                .filter(|entry| entry.path.is_absolute() && known.insert(key(&entry.path))),
+        )
+    }
+
+    pub(super) fn apply_suggestions(
+        &mut self,
+        groups: Vec<SuggestedGroup>,
+        point: POINT,
+    ) -> Result<(), String> {
+        let area = system::work_at(point);
+        let dpi = system::dpi_at(point);
+        let gap = px(self.layout.appearance().snapping.gap.min(32), dpi);
+        let mut occupied: Vec<_> = self
+            .panels
+            .iter()
+            .filter(|panel| self.on_desktop(&panel.id) && panel.shown.overlaps(area, 0))
+            .map(|panel| panel.shown)
+            .collect();
+        let desired = Bounds {
+            x: area.x.saturating_add_unsigned(gap),
+            y: area.y.saturating_add_unsigned(gap),
+            width: px(340, dpi),
+            height: px(220, dpi),
+        };
+        let mut previous = None::<(String, Bounds)>;
+        for group in groups {
+            let slot = rustyfences::placement::nearest_open(desired, area, &occupied, gap);
+            let bounds = slot
+                .or_else(|| previous.as_ref().map(|(_, bounds)| *bounds))
+                .ok_or("Make space on this display to add an organized fence.")?;
+            let id = self.next_fence_id();
+            self.append_zone(
+                id.clone(),
+                group.title.into(),
+                bounds,
+                None,
+                ZoneContent::Group { items: group.items },
+            );
+            if slot.is_some() {
+                occupied.push(bounds);
+                previous = Some((id, bounds));
+            } else if let Some((owner, _)) = &previous {
+                self.layout.merge(&id, owner);
+            }
+        }
+        if self.hidden {
+            self.set_hidden(false);
+        }
+        self.update_assignments();
+        self.reconcile()?;
+        self.save()
+    }
+
     pub(super) fn smart_editor(
         &self,
         title: &str,

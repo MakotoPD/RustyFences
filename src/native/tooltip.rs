@@ -72,9 +72,9 @@ impl Tooltip {
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
             let mut text = name.into_owned();
-            if let Some(detail) = scene.details.get(index).filter(|detail| !detail.is_empty()) {
+            if let Some(detail) = scene.details.get(index) {
                 text.push('\n');
-                text.push_str(detail);
+                text.push_str(&detail.summary());
             }
             if let Some(parent) = path.parent() {
                 text.push('\n');

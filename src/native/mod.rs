@@ -20,12 +20,13 @@ mod view;
 mod window;
 
 use menu::{Mark, Row};
+use rustyfences::date_group::DateBucket;
 use rustyfences::layout::{
     Appearance, Bounds, Icon, Interaction, ItemView, Layout, Material, SortOrder, Style, Zone,
     ZoneContent,
 };
 use rustyfences::organize::{self, Entry, Filter, FolderHistory, Rule, SmartSearch, Source};
-use rustyfences::placement::{Edge, Scroll};
+use rustyfences::placement::{Edge, ItemSection, Scroll};
 use selection::{Modifiers, Release, Selection};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -451,6 +452,8 @@ enum Action {
     NewRule,
     ClearRules,
     ManageRules,
+    OrganizeDesktop,
+    OrganizeFolder,
     EditSmart,
     PortalCopyDrop,
     ToggleEmptyFences,
@@ -488,6 +491,8 @@ enum Action {
     RemoveItems(Vec<PathBuf>),
     Sort(SortOrder),
     ReverseSort,
+    GroupDate,
+    FoldersFirst,
 }
 
 struct App {
@@ -542,6 +547,7 @@ struct App {
     folder_rx: mpsc::Receiver<FolderResult>,
     portal_copy_tx: mpsc::Sender<PortalCopyResult>,
     portal_copy_rx: mpsc::Receiver<PortalCopyResult>,
+    desktop_suggestions: Option<organizer_ui::PendingSuggestions>,
 }
 
 struct HistoryStep {
@@ -636,6 +642,7 @@ impl App {
             folder_rx,
             portal_copy_tx,
             portal_copy_rx,
+            desktop_suggestions: None,
         }
     }
 
@@ -1021,7 +1028,10 @@ impl App {
             )),
             ZoneContent::Smart { search } => Some(Source::Smart(search.clone())),
             ZoneContent::Group { items }
-                if zone.style.item_view == ItemView::Details || zone.style.sort.uses_metadata() =>
+                if zone.style.item_view == ItemView::Details
+                    || zone.style.sort.uses_metadata()
+                    || zone.style.group_by_date
+                    || zone.style.folders_first =>
             {
                 Some(Source::Files(organize::references(items.iter().chain(
                     self.assignments.get(&zone.id).into_iter().flatten(),
@@ -1156,23 +1166,31 @@ impl App {
                 note = Some("No matching files".into());
             }
         }
-        let meta: HashMap<_, _> =
-            if style.item_view == ItemView::Details || style.sort.uses_metadata() {
-                listing
-                    .into_iter()
-                    .flat_map(|listing| &listing.entries)
-                    .map(|entry| (&entry.path, entry))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
+        let meta: HashMap<_, _> = if style.item_view == ItemView::Details
+            || style.sort.uses_metadata()
+            || style.group_by_date
+            || style.folders_first
+        {
+            listing
+                .into_iter()
+                .flat_map(|listing| &listing.entries)
+                .map(|entry| (&entry.path, entry))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let name_key = |path: &PathBuf| {
             path.file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_lowercase()
         };
-        match style.sort {
+        let sort = if style.group_by_date {
+            SortOrder::Date
+        } else {
+            style.sort
+        };
+        match sort {
             SortOrder::Manual => {}
             SortOrder::Name => paths.sort_by_cached_key(name_key),
             SortOrder::Type => paths.sort_by_cached_key(|path| {
@@ -1199,6 +1217,47 @@ impl App {
         }
         if style.reverse {
             paths.reverse();
+        }
+        if style.folders_first && !style.group_by_date && sort != SortOrder::Manual {
+            paths.sort_by_key(|path| !meta.get(path).is_some_and(|entry| entry.folder));
+        }
+        let mut sections = Vec::new();
+        if style.group_by_date
+            && let Some(today) = system::local_file_date(SystemTime::now())
+        {
+            let mut buckets: Vec<_> = paths
+                .into_iter()
+                .map(|path| {
+                    let bucket = meta
+                        .get(&path)
+                        .and_then(|entry| entry.newest)
+                        .and_then(system::local_file_date)
+                        .map_or(DateBucket::Unknown, |date| date.bucket(today));
+                    (path, bucket)
+                })
+                .collect();
+            buckets.sort_by(|(_, a), (_, b)| {
+                if style.reverse && *a != DateBucket::Unknown && *b != DateBucket::Unknown {
+                    b.cmp(a)
+                } else {
+                    a.cmp(b)
+                }
+            });
+            let mut section = None;
+            paths = buckets
+                .into_iter()
+                .enumerate()
+                .map(|(index, (path, bucket))| {
+                    if section != Some(bucket) {
+                        sections.push(ItemSection {
+                            start: index,
+                            label: bucket.label(),
+                        });
+                        section = Some(bucket);
+                    }
+                    path
+                })
+                .collect();
         }
         let details = if style.item_view == ItemView::Details {
             paths
@@ -1262,6 +1321,7 @@ impl App {
             widget,
             query,
             details,
+            sections,
             locked: self.layout.zone(&panel.id).is_some_and(|zone| zone.locked),
             fence_selected: self.selected_fences.contains(&panel.id),
             note,
@@ -1534,6 +1594,18 @@ impl App {
                         Action::NewFolder,
                     ),
                     Self::smart_menu(),
+                    Row::group(
+                        "Organize files…",
+                        Mark::Stack,
+                        vec![
+                            Row::item(
+                                "Organize desktop files",
+                                Mark::Icon(Icon::Folder),
+                                Action::OrganizeDesktop,
+                            ),
+                            Row::item("Choose a folder…", Mark::Open, Action::OrganizeFolder),
+                        ],
+                    ),
                     Row::item("Manage sorting rules…", Mark::Sort, Action::ManageRules),
                     Row::choice(
                         "Show empty fences",
@@ -2795,6 +2867,18 @@ impl App {
             style.reverse,
             Action::ReverseSort,
         ));
+        sorts.push(Row::choice(
+            "Group by date",
+            Mark::Sort,
+            style.group_by_date,
+            Action::GroupDate,
+        ));
+        sorts.push(Row::choice(
+            "Folders first",
+            Mark::Icon(Icon::Folder),
+            style.folders_first,
+            Action::FoldersFirst,
+        ));
         sorts
     }
 
@@ -2863,6 +2947,16 @@ impl App {
             }
             Action::Smart(preset) => return self.smart(hwnd, preset),
             Action::ManageRules => return self.manage_rules(hwnd),
+            Action::OrganizeDesktop => {
+                self.plan_organization(system::desktop_folder()?);
+                return Ok(());
+            }
+            Action::OrganizeFolder => {
+                if let Some(path) = system::pick_folder(hwnd) {
+                    self.plan_organization(path);
+                }
+                return Ok(());
+            }
             Action::ToggleEmptyFences => {
                 self.reveal_empty = !self.reveal_empty;
                 self.sync_visibility();
@@ -2931,7 +3025,9 @@ impl App {
                 ) {
                     for fence in settings.fences {
                         if let Some(zone) = self.layout.zone_mut(&fence.id) {
-                            if zone.style.item_view != fence.style.item_view {
+                            if zone.style.item_view != fence.style.item_view
+                                || zone.style.group_by_date != fence.style.group_by_date
+                            {
                                 self.scroll.remove(&fence.id);
                             }
                             zone.style = fence.style;
@@ -3212,8 +3308,13 @@ impl App {
                             .extend(paths.into_iter().filter(|path| known.insert(path.clone())));
                     }
                 }
-                Action::Sort(sort) => zone.style.sort = sort,
+                Action::Sort(sort) => zone.style.set_sort(sort),
                 Action::ReverseSort => zone.style.reverse = !zone.style.reverse,
+                Action::GroupDate => {
+                    zone.style.set_group_by_date(!zone.style.group_by_date);
+                    self.scroll.remove(&active);
+                }
+                Action::FoldersFirst => zone.style.folders_first = !zone.style.folders_first,
                 _ => {}
             }
         }
@@ -3313,6 +3414,7 @@ impl App {
             }
         }
         let mut refresh = icons::collect() | self.tick_scripts(now);
+        self.finish_organization()?;
         while let Ok((path, result)) = self.portal_copy_rx.try_recv() {
             if let Some(folder) = self.folders.get_mut(&Source::Folder(path)) {
                 folder.scanned = None;

@@ -67,6 +67,8 @@ enum Choice {
     FenceIcons,
     FenceSort,
     FenceReverse,
+    FenceGroupDate,
+    FenceFoldersFirst,
     FenceTargets,
     FenceAutoHeight,
     FenceHideEmpty,
@@ -76,6 +78,7 @@ enum Choice {
     FenceIconSpacing,
     FenceColumns,
     DetailsWidth,
+    DetailsColumn(DetailsColumn),
     TabHover,
     RollSpeed,
     HoverOpenDelay,
@@ -91,6 +94,13 @@ enum Choice {
     SnapGuides,
     SnapDistance,
     SnapGap,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DetailsColumn {
+    Date,
+    Kind,
+    Size,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +191,8 @@ impl Page {
                 ("Icon size", "tiles thumbnails"),
                 ("Sort by", "name type size date"),
                 ("Reverse order", "sort descending"),
+                ("Group by date", "headers modification date sections"),
+                ("Folders first", "sort directories files"),
                 ("Fit height automatically", "auto size rows"),
                 ("Hide when empty", "auto visibility"),
                 ("Fence text size", "interface scale font"),
@@ -188,7 +200,10 @@ impl Page {
                 ("File name alignment", "left center right"),
                 ("Grid icon spacing", "gap columns"),
                 ("Maximum grid columns", "tiles width limit"),
-                ("Details column width", "size date metadata"),
+                ("Details area width", "size date metadata"),
+                ("Date modified column", "details width hide"),
+                ("Type column", "details width hide extension"),
+                ("Size column", "details width hide bytes"),
                 ("Fence font", "typeface"),
                 ("Fence color", "accent tint"),
                 ("Title icon", "picture image"),
@@ -270,6 +285,13 @@ const DETAILS_WIDTH: [(Option<u8>, &str); 4] = [
     (Some(30), "30%"),
     (Some(45), "45%"),
     (Some(60), "60%"),
+];
+const COLUMN_WIDTHS: [(u16, &str); 5] = [
+    (0, "Hidden"),
+    (64, "64 px"),
+    (96, "96 px"),
+    (128, "128 px"),
+    (160, "160 px"),
 ];
 
 #[derive(Clone)]
@@ -553,6 +575,12 @@ impl SettingsView {
             }
             Choice::FenceSort => names(&FENCE_SORT, self.fences[self.selected].style.sort),
             Choice::FenceReverse => names(&ON_OFF, self.fences[self.selected].style.reverse),
+            Choice::FenceGroupDate => {
+                names(&ON_OFF, self.fences[self.selected].style.group_by_date)
+            }
+            Choice::FenceFoldersFirst => {
+                names(&ON_OFF, self.fences[self.selected].style.folders_first)
+            }
             Choice::FenceAutoHeight => names(&ON_OFF, self.fences[self.selected].style.auto_height),
             Choice::FenceHideEmpty => names(&ON_OFF, self.fences[self.selected].style.hide_empty),
             Choice::FenceTextSize => {
@@ -574,6 +602,10 @@ impl SettingsView {
             Choice::DetailsWidth => names(
                 &DETAILS_WIDTH,
                 self.fences[self.selected].style.details_width,
+            ),
+            Choice::DetailsColumn(column) => names(
+                &COLUMN_WIDTHS,
+                self.fences[self.selected].style.detail_columns()[column as usize],
             ),
             Choice::TabHover => names(&ON_OFF, self.draft.interaction.switch_tabs_on_hover),
             Choice::RollSpeed => names(&ROLL_SPEED, self.draft.interaction.roll_duration),
@@ -637,8 +669,16 @@ impl SettingsView {
                     self.edit_fences(|fence| fence.style.icon_size = *size);
                 }
             }
-            Choice::FenceSort => self.edit_fences(|fence| fence.style.sort = FENCE_SORT[index].0),
+            Choice::FenceSort => {
+                self.edit_fences(|fence| fence.style.set_sort(FENCE_SORT[index].0))
+            }
             Choice::FenceReverse => self.edit_fences(|fence| fence.style.reverse = index == 1),
+            Choice::FenceGroupDate => {
+                self.edit_fences(|fence| fence.style.set_group_by_date(index == 1))
+            }
+            Choice::FenceFoldersFirst => {
+                self.edit_fences(|fence| fence.style.folders_first = index == 1)
+            }
             Choice::FenceAutoHeight => {
                 self.edit_fences(|fence| fence.style.auto_height = index == 1)
             }
@@ -661,6 +701,11 @@ impl SettingsView {
             Choice::DetailsWidth => {
                 self.edit_fences(|fence| fence.style.details_width = DETAILS_WIDTH[index].0)
             }
+            Choice::DetailsColumn(column) => self.edit_fences(|fence| {
+                let mut widths = fence.style.detail_columns();
+                widths[column as usize] = COLUMN_WIDTHS[index].0;
+                fence.style.details_columns = Some(widths);
+            }),
             Choice::TabHover => self.draft.interaction.switch_tabs_on_hover = index == 1,
             Choice::RollSpeed => self.draft.interaction.roll_duration = ROLL_SPEED[index].0,
             Choice::HoverOpenDelay => {
@@ -699,7 +744,7 @@ impl SettingsView {
             .find(|(_, selected)| *selected)
             .map(|(label, _)| label.clone())
             .unwrap_or_default();
-        let trigger = button(("choice", which as usize), selected, p, false)
+        let trigger = button(title, selected, p, false)
             .justify_between()
             .min_w(px(174.))
             .child(Icon::new(I::ChevronDown).size(icon::SM).text_color(p.muted))
@@ -1076,6 +1121,8 @@ impl Render for SettingsView {
                 (Choice::FenceIcons, I::LayoutGrid, "Icon size"),
                 (Choice::FenceSort, I::Rows3, "Sort by"),
                 (Choice::FenceReverse, I::Rows3, "Reverse order"),
+                (Choice::FenceGroupDate, I::Rows3, "Group by date"),
+                (Choice::FenceFoldersFirst, I::Layers, "Folders first"),
                 (
                     Choice::FenceAutoHeight,
                     I::LayoutGrid,
@@ -1087,7 +1134,22 @@ impl Render for SettingsView {
                 (Choice::FenceLabelAlign, I::Rows3, "File name alignment"),
                 (Choice::FenceIconSpacing, I::LayoutGrid, "Grid icon spacing"),
                 (Choice::FenceColumns, I::LayoutGrid, "Maximum grid columns"),
-                (Choice::DetailsWidth, I::Rows3, "Details column width"),
+                (Choice::DetailsWidth, I::Rows3, "Details area width"),
+                (
+                    Choice::DetailsColumn(DetailsColumn::Date),
+                    I::Rows3,
+                    "Date modified column",
+                ),
+                (
+                    Choice::DetailsColumn(DetailsColumn::Kind),
+                    I::Rows3,
+                    "Type column",
+                ),
+                (
+                    Choice::DetailsColumn(DetailsColumn::Size),
+                    I::Rows3,
+                    "Size column",
+                ),
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))

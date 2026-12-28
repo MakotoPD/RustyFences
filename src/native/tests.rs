@@ -66,7 +66,9 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let source = directory.join("test-file.txt");
         fs::write(&source, "a file in the test profile").unwrap();
         let data = window::shell_file_data(std::slice::from_ref(&source)).unwrap().unwrap();
-        assert_eq!(window::file_paths(&data).unwrap(), std::slice::from_ref(&source));
+        let paths = window::file_paths(&data).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fs::canonicalize(&paths[0]).unwrap(), fs::canonicalize(&source).unwrap());
         drop(data);
         app.handle(Event::Drop(first, None, vec![source.clone(), source.clone()]))
             .unwrap();

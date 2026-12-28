@@ -119,6 +119,10 @@ pub struct Style {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverse: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group_by_date: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub folders_first: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_height: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_empty: bool,
@@ -136,8 +140,30 @@ pub struct Style {
     pub portal_copy_drop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details_width: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details_columns: Option<[u16; 3]>,
     #[serde(rename = "material", skip_serializing)]
     pub legacy_material: Material,
+}
+
+impl Style {
+    pub fn detail_columns(self) -> [u16; 3] {
+        self.details_columns.unwrap_or([96, 64, 64])
+    }
+
+    pub fn set_group_by_date(&mut self, enabled: bool) {
+        self.group_by_date = enabled;
+        if enabled {
+            self.sort = SortOrder::Date;
+        }
+    }
+
+    pub fn set_sort(&mut self, sort: SortOrder) {
+        self.sort = sort;
+        if sort != SortOrder::Date {
+            self.group_by_date = false;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

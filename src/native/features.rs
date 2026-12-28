@@ -593,15 +593,15 @@ impl App {
             }
             window::Key::MoveSelection(key, modifiers) => {
                 let bounds = self.panels[index].full;
-                let (columns, page) = scene.cursor_grid(bounds);
+                let (_, page) = scene.cursor_grid(bounds);
                 let last = scene.paths.len() - 1;
                 let next = match (key, cursor) {
                     (VK_END, _) => last,
                     (VK_HOME, _) | (_, None) => 0,
                     (VK_LEFT, Some(i)) => i.saturating_sub(1),
                     (VK_RIGHT, Some(i)) => (i + 1).min(last),
-                    (VK_UP, Some(i)) => i.saturating_sub(columns),
-                    (VK_DOWN, Some(i)) => (i + columns).min(last),
+                    (VK_UP, Some(i)) => scene.adjacent_row(bounds.width, i, false),
+                    (VK_DOWN, Some(i)) => scene.adjacent_row(bounds.width, i, true),
                     (VK_PRIOR, Some(i)) => i.saturating_sub(page),
                     (VK_NEXT, Some(i)) => (i + page).min(last),
                     _ => return Ok(()),
