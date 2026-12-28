@@ -30,4 +30,6 @@ cargo +1.100.1 run --locked -p rf-app --bin rustyfiles -- --desktop-preview
 
 Right-click an empty area of the scratch desktop preview, choose **Create fence**, and check that the fence appears above the preview at the initial right-click position. To repeat the check with the classic menu, set `always_classic = true` in the `[menu]` section of the test profile's `settings.toml` and restart the preview. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.
 
+With the add-on running, double-click an empty area in the scratch desktop to hide the fences and double-click again to show them. Check that double-clicking a desktop item still opens it and that **Stay visible when fences are hidden** exempts the selected fence. Turn off **Hide fences with a desktop double-click** in the add-on's settings to disable the gesture.
+
 Open **Settings…** in RustyFences, choose **Use RustyFiles appearance**, and apply the change. Change the theme, accent, text size, or material in the scratch RustyFiles profile, then check the fence and reopen its context menu. The patched build also publishes the popup material and the default densities and animation preference.

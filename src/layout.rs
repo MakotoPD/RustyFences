@@ -1,11 +1,14 @@
-use crate::placement::Edge;
+use crate::{
+    organize::{Rule, SmartSearch},
+    placement::Edge,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub const LAYOUT_VERSION: u32 = 1;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     pub version: u32,
@@ -14,9 +17,13 @@ pub struct Layout {
     pub stacks: Vec<Stack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<Appearance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_exclusions: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Zone {
     pub id: String,
@@ -29,6 +36,14 @@ pub struct Zone {
     pub style: Style,
     #[serde(default)]
     pub dock: Option<Edge>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_visible: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -40,14 +55,17 @@ pub struct Bounds {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ZoneContent {
     Group { items: Vec<PathBuf> },
     Folder { path: PathBuf },
+    Smart { search: SmartSearch },
+    Note { text: String },
+    Clock,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stack {
     /// Old layouts use their first tab as the window owner.
@@ -76,6 +94,12 @@ pub struct Style {
     pub item_view: ItemView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_names: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_size: Option<u16>,
+    #[serde(skip_serializing_if = "SortOrder::is_manual")]
+    pub sort: SortOrder,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
     #[serde(rename = "material", skip_serializing)]
     pub legacy_material: Material,
 }
@@ -86,6 +110,27 @@ pub enum ItemView {
     #[default]
     Grid,
     List,
+    Details,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    Manual,
+    Name,
+    Type,
+    Size,
+    Date,
+}
+
+impl SortOrder {
+    fn is_manual(&self) -> bool {
+        *self == Self::Manual
+    }
+    pub fn uses_metadata(self) -> bool {
+        matches!(self, Self::Size | Self::Date)
+    }
 }
 
 impl ItemView {
@@ -117,6 +162,8 @@ pub struct Appearance {
     pub animations: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_file_names: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub desktop_double_click: bool,
 }
 
 impl Default for Appearance {
@@ -133,8 +180,13 @@ impl Default for Appearance {
             compact_items: None,
             animations: None,
             hide_file_names: false,
+            desktop_double_click: true,
         }
     }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -206,6 +258,8 @@ impl Default for Layout {
             zones: Vec::new(),
             stacks: Vec::new(),
             appearance: None,
+            rules: Vec::new(),
+            rule_exclusions: Vec::new(),
         }
     }
 }
@@ -312,12 +366,23 @@ impl Layout {
         };
         let mut stack = self.stacks.remove(index);
         let owner = self.zone(stack.owner()).expect("validated stack");
-        let (bounds, dock) = (owner.bounds, owner.dock);
+        let (bounds, dock, rolled, locked, desktop, keep_visible) = (
+            owner.bounds,
+            owner.dock,
+            owner.rolled,
+            owner.locked,
+            owner.desktop,
+            owner.keep_visible,
+        );
         let was_owner = stack.owner() == id;
         stack.tabs.retain(|tab| tab != id);
         if was_owner && let Some(next) = self.zone_mut(&stack.tabs[0]) {
             next.bounds = bounds;
             next.dock = dock;
+            next.rolled = rolled;
+            next.locked = locked;
+            next.desktop = desktop;
+            next.keep_visible = keep_visible;
             stack.owner = None;
         }
         if let Some(zone) = self.zone_mut(id) {
@@ -336,6 +401,7 @@ impl Layout {
     pub fn remove(&mut self, id: &str) {
         self.detach(id);
         self.zones.retain(|zone| zone.id != id);
+        self.rules.retain(|rule| rule.target != id);
     }
 
     fn take_stack(&mut self, id: &str) -> Stack {
@@ -373,9 +439,33 @@ impl Layout {
             let paths = match &zone.content {
                 ZoneContent::Group { items } => items.as_slice(),
                 ZoneContent::Folder { path } => std::slice::from_ref(path),
+                ZoneContent::Smart { search }
+                    if search.root.is_absolute() && search.filter.valid() =>
+                {
+                    &[]
+                }
+                ZoneContent::Smart { .. } => {
+                    return Err(format!("zone {} has an invalid smart search", zone.id));
+                }
+                ZoneContent::Note { text } if text.len() > 32_768 => {
+                    return Err(format!("zone {} has a note over 32 KB", zone.id));
+                }
+                ZoneContent::Note { .. } | ZoneContent::Clock => &[],
             };
             if paths.iter().any(|path| path.as_os_str().is_empty()) {
                 return Err(format!("zone {} contains an empty path", zone.id));
+            }
+        }
+        for rule in &self.rules {
+            if !rule.source.is_absolute()
+                || !rule.filter.valid()
+                || !self
+                    .zone(&rule.target)
+                    .is_some_and(|zone| matches!(zone.content, ZoneContent::Group { .. }))
+            {
+                return Err(
+                    "a sorting rule needs an absolute source folder and a group target".into(),
+                );
             }
         }
 

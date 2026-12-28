@@ -1,3 +1,5 @@
+mod desktops;
+mod features;
 mod frame_clock;
 mod glass;
 mod icons;
@@ -12,18 +14,19 @@ mod window;
 
 use menu::{Mark, Row};
 use rustyfences::layout::{
-    Appearance, Bounds, Icon, ItemView, Layout, Material, Style, Zone, ZoneContent,
+    Appearance, Bounds, Icon, ItemView, Layout, Material, SortOrder, Style, Zone, ZoneContent,
 };
+use rustyfences::organize::{self, Entry, Filter, FolderHistory, Rule, SmartSearch, Source};
 use rustyfences::placement::Edge;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use system::{Look, cursor, dpi, px};
-use view::{HEADER, Hit, Scene, Tab};
+use view::{HEADER, Hit, Portal, Scene, Tab, Widget};
 use window::{Command, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -95,6 +98,11 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
             }
             Some("--draw-fence") => command = Command::Draw,
             Some("--settings") => command = Command::Settings,
+            Some("--peek") => command = Command::Peek,
+            Some("--toggle-fences") => command = Command::ToggleHidden,
+            Some("--desktop-double-click") => command = Command::DesktopClick,
+            Some("--undo") => command = Command::Undo,
+            Some("--redo") => command = Command::Redo,
             Some("--theme") => {
                 if let Some(theme) = args.next().and_then(|arg| arg.to_str())
                     && matches!(theme, "light" | "dark" | "black")
@@ -122,6 +130,13 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let identity = identity.finish();
     let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
     let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
+    if matches!(command, Command::ToggleHidden | Command::DesktopClick) {
+        // SAFETY: The profile-specific controller class is terminated and Win32 only looks it up.
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+            let _ = window::send(hwnd, command);
+        }
+        return Ok(());
+    }
     // SAFETY: The name is null-terminated, there are no custom security attributes, and
     // this process explicitly waits for ownership before it loads or saves the layout.
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
@@ -172,8 +187,12 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
+    app.desktop_watch = true;
+    app.daily_backup = true;
+    app.poll_desktops();
     app.frame_clock = frame_clock::Clock::spawn(control);
     window::tray(control, true);
+    window::hotkeys(control, true);
     app.reconcile()?;
     app.command(command)?;
     // SAFETY: The timer posts only to our live controller, with no registered callback.
@@ -210,6 +229,7 @@ struct Panel {
     full: Bounds,
     shown: Bounds,
     edge: Option<Edge>,
+    rolled: bool,
     dpi: u32,
     progress: f32,
     open: bool,
@@ -295,16 +315,21 @@ impl Panel {
 
     fn compact(&self) -> Option<Edge> {
         if self.progress < 0.27 {
-            self.edge
+            self.roll_edge()
         } else {
             None
         }
     }
 
     fn strip(&self) -> Bounds {
-        self.edge
+        self.roll_edge()
             .map(|edge| edge.strip(self.full, px(HEADER, self.dpi), px(174, self.dpi)))
             .unwrap_or(self.full)
+    }
+
+    fn roll_edge(&self) -> Option<Edge> {
+        self.edge
+            .or((self.rolled || self.progress < 1.).then_some(Edge::Top))
     }
 }
 
@@ -316,18 +341,42 @@ struct Drag {
     tab: Option<String>,
     moved: bool,
 }
+struct ReferenceDrag {
+    hwnd: HWND,
+    start: POINT,
+    id: String,
+    path: PathBuf,
+}
+
 struct Drawing {
     hwnd: HWND,
     area: Bounds,
     start: Option<POINT>,
 }
 
-type FolderResult = (PathBuf, Result<Vec<PathBuf>, String>);
+type FolderResult = (Source, Result<Vec<Entry>, String>);
 #[derive(Default)]
 struct Folder {
-    entries: Vec<PathBuf>,
+    entries: Vec<Entry>,
     note: Option<String>,
     loading: bool,
+    scanned: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum Navigate {
+    Back,
+    Forward,
+    Up,
+}
+
+#[derive(Clone, Copy)]
+enum SmartPreset {
+    Recent,
+    Large,
+    Images,
+    Pdf,
+    Custom,
 }
 
 #[derive(Clone)]
@@ -349,21 +398,64 @@ enum Action {
     Settings,
     Folder,
     NewFolder,
+    Smart(SmartPreset),
+    Filter,
+    Navigate(Navigate),
+    Explorer(PathBuf),
+    Rule(PathBuf),
+    NewRule,
+    ClearRules,
+    Undo,
+    Redo,
+    SaveSnapshot,
+    RestoreSnapshot,
+    Import,
+    Export,
+    ToggleHidden,
+    KeepVisible,
+    Peek,
+    Roll,
+    Lock,
+    Fit,
+    SmallIcons,
+    LargeIcons,
+    NewNote,
+    NewClock,
+    EditNote,
+    Desktop(Option<[u8; 16]>),
+    MoveReference { path: PathBuf, target: String },
     Open(PathBuf),
     RemoveItem(PathBuf),
-    Sort,
+    Sort(SortOrder),
+    ReverseSort,
 }
 
 struct App {
     control: HWND,
     path: PathBuf,
     layout: Layout,
+    recorded: Layout,
+    undo: VecDeque<Layout>,
+    redo: Vec<Layout>,
     host_look: Look,
     look: Look,
     look_file: system::LookFile,
     panels: Vec<Panel>,
     scroll: HashMap<String, usize>,
+    portals: HashMap<String, FolderHistory>,
+    filters: HashMap<String, String>,
+    assignments: HashMap<String, Vec<PathBuf>>,
+    hidden: bool,
+    peeking: bool,
+    desktops: desktops::Desktops,
+    desktop_tx: mpsc::Sender<desktops::Desktops>,
+    desktop_rx: mpsc::Receiver<desktops::Desktops>,
+    desktop_pending: bool,
+    desktop_watch: bool,
+    daily_backup: bool,
+    backup_date: Option<String>,
     drag: Option<Drag>,
+    reference_drag: Option<ReferenceDrag>,
     drawing: Option<Drawing>,
     last_tick: Instant,
     frame_clock: Option<frame_clock::Clock>,
@@ -372,7 +464,7 @@ struct App {
     last_refresh: Instant,
     dirty: bool,
     next_id: u64,
-    folders: HashMap<PathBuf, Folder>,
+    folders: HashMap<Source, Folder>,
     folder_tx: mpsc::Sender<FolderResult>,
     folder_rx: mpsc::Receiver<FolderResult>,
 }
@@ -388,6 +480,7 @@ impl Drop for App {
             window::destroy(panel.hwnd, true);
         }
         window::tray(self.control, false);
+        window::hotkeys(self.control, false);
         window::destroy(self.control, false);
     }
 }
@@ -401,6 +494,7 @@ impl App {
         look_file: system::LookFile,
     ) -> Self {
         let (folder_tx, folder_rx) = mpsc::channel();
+        let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
         let appearance = layout.appearance();
         let look = host_look.resolved(&appearance);
@@ -409,13 +503,29 @@ impl App {
         Self {
             control,
             path,
+            recorded: layout.clone(),
             layout,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
             host_look,
             look,
             look_file,
             panels: Vec::new(),
             scroll: HashMap::new(),
+            portals: HashMap::new(),
+            filters: HashMap::new(),
+            assignments: HashMap::new(),
+            hidden: false,
+            peeking: false,
+            desktops: desktops::Desktops::default(),
+            desktop_tx,
+            desktop_rx,
+            desktop_pending: false,
+            desktop_watch: false,
+            daily_backup: false,
+            backup_date: None,
             drag: None,
+            reference_drag: None,
             drawing: None,
             last_tick: now,
             frame_clock: None,
@@ -431,9 +541,96 @@ impl App {
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if self.layout != self.recorded {
+            if self.daily_backup && self.path.is_file() {
+                let (_, date) = system::clock_text();
+                if self.backup_date.as_deref() != Some(&date) {
+                    let path = self
+                        .path
+                        .with_file_name("snapshots")
+                        .join(format!("Automatic {date}.json"));
+                    match if path.is_file() {
+                        Ok(())
+                    } else {
+                        system::save(&path, &self.recorded)
+                    } {
+                        Ok(()) => self.backup_date = Some(date),
+                        Err(error) => eprintln!("RustyFences backup: {error}"),
+                    }
+                }
+            }
+            if self.undo.len() == 20 {
+                self.undo.pop_front();
+            }
+            self.undo
+                .push_back(std::mem::replace(&mut self.recorded, self.layout.clone()));
+            self.redo.clear();
+        }
+        self.write_layout()
+    }
+
+    fn write_layout(&mut self) -> Result<(), String> {
         self.dirty = true;
         system::save(&self.path, &self.layout)?;
         self.dirty = false;
+        Ok(())
+    }
+
+    fn restore(&mut self, layout: Layout) -> Result<(), String> {
+        self.layout = layout;
+        self.recorded = self.layout.clone();
+        self.scroll.clear();
+        self.portals.clear();
+        self.filters.clear();
+        self.refresh_look();
+        self.update_assignments();
+        self.recreate_panels()?;
+        self.write_layout()
+    }
+
+    fn recreate_panels(&mut self) -> Result<(), String> {
+        self.drag = None;
+        self.reference_drag = None;
+        for mut panel in self.panels.drain(..) {
+            panel.backdrop = None;
+            window::destroy(panel.hwnd, true);
+        }
+        self.reconcile()
+    }
+
+    fn poll_desktops(&mut self) {
+        if self.desktop_watch && !self.desktop_pending {
+            self.desktop_pending = true;
+            let tx = self.desktop_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(desktops::Desktops::read());
+            });
+        }
+    }
+
+    fn on_desktop(&self, id: &str) -> bool {
+        self.desktops
+            .allows(self.layout.zone(id).and_then(|zone| zone.desktop))
+    }
+
+    fn is_visible(&self, id: &str) -> bool {
+        self.on_desktop(id)
+            && (!self.hidden || self.layout.zone(id).is_some_and(|zone| zone.keep_visible))
+    }
+
+    fn undo(&mut self) -> Result<(), String> {
+        if let Some(layout) = self.undo.pop_back() {
+            self.redo.push(self.layout.clone());
+            self.restore(layout)?;
+        }
+        Ok(())
+    }
+
+    fn redo(&mut self) -> Result<(), String> {
+        if let Some(layout) = self.redo.pop() {
+            self.undo.push_back(self.layout.clone());
+            self.restore(layout)?;
+        }
         Ok(())
     }
 
@@ -488,8 +685,8 @@ impl App {
         let hwnd = window::fence(full).map_err(|error| error.to_string())?;
         let dpi = dpi(hwnd);
         let full = place_zone(zone.bounds, zone.dock, area, dpi);
-        let shown = zone
-            .dock
+        let edge = zone.dock.or(zone.rolled.then_some(Edge::Top));
+        let shown = edge
             .map(|edge| edge.strip(full, px(HEADER, dpi), px(174, dpi)))
             .unwrap_or(full);
         self.panels.push(Panel {
@@ -498,9 +695,10 @@ impl App {
             full,
             shown,
             edge: zone.dock,
+            rolled: zone.rolled,
             dpi,
-            progress: if zone.dock.is_some() { 0. } else { 1. },
-            open: zone.dock.is_none(),
+            progress: if edge.is_some() { 0. } else { 1. },
+            open: edge.is_none(),
             armed: true,
             hover_started: None,
             hover_lost: None,
@@ -523,7 +721,9 @@ impl App {
         // SAFETY: hwnd belongs to this UI thread. The first layered frame was submitted
         // while hidden, before showing the window or starting a companion backdrop.
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if self.is_visible(owner) {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             if software {
                 let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
             }
@@ -532,9 +732,13 @@ impl App {
     }
 
     fn anchor(&self) {
+        if self.peeking {
+            return;
+        }
         let windows: Vec<_> = self
             .panels
             .iter()
+            .filter(|panel| self.is_visible(&panel.id))
             .flat_map(|panel| {
                 std::iter::once(panel.hwnd)
                     .chain(panel.backdrop.as_ref().map(glass::Backdrop::hwnd))
@@ -544,43 +748,88 @@ impl App {
     }
 
     fn refresh_folders(&mut self) {
-        let paths: HashSet<_> = self
+        let mut sources: HashSet<_> = self
             .panels
             .iter()
-            .filter_map(
-                |panel| match &self.layout.zone(self.active(&panel.id))?.content {
-                    ZoneContent::Folder { path } => Some(path.clone()),
-                    _ => None,
-                },
-            )
+            .filter_map(|panel| self.source(self.layout.zone(self.active(&panel.id))?))
             .collect();
+        sources.extend(
+            self.layout
+                .rules
+                .iter()
+                .map(|rule| Source::Folder(rule.source.clone())),
+        );
         self.folders
-            .retain(|path, entry| paths.contains(path) || entry.loading);
-        for path in paths {
-            let folder = self.folders.entry(path.clone()).or_default();
-            if folder.loading {
+            .retain(|source, entry| sources.contains(source) || entry.loading);
+        for source in sources {
+            let folder = self.folders.entry(source.clone()).or_default();
+            let interval = if matches!(source, Source::Smart(_)) {
+                6
+            } else {
+                2
+            };
+            if folder.loading
+                || folder
+                    .scanned
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(interval))
+            {
                 continue;
             }
             folder.loading = true;
             let tx = self.folder_tx.clone();
             std::thread::spawn(move || {
-                let result = std::fs::read_dir(&path)
-                    .map(|entries| {
-                        let mut paths: Vec<_> = entries
-                            .filter_map(Result::ok)
-                            .map(|entry| entry.path())
-                            .collect();
-                        paths.sort_by_cached_key(|path| {
-                            path.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase()
-                        });
-                        paths
-                    })
-                    .map_err(|error| error.to_string());
-                let _ = tx.send((path, result));
+                let result = organize::scan(&source).map_err(|error| error.to_string());
+                let _ = tx.send((source, result));
             });
+        }
+    }
+
+    fn source(&self, zone: &Zone) -> Option<Source> {
+        match &zone.content {
+            ZoneContent::Folder { path } => Some(Source::Folder(
+                self.portals
+                    .get(&zone.id)
+                    .filter(|visit| visit.root() == path)
+                    .map_or_else(|| path.clone(), |visit| visit.path().to_owned()),
+            )),
+            ZoneContent::Smart { search } => Some(Source::Smart(search.clone())),
+            ZoneContent::Group { items }
+                if zone.style.item_view == ItemView::Details || zone.style.sort.uses_metadata() =>
+            {
+                Some(Source::Files(organize::references(items.iter().chain(
+                    self.assignments.get(&zone.id).into_iter().flatten(),
+                ))))
+            }
+            _ => None,
+        }
+    }
+
+    fn update_assignments(&mut self) {
+        self.assignments.clear();
+        let now = SystemTime::now();
+        let mut assigned: HashSet<&PathBuf> = self.layout.rule_exclusions.iter().collect();
+        for zone in &self.layout.zones {
+            if let ZoneContent::Group { items } = &zone.content {
+                assigned.extend(items);
+            }
+        }
+        let sources: HashSet<_> = self.layout.rules.iter().map(|rule| &rule.source).collect();
+        for source in sources {
+            if let Some(folder) = self.folders.get(&Source::Folder(source.clone())) {
+                for item in &folder.entries {
+                    if let Some(target) = organize::route(&self.layout.rules, source, item, now)
+                        && assigned.insert(&item.path)
+                    {
+                        self.assignments
+                            .entry(target.to_owned())
+                            .or_default()
+                            .push(item.path.clone());
+                    }
+                }
+            }
+        }
+        for paths in self.assignments.values_mut() {
+            paths.sort();
         }
     }
 
@@ -607,19 +856,122 @@ impl App {
                     .or_else(|| match &zone.content {
                         ZoneContent::Group { items } => items.first().cloned(),
                         ZoneContent::Folder { path } => Some(path.clone()),
+                        ZoneContent::Smart { search } => Some(search.root.clone()),
+                        _ => None,
                     })
                     .or_else(|| std::env::current_exe().ok()),
                 custom_picture: zone.title_icon.is_some(),
+                accepts_files: matches!(zone.content, ZoneContent::Group { .. }),
             })
             .collect();
         let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
         let scroll = self.scroll.get(active).copied().unwrap_or(0);
-        let (paths, folder, note) = match &zone.content {
-            ZoneContent::Group { items } => (items.clone(), false, None),
-            ZoneContent::Folder { path } => match self.folders.get(path) {
-                Some(folder) => (folder.entries.clone(), true, folder.note.clone()),
-                None => (Vec::new(), true, Some("Loading folder…".into())),
+        let source = self.source(zone);
+        let listing = source.as_ref().and_then(|source| self.folders.get(source));
+        let portal = if let Some(Source::Folder(path)) = &source {
+            let history = self.portals.get(active);
+            Some(Portal {
+                path: path.clone(),
+                back: history.is_some_and(FolderHistory::can_back),
+                forward: history.is_some_and(FolderHistory::can_forward),
+                up: matches!(&zone.content, ZoneContent::Folder { path: root } if root != path),
+            })
+        } else {
+            None
+        };
+        let widget = match &zone.content {
+            ZoneContent::Note { text } => Some(Widget::Note(text.clone())),
+            ZoneContent::Clock => {
+                let (time, date) = system::clock_text();
+                Some(Widget::Clock { time, date })
+            }
+            _ => None,
+        };
+        let (mut paths, mut note) = match &zone.content {
+            ZoneContent::Group { items } => (
+                organize::references(
+                    items
+                        .iter()
+                        .chain(self.assignments.get(active).into_iter().flatten()),
+                ),
+                None,
+            ),
+            ZoneContent::Folder { .. } | ZoneContent::Smart { .. } => match listing {
+                Some(folder) if folder.scanned.is_some() => (
+                    folder
+                        .entries
+                        .iter()
+                        .map(|entry| entry.path.clone())
+                        .collect(),
+                    folder.note.clone(),
+                ),
+                _ => (Vec::new(), Some("Loading files…".into())),
             },
+            _ => (Vec::new(), None),
+        };
+        let query = self.filters.get(active).cloned().unwrap_or_default();
+        if !query.is_empty() {
+            paths.retain(|path| {
+                organize::name_matches(
+                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                    &query,
+                )
+            });
+            if paths.is_empty() && note.is_none() {
+                note = Some("No matching files".into());
+            }
+        }
+        let meta: HashMap<_, _> =
+            if style.item_view == ItemView::Details || style.sort.uses_metadata() {
+                listing
+                    .into_iter()
+                    .flat_map(|listing| &listing.entries)
+                    .map(|entry| (&entry.path, entry))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+        let name_key = |path: &PathBuf| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+        };
+        match style.sort {
+            SortOrder::Manual => {}
+            SortOrder::Name => paths.sort_by_cached_key(name_key),
+            SortOrder::Type => paths.sort_by_cached_key(|path| {
+                (
+                    path.extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase(),
+                    name_key(path),
+                )
+            }),
+            SortOrder::Size => paths.sort_by_cached_key(|path| {
+                (
+                    std::cmp::Reverse(meta.get(path).map(|entry| entry.bytes)),
+                    name_key(path),
+                )
+            }),
+            SortOrder::Date => paths.sort_by_cached_key(|path| {
+                (
+                    std::cmp::Reverse(meta.get(path).and_then(|entry| entry.newest)),
+                    name_key(path),
+                )
+            }),
+        }
+        if style.reverse {
+            paths.reverse();
+        }
+        let details = if style.item_view == ItemView::Details {
+            paths
+                .iter()
+                .map(|path| system::describe_file(path, meta.get(path).copied()))
+                .collect()
+        } else {
+            Vec::new()
         };
         let appearance = self.layout.appearance();
         let show_names = style.show_names.unwrap_or(!appearance.hide_file_names);
@@ -651,7 +1003,12 @@ impl App {
             active: selected,
             paths,
             scroll,
-            folder,
+            folder: !matches!(zone.content, ZoneContent::Group { .. }),
+            portal,
+            widget,
+            query,
+            details,
+            locked: self.layout.zone(&panel.id).is_some_and(|zone| zone.locked),
             note,
             style,
             look,
@@ -664,7 +1021,7 @@ impl App {
             layered: panel.layered,
             title_opacity: appearance.title_opacity,
             show_names,
-            full: panel.edge.is_some().then_some(panel.full),
+            full: panel.roll_edge().is_some().then_some(panel.full),
             compact: panel.compact(),
             dpi: panel.dpi,
         };
@@ -684,6 +1041,19 @@ impl App {
             Command::Create(point) => self.new_fence(point, None, None, false),
             Command::Draw => self.start_drawing(),
             Command::Settings => self.action(self.control, Action::Settings),
+            Command::Peek => self.peek(),
+            Command::ToggleHidden => {
+                self.set_hidden(!self.hidden);
+                Ok(())
+            }
+            Command::DesktopClick => {
+                if self.layout.appearance().desktop_double_click {
+                    self.set_hidden(!self.hidden);
+                }
+                Ok(())
+            }
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
         }
     }
 
@@ -694,6 +1064,28 @@ impl App {
         folder: Option<PathBuf>,
         centered: bool,
     ) -> Result<(), String> {
+        let title = folder
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let content = folder.map_or_else(
+            || ZoneContent::Group { items: Vec::new() },
+            |path| ZoneContent::Folder { path },
+        );
+        self.new_zone(point, drawn, content, title, centered)
+    }
+
+    fn new_zone(
+        &mut self,
+        point: POINT,
+        drawn: Option<Bounds>,
+        content: ZoneContent,
+        title: Option<String>,
+        centered: bool,
+    ) -> Result<(), String> {
+        if self.hidden {
+            self.set_hidden(false);
+        }
         while self
             .layout
             .zone(&format!("fence-{}", self.next_id))
@@ -717,26 +1109,22 @@ impl App {
             width: 340,
             height: 220,
         });
-        let title = folder
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("Fence {}", self.next_id));
+        let title = title.unwrap_or_else(|| format!("Fence {}", self.next_id));
         let bounds = place_zone(bounds, None, area, 96);
         let dock = if !centered {
             bounds.snapped(area, DOCK_DISTANCE)
         } else {
             None
         };
-        let content = folder.map_or_else(
-            || ZoneContent::Group { items: Vec::new() },
-            |path| ZoneContent::Folder { path },
-        );
         self.layout.zones.push(Zone {
             id: id.clone(),
             title,
             bounds,
             dock,
+            rolled: false,
+            locked: false,
+            desktop: None,
+            keep_visible: false,
             content,
             title_icon: None,
             style: Style::default(),
@@ -805,7 +1193,7 @@ impl App {
             }
             Event::TrayRestart => window::tray(self.control, true),
             Event::Tray => {
-                let rows = vec![
+                let mut rows = vec![
                     Row::item("Create fence", Mark::Add, Action::Create),
                     Row::item("Draw fence…", Mark::Draw, Action::Draw),
                     Row::item(
@@ -813,10 +1201,43 @@ impl App {
                         Mark::Icon(Icon::Folder),
                         Action::NewFolder,
                     ),
+                    Self::smart_menu(),
+                    Row::item("Create note…", Mark::Edit, Action::NewNote),
+                    Row::item("Create clock", Mark::Add, Action::NewClock),
+                    Row::Separator,
+                    Row::item("Peek and search…", Mark::Open, Action::Peek),
+                    Row::item(
+                        if self.hidden {
+                            "Show fences"
+                        } else {
+                            "Hide fences"
+                        },
+                        Mark::Icon(Icon::Grid),
+                        Action::ToggleHidden,
+                    ),
+                    Row::group(
+                        "Layout snapshots",
+                        Mark::Stack,
+                        vec![
+                            Row::item("Save snapshot…", Mark::Add, Action::SaveSnapshot),
+                            Row::item("Restore snapshot…", Mark::Reset, Action::RestoreSnapshot),
+                            Row::Separator,
+                            Row::item("Import configuration…", Mark::Open, Action::Import),
+                            Row::item("Export configuration…", Mark::Open, Action::Export),
+                        ],
+                    ),
+                ];
+                if !self.undo.is_empty() {
+                    rows.push(Row::item("Undo layout change", Mark::Reset, Action::Undo));
+                }
+                if !self.redo.is_empty() {
+                    rows.push(Row::item("Redo layout change", Mark::Reset, Action::Redo));
+                }
+                rows.extend([
                     Row::Separator,
                     Row::item("Settings…", Mark::Settings, Action::Settings),
                     Row::item("Exit RustyFences", Mark::Close, Action::Quit),
-                ];
+                ]);
                 if let Some(action) = self.menu(self.control, cursor(), rows) {
                     self.action(self.control, action)?;
                 }
@@ -875,22 +1296,52 @@ impl App {
             Event::Release(hwnd, _) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_end(true)?
             }
+            Event::Release(hwnd, _)
+                if self
+                    .reference_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.release_reference()?;
+            }
             Event::Release(hwnd, point) => self.click(hwnd, point)?,
             Event::Cancel(hwnd) if self.drag.as_ref().is_some_and(|drag| drag.hwnd == hwnd) => {
                 self.drag_end(false)?
             }
+            Event::Cancel(hwnd)
+                if self
+                    .reference_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.hwnd == hwnd) =>
+            {
+                self.reference_drag = None;
+                window::release(hwnd);
+            }
             Event::Double(hwnd, point) => {
-                if let Some((Hit::Item(item), scene)) = self.hit(hwnd, point) {
-                    self.action(hwnd, Action::Open(scene.paths[item].clone()))?;
+                if let Some((hit, scene)) = self.hit(hwnd, point) {
+                    match hit {
+                        Hit::Item(item) => {
+                            self.action(hwnd, Action::Open(scene.paths[item].clone()))?
+                        }
+                        Hit::Title => self.action(hwnd, Action::Roll)?,
+                        Hit::Resize => self.action(hwnd, Action::Fit)?,
+                        Hit::Note(_) | Hit::Body
+                            if matches!(scene.widget, Some(Widget::Note(_))) =>
+                        {
+                            self.action(hwnd, Action::EditNote)?
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::Context(hwnd, point) => {
                 self.context(hwnd, point)?;
                 self.anchor();
             }
-            Event::Drop(hwnd, paths) => {
+            Event::Drop(hwnd, target, paths) => {
                 if let Some(index) = self.index(hwnd) {
-                    let id = self.active(&self.panels[index].id).to_owned();
+                    let id =
+                        target.unwrap_or_else(|| self.active(&self.panels[index].id).to_owned());
                     if let Some(Zone {
                         content: ZoneContent::Group { items },
                         ..
@@ -902,11 +1353,14 @@ impl App {
                                 .into_iter()
                                 .filter(|path| path.is_absolute() && known.insert(path.clone())),
                         );
+                        self.update_assignments();
                         self.draw(index);
                         self.save()?;
                     }
                 }
             }
+            Event::Key(hwnd, key) => self.key(hwnd, key)?,
+            Event::Zoom(hwnd, delta) => self.zoom(hwnd, delta)?,
             Event::Wheel(hwnd, delta) => {
                 if let Some(index) = self.index(hwnd) {
                     let id = self.active(&self.panels[index].id).to_owned();
@@ -946,7 +1400,20 @@ impl App {
         let Some((hit, scene)) = self.hit(hwnd, point) else {
             return;
         };
-        if matches!(hit, Hit::Title | Hit::Resize | Hit::Tab(_)) {
+        window::focus(hwnd);
+        if !scene.folder
+            && let Hit::Item(item) = hit
+        {
+            self.reference_drag = Some(ReferenceDrag {
+                hwnd,
+                start: cursor(),
+                id: scene.tabs[scene.active].id.clone(),
+                path: scene.paths[item].clone(),
+            });
+            window::capture(hwnd);
+            return;
+        }
+        if !scene.locked && matches!(hit, Hit::Title | Hit::Resize | Hit::Tab(_)) {
             self.drag = Some(Drag {
                 hwnd,
                 start: cursor(),
@@ -960,6 +1427,46 @@ impl App {
             });
             window::capture(hwnd);
         }
+    }
+
+    fn release_reference(&mut self) -> Result<(), String> {
+        let Some(drag) = self.reference_drag.take() else {
+            return Ok(());
+        };
+        window::release(drag.hwnd);
+        let point = cursor();
+        if point
+            .x
+            .abs_diff(drag.start.x)
+            .max(point.y.abs_diff(drag.start.y))
+            < 5
+        {
+            return Ok(());
+        }
+        let target = self
+            .panels
+            .iter()
+            .rev()
+            .filter(|panel| self.on_desktop(&panel.id))
+            .find_map(|panel| {
+                if !panel.shown.contains(point.x, point.y) {
+                    return None;
+                }
+                let p = window::local(panel.hwnd, point);
+                let scene = window::scene(panel.hwnd)?;
+                let id = scene.drop_tab(view::client(panel.hwnd), p.x, p.y)?;
+                (id != drag.id).then(|| id.to_owned())
+            });
+        if let Some(target) = target {
+            self.action(
+                drag.hwnd,
+                Action::MoveReference {
+                    path: drag.path,
+                    target,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn click(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
@@ -987,6 +1494,17 @@ impl App {
                 }
                 self.anchor();
             }
+            Hit::Back => self.action(hwnd, Action::Navigate(Navigate::Back))?,
+            Hit::Forward => self.action(hwnd, Action::Navigate(Navigate::Forward))?,
+            Hit::Up => self.action(hwnd, Action::Navigate(Navigate::Up))?,
+            Hit::Note(line) => {
+                if let Some(index) = self.index(hwnd) {
+                    self.toggle_note_line(index, line)?;
+                }
+            }
+            Hit::Tab(tab) if scene.locked => {
+                self.action(hwnd, Action::Tab(scene.tabs[tab].id.clone()))?
+            }
             _ => {}
         }
         Ok(())
@@ -1008,7 +1526,7 @@ impl App {
             .iter()
             .position(|panel| panel.hwnd == drag.hwnd)
             .expect("dragged panel");
-        let panel = &mut self.panels[index];
+        let panel = &self.panels[index];
         let mut next = drag.base;
         if drag.resize {
             next.width = next
@@ -1023,6 +1541,21 @@ impl App {
             next.x += dx;
             next.y += dy;
         }
+        if !features::override_snap() {
+            next = rustyfences::placement::snap_neighbors(
+                next,
+                self.panels
+                    .iter()
+                    .filter(|other| other.hwnd != drag.hwnd)
+                    .map(|other| other.shown),
+                px(11, panel.dpi),
+                px(8, panel.dpi) as i32,
+                drag.resize,
+            );
+            next.width = next.width.max(px(MIN_WIDTH, panel.dpi));
+            next.height = next.height.max(px(MIN_HEIGHT, panel.dpi));
+        }
+        let panel = &mut self.panels[index];
         panel.open = true;
         panel.progress = 1.;
         let compact = panel.edge.take().is_some();
@@ -1092,10 +1625,12 @@ impl App {
                 system::work_at(point)
             };
             let fitted = place_zone(panel.full, None, area, panel.dpi);
-            let edge = fitted.snapped(area, px(DOCK_DISTANCE, panel.dpi));
+            let edge = (!features::override_snap())
+                .then(|| fitted.snapped(area, px(DOCK_DISTANCE, panel.dpi)))
+                .flatten();
             panel.full = edge.map(|edge| edge.anchor(fitted, area)).unwrap_or(fitted);
             panel.edge = edge;
-            panel.open = edge.is_none();
+            panel.open = panel.roll_edge().is_none();
             panel.armed = false;
             panel.hover_started = None;
             panel.hover_lost = None;
@@ -1181,10 +1716,136 @@ impl App {
                 rows.push(Row::item(
                     "Remove from fence",
                     Mark::Remove,
-                    Action::RemoveItem(path),
+                    Action::RemoveItem(path.clone()),
                 ));
+                if path.extension().is_some() {
+                    rows.push(Row::item(
+                        "Auto-file this type from its folder",
+                        Mark::Sort,
+                        Action::Rule(path.clone()),
+                    ));
+                }
+                let active = self.active(&self.panels[index].id);
+                let targets: Vec<_> = self
+                    .layout
+                    .zones
+                    .iter()
+                    .filter(|zone| {
+                        zone.id != active && matches!(zone.content, ZoneContent::Group { .. })
+                    })
+                    .map(|zone| {
+                        Row::item(
+                            zone.title.clone(),
+                            Mark::Icon(zone.style.icon),
+                            Action::MoveReference {
+                                path: path.clone(),
+                                target: zone.id.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                if !targets.is_empty() {
+                    rows.push(Row::group("Move reference to fence", Mark::Stack, targets));
+                }
             }
             rows.push(Row::Separator);
+        }
+        if let Some(portal) = &scene.portal {
+            if portal.back {
+                rows.push(Row::item(
+                    "Go back",
+                    Mark::Back,
+                    Action::Navigate(Navigate::Back),
+                ));
+            }
+            if portal.forward {
+                rows.push(Row::item(
+                    "Go forward",
+                    Mark::Open,
+                    Action::Navigate(Navigate::Forward),
+                ));
+            }
+            if portal.up {
+                rows.push(Row::item(
+                    "Go up",
+                    Mark::Open,
+                    Action::Navigate(Navigate::Up),
+                ));
+            }
+            rows.push(Row::item(
+                "Open current folder in RustyFiles",
+                Mark::Open,
+                Action::Explorer(portal.path.clone()),
+            ));
+            rows.push(Row::Separator);
+        }
+        let panel = &self.panels[index];
+        if panel.edge.is_none() {
+            rows.push(Row::item(
+                if panel.rolled {
+                    "Keep expanded"
+                } else {
+                    "Roll up"
+                },
+                Mark::Draw,
+                Action::Roll,
+            ));
+        }
+        rows.push(Row::choice(
+            "Lock position and size",
+            Mark::Draw,
+            scene.locked,
+            Action::Lock,
+        ));
+        rows.push(Row::choice(
+            "Stay visible when fences are hidden",
+            Mark::Icon(Icon::Grid),
+            self.layout
+                .zone(&panel.id)
+                .is_some_and(|zone| zone.keep_visible),
+            Action::KeepVisible,
+        ));
+        if !self.desktops.listed.is_empty() || self.desktops.current.is_some() {
+            let current = self.layout.zone(&panel.id).and_then(|zone| zone.desktop);
+            let mut rows_for_desktop = vec![Row::choice(
+                "All desktops",
+                Mark::Icon(Icon::Grid),
+                current.is_none(),
+                Action::Desktop(None),
+            )];
+            let mut choices = self.desktops.listed.clone();
+            if let Some(id) = self.desktops.current
+                && !choices.contains(&id)
+            {
+                choices.push(id);
+            }
+            rows_for_desktop.extend(choices.into_iter().enumerate().map(|(i, id)| {
+                let label = if self.desktops.current == Some(id) {
+                    format!("Desktop {} (current)", i + 1)
+                } else {
+                    format!("Desktop {}", i + 1)
+                };
+                Row::choice(
+                    label,
+                    Mark::Icon(Icon::Grid),
+                    current == Some(id),
+                    Action::Desktop(Some(id)),
+                )
+            }));
+            rows.push(Row::group(
+                "Virtual desktop",
+                Mark::Icon(Icon::Grid),
+                rows_for_desktop,
+            ));
+        }
+        if !scene.locked {
+            rows.push(Row::item("Fit to content", Mark::Draw, Action::Fit));
+        }
+        if matches!(scene.widget, Some(Widget::Note(_))) {
+            rows.push(Row::item("Edit note…", Mark::Edit, Action::EditNote));
+        }
+        if scene.widget.is_none() {
+            rows.push(Row::item("Filter files…", Mark::Sort, Action::Filter));
         }
         rows.extend([
             Row::item("Rename…", Mark::Edit, Action::Rename),
@@ -1224,6 +1885,14 @@ impl App {
                         style.item_view == ItemView::List,
                         Action::View(ItemView::List),
                     ),
+                    Row::choice(
+                        "Details",
+                        Mark::Sort,
+                        style.item_view == ItemView::Details,
+                        Action::View(ItemView::Details),
+                    ),
+                    Row::item("Smaller icons", Mark::Draw, Action::SmallIcons),
+                    Row::item("Larger icons", Mark::Draw, Action::LargeIcons),
                 ],
             ),
             Row::group(
@@ -1271,20 +1940,52 @@ impl App {
         if !other.is_empty() {
             rows.push(Row::group("Stack with", Mark::Stack, other));
         }
-        if scene.folder || scene.paths.is_empty() {
+        if scene.widget.is_none()
+            && (scene.portal.is_some() || !scene.folder && scene.paths.is_empty())
+        {
             rows.push(Row::item(
                 "Choose folder…",
                 Mark::Icon(Icon::Folder),
                 Action::Folder,
             ));
         }
-        if !scene.folder && scene.paths.len() > 1 {
-            rows.push(Row::item("Sort by name", Mark::Sort, Action::Sort));
+        if scene.widget.is_none() {
+            let mut sorts: Vec<_> = [
+                ("Default order", SortOrder::Manual),
+                ("Name", SortOrder::Name),
+                ("Type", SortOrder::Type),
+                ("Size", SortOrder::Size),
+                ("Date", SortOrder::Date),
+            ]
+            .into_iter()
+            .map(|(label, sort)| {
+                Row::choice(label, Mark::Sort, style.sort == sort, Action::Sort(sort))
+            })
+            .collect();
+            sorts.push(Row::choice(
+                "Reverse order",
+                Mark::Sort,
+                style.reverse,
+                Action::ReverseSort,
+            ));
+            rows.push(Row::group("Sort by", Mark::Sort, sorts));
+        }
+        if !scene.folder {
+            rows.push(Row::item("Add sorting rule…", Mark::Sort, Action::NewRule));
+            let active = self.active(&self.panels[index].id);
+            if self.layout.rules.iter().any(|rule| rule.target == active) {
+                rows.push(Row::item(
+                    "Remove this fence’s sorting rules",
+                    Mark::Remove,
+                    Action::ClearRules,
+                ));
+            }
         }
         rows.extend([
             Row::Separator,
             Row::item("Create fence", Mark::Add, Action::Create),
             Row::item("Draw fence…", Mark::Draw, Action::Draw),
+            Self::smart_menu(),
             Row::item("Settings…", Mark::Settings, Action::Settings),
             Row::item("Remove fence", Mark::Remove, Action::Remove),
         ]);
@@ -1296,6 +1997,23 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn smart_menu() -> Row<Action> {
+        Row::group(
+            "Create smart fence",
+            Mark::Icon(Icon::Folder),
+            [
+                ("Recent files…", SmartPreset::Recent),
+                ("Large files…", SmartPreset::Large),
+                ("Images…", SmartPreset::Images),
+                ("PDF documents…", SmartPreset::Pdf),
+                ("Custom search…", SmartPreset::Custom),
+            ]
+            .into_iter()
+            .map(|(name, preset)| Row::item(name, Mark::Sort, Action::Smart(preset)))
+            .collect(),
+        )
     }
 
     fn menu<T>(&self, owner: HWND, point: POINT, rows: Vec<Row<T>>) -> Option<T> {
@@ -1315,6 +2033,53 @@ impl App {
         match action {
             Action::Create => return self.new_fence(cursor(), None, None, true),
             Action::Draw => return self.command(Command::Draw),
+            Action::Undo => return self.undo(),
+            Action::Redo => return self.redo(),
+            Action::Peek => return self.peek(),
+            Action::ToggleHidden => {
+                self.set_hidden(!self.hidden);
+                return Ok(());
+            }
+            Action::SaveSnapshot => return self.snapshot(hwnd, true),
+            Action::RestoreSnapshot => return self.snapshot(hwnd, false),
+            Action::Import => return self.import(hwnd),
+            Action::Export => {
+                if let Some(path) = system::pick_export(hwnd) {
+                    system::save(&path, &self.layout)?;
+                }
+                return Ok(());
+            }
+            Action::Smart(preset) => return self.smart(hwnd, preset),
+            Action::NewNote => {
+                if let Some(text) = interface::text(
+                    &self.look,
+                    "Create note",
+                    String::new(),
+                    "Write a note or start a to-do with [ ]",
+                    true,
+                ) {
+                    if text.len() > 32768 {
+                        return Err("The note is longer than 32 KB.".into());
+                    }
+                    return self.new_zone(
+                        cursor(),
+                        None,
+                        ZoneContent::Note { text },
+                        Some("Notes".into()),
+                        true,
+                    );
+                }
+                return Ok(());
+            }
+            Action::NewClock => {
+                return self.new_zone(
+                    cursor(),
+                    None,
+                    ZoneContent::Clock,
+                    Some("Clock".into()),
+                    true,
+                );
+            }
             Action::Settings => {
                 if let Some(look) = self.look_file.refresh() {
                     self.host_look = look;
@@ -1345,7 +2110,13 @@ impl App {
                 }
                 return Ok(());
             }
-            Action::Open(path) => {
+            Action::Open(path)
+                if path.is_dir()
+                    && self.portal_visit(hwnd, |history| history.open(path.clone())) =>
+            {
+                return Ok(());
+            }
+            Action::Open(path) | Action::Explorer(path) => {
                 return if system::open_path(hwnd, &path) {
                     Ok(())
                 } else {
@@ -1359,6 +2130,110 @@ impl App {
         };
         let owner = self.panels[index].id.clone();
         let active = self.active(&owner).to_owned();
+        match action {
+            Action::Filter => {
+                let initial = self.filters.get(&active).cloned().unwrap_or_default();
+                if let Some(text) = interface::text(
+                    &self.look,
+                    "Filter this fence",
+                    initial,
+                    "Type part of a file name",
+                    false,
+                ) {
+                    self.filters.insert(active.clone(), text.trim().to_owned());
+                    self.scroll.remove(&active);
+                    self.draw(index);
+                }
+                return Ok(());
+            }
+            Action::Navigate(direction) => {
+                self.portal_visit(hwnd, |history| match direction {
+                    Navigate::Back => history.back(),
+                    Navigate::Forward => history.forward(),
+                    Navigate::Up => history.up(),
+                });
+                return Ok(());
+            }
+            Action::Roll => {
+                let panel = &mut self.panels[index];
+                if panel.edge.is_some() {
+                    return Ok(());
+                }
+                panel.rolled = !panel.rolled;
+                panel.open = !panel.rolled;
+                panel.armed = false;
+                panel.hover_started = None;
+                panel.hover_lost = None;
+                self.layout.zone_mut(&owner).expect("panel owner").rolled = panel.rolled;
+                self.draw(index);
+                return self.save();
+            }
+            Action::Lock => {
+                let zone = self.layout.zone_mut(&owner).expect("panel owner");
+                zone.locked = !zone.locked;
+                self.draw(index);
+                return self.save();
+            }
+            Action::KeepVisible => {
+                let zone = self.layout.zone_mut(&owner).expect("panel owner");
+                zone.keep_visible = !zone.keep_visible;
+                self.set_hidden(self.hidden);
+                return self.save();
+            }
+            Action::Desktop(desktop) => {
+                self.layout.zone_mut(&owner).expect("panel owner").desktop = desktop;
+                self.set_hidden(self.hidden);
+                return self.save();
+            }
+            Action::Fit => return self.fit(index),
+            Action::SmallIcons => return self.zoom(hwnd, -120),
+            Action::LargeIcons => return self.zoom(hwnd, 120),
+            Action::Rule(ref path) => return self.add_rule(hwnd, &active, Some(path)),
+            Action::NewRule => return self.add_rule(hwnd, &active, None),
+            Action::ClearRules => {
+                self.layout.rules.retain(|rule| rule.target != active);
+            }
+            Action::EditNote => {
+                let zone = self.layout.zone_mut(&active).expect("active fence");
+                if let ZoneContent::Note { text } = &mut zone.content
+                    && let Some(value) = interface::text(
+                        &self.look,
+                        "Edit note",
+                        text.clone(),
+                        "Start a to-do with [ ]",
+                        true,
+                    )
+                {
+                    if value.len() > 32768 {
+                        return Err("The note is longer than 32 KB.".into());
+                    }
+                    *text = value;
+                    self.scroll.remove(&active);
+                }
+            }
+            Action::MoveReference {
+                ref path,
+                ref target,
+            } => {
+                if let Some(Zone {
+                    content: ZoneContent::Group { items },
+                    ..
+                }) = self.layout.zone_mut(target)
+                {
+                    if !items.contains(path) {
+                        items.push(path.clone());
+                    }
+                    if let Some(Zone {
+                        content: ZoneContent::Group { items },
+                        ..
+                    }) = self.layout.zone_mut(&active)
+                    {
+                        items.retain(|item| item != path);
+                    }
+                }
+            }
+            _ => {}
+        }
         if let Action::Merge(target) = &action {
             self.layout.merge(&owner, target);
         } else if let Action::Tab(id) = &action {
@@ -1412,27 +2287,26 @@ impl App {
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
+                        self.portals.remove(&active);
+                        self.scroll.remove(&active);
+                        self.layout.rules.retain(|rule| rule.target != active);
                     }
                 }
                 Action::RemoveItem(path) => {
                     if let ZoneContent::Group { items } = &mut zone.content {
                         items.retain(|item| item != &path);
+                        if !self.layout.rule_exclusions.contains(&path) {
+                            self.layout.rule_exclusions.push(path);
+                        }
                     }
                 }
-                Action::Sort => {
-                    if let ZoneContent::Group { items } = &mut zone.content {
-                        items.sort_by_cached_key(|path| {
-                            path.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase()
-                        });
-                    }
-                }
+                Action::Sort(sort) => zone.style.sort = sort,
+                Action::ReverseSort => zone.style.reverse = !zone.style.reverse,
                 _ => {}
             }
         }
         self.scroll.retain(|id, _| self.layout.zone(id).is_some());
+        self.update_assignments();
         self.reconcile()?;
         self.save()
     }
@@ -1496,7 +2370,23 @@ impl App {
             && self.drag.is_none()
         {
             self.last_desktop = now;
+            self.poll_desktops();
             self.anchor();
+        }
+        if let Ok(desktops) = self.desktop_rx.try_recv() {
+            self.desktop_pending = false;
+            if self.desktops.current != desktops.current {
+                let initial = self.desktops.current.is_none();
+                self.desktops = desktops;
+                if initial {
+                    self.set_hidden(self.hidden);
+                } else {
+                    self.recreate_panels()?;
+                }
+            } else if self.desktops != desktops {
+                self.desktops = desktops;
+                self.set_hidden(self.hidden);
+            }
         }
         let mut refresh = icons::collect();
         if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
@@ -1507,31 +2397,42 @@ impl App {
                 refresh = true;
             }
             self.refresh_folders();
+            refresh |= self
+                .layout
+                .zones
+                .iter()
+                .any(|zone| matches!(zone.content, ZoneContent::Clock));
             if self.dirty && system::save(&self.path, &self.layout).is_ok() {
                 self.dirty = false;
             }
         }
+        let mut listings_changed = false;
         while let Ok((path, result)) = self.folder_rx.try_recv() {
             if let Some(folder) = self.folders.get_mut(&path) {
                 folder.loading = false;
+                let first = folder.scanned.is_none();
+                folder.scanned = Some(now);
                 let (entries, note) = match result {
                     Ok(paths) => (paths, None),
                     Err(error) => (Vec::new(), Some(error)),
                 };
-                refresh |= entries != folder.entries || note != folder.note;
+                listings_changed |= first || entries != folder.entries || note != folder.note;
                 folder.entries = entries;
                 folder.note = note;
             }
+        }
+        if listings_changed {
+            self.update_assignments();
+            refresh = true;
         }
         let point = cursor();
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };
         self.tick_panels(now, time, point, under, refresh);
         if let Some(clock) = &self.frame_clock
-            && self
-                .panels
-                .iter()
-                .any(|panel| panel.edge.is_some() && panel.progress > 0. && panel.progress < 1.)
+            && self.panels.iter().any(|panel| {
+                panel.roll_edge().is_some() && panel.progress > 0. && panel.progress < 1.
+            })
         {
             self.frame_pending = true;
             clock.request();
@@ -1544,6 +2445,9 @@ impl App {
         let dark = self.look.dark();
         let animate = self.look.animations();
         for index in 0..self.panels.len() {
+            if !self.is_visible(&self.panels[index].id) {
+                continue;
+            }
             let panel = &mut self.panels[index];
             if self
                 .drag
@@ -1555,7 +2459,7 @@ impl App {
             let material_changed = panel.sync_material(material, dark);
             let hovered = under == panel.hwnd && panel.shown.contains(point.x, point.y);
             let previous = panel.compact();
-            if panel.edge.is_some() {
+            if panel.roll_edge().is_some() {
                 let strip = panel.strip();
                 let on_title = hovered && strip.contains(point.x, point.y);
                 if !strip.contains(point.x, point.y) {
@@ -1583,6 +2487,8 @@ impl App {
                 } else {
                     panel.progress = goal;
                 }
+            } else {
+                panel.progress = 1.;
             }
             let next = tween(panel.strip(), panel.full, panel.progress);
             let changed = next != panel.shown;

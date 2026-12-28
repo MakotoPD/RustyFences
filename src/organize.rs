@@ -1,0 +1,324 @@
+//! Search and routing for file references. The predicates and first-match
+//! routing follow PecoFence (Apache-2.0), crates/core/src/rules.rs and smart.rs.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Filter {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wildcard: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+}
+
+impl Filter {
+    pub fn matches(&self, item: &Entry, now: SystemTime) -> bool {
+        let name = item.path.file_name().unwrap_or_default().to_string_lossy();
+        name_matches(&name, &self.name)
+            && (self.extensions.is_empty()
+                || (!item.folder
+                    && self.extensions.iter().any(|extension| {
+                        name.to_lowercase().ends_with(&format!(
+                            ".{}",
+                            extension.trim_start_matches('.').to_lowercase()
+                        ))
+                    })))
+            && (self.wildcard.is_empty() || glob_match(&self.wildcard, &name))
+            && self
+                .min_bytes
+                .is_none_or(|size| !item.folder && item.bytes >= size)
+            && self.days.is_none_or(|days| {
+                item.newest.is_some_and(|date| {
+                    now.duration_since(date).unwrap_or_default()
+                        <= Duration::from_secs(u64::from(days) * 86400)
+                })
+            })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.days != Some(0)
+            && self
+                .extensions
+                .iter()
+                .all(|ext| !ext.trim_matches('.').trim().is_empty())
+    }
+}
+
+pub fn name_matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|term| name.contains(&term.to_lowercase()))
+}
+
+// PecoFence's case-insensitive * and ? matching, using a remembered star to
+// avoid recursive backtracking for names matched repeatedly in a folder scan.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<_> = pattern.to_lowercase().chars().collect();
+    let t: Vec<_> = text.to_lowercase().chars().collect();
+    let (mut i, mut j) = (0, 0);
+    let mut star = None;
+    while j < t.len() {
+        match p.get(i) {
+            Some('*') => {
+                i += 1;
+                star = Some((i, j));
+            }
+            Some(ch) if *ch == '?' || *ch == t[j] => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                let Some((after, at)) = star.as_mut() else {
+                    return false;
+                };
+                *at += 1;
+                (i, j) = (*after, *at);
+            }
+        }
+    }
+    p[i..].iter().all(|ch| *ch == '*')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmartSearch {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub filter: Filter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub source: PathBuf,
+    pub target: String,
+    pub filter: Filter,
+}
+
+pub fn route<'a>(
+    rules: &'a [Rule],
+    source: &Path,
+    item: &Entry,
+    now: SystemTime,
+) -> Option<&'a str> {
+    rules
+        .iter()
+        .find(|rule| rule.source == source && rule.filter.matches(item, now))
+        .map(|rule| rule.target.as_str())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Folder(PathBuf),
+    Smart(SmartSearch),
+    Files(Vec<PathBuf>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub folder: bool,
+    pub bytes: u64,
+    pub newest: Option<SystemTime>,
+}
+
+pub fn scan(source: &Source) -> std::io::Result<Vec<Entry>> {
+    let (root, search) = match source {
+        Source::Folder(path) => (path, None),
+        Source::Smart(search) => (&search.root, Some(search)),
+        Source::Files(paths) => {
+            return Ok(paths
+                .iter()
+                .filter_map(|path| {
+                    std::fs::metadata(path).ok().map(|meta| Entry {
+                        path: path.clone(),
+                        folder: meta.is_dir(),
+                        bytes: meta.len(),
+                        newest: meta.modified().ok(),
+                    })
+                })
+                .collect());
+        }
+    };
+    let mut dir = Some(std::fs::read_dir(root)?);
+    let mut dirs = VecDeque::new();
+    let now = SystemTime::now();
+    let mut entries = Vec::new();
+    let mut visited = 0;
+    'scan: while let Some(current) = dir.take() {
+        for item in current.filter_map(Result::ok) {
+            visited += 1;
+            if search.is_some() && visited > 20_000 {
+                break 'scan;
+            }
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            let path = item.path();
+            if file_type.is_dir()
+                && search.is_some_and(|search| search.recursive)
+                && !is_link(&item)
+            {
+                dirs.push_back(path.clone());
+            }
+            let meta = item.metadata().ok();
+            let entry = Entry {
+                path,
+                folder: file_type.is_dir(),
+                bytes: meta.as_ref().map_or(0, std::fs::Metadata::len),
+                newest: meta
+                    .as_ref()
+                    .and_then(|meta| meta.created().ok().max(meta.modified().ok())),
+            };
+            if search.is_none_or(|search| !entry.folder && search.filter.matches(&entry, now)) {
+                entries.push(entry);
+            }
+        }
+        dir = std::iter::from_fn(|| dirs.pop_front()).find_map(|path| std::fs::read_dir(path).ok());
+    }
+    if search.is_some() {
+        entries.sort_by(|a, b| b.newest.cmp(&a.newest).then_with(|| a.path.cmp(&b.path)));
+        entries.truncate(200);
+    } else {
+        entries.sort_by_cached_key(|entry| {
+            entry
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+        });
+    }
+    Ok(entries)
+}
+
+fn is_link(item: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        item.metadata()
+            .map_or(true, |meta| meta.file_attributes() & REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        item.file_type().map_or(true, |kind| kind.is_symlink())
+    }
+}
+
+#[derive(Debug)]
+pub struct FolderHistory {
+    root: PathBuf,
+    visits: Vec<PathBuf>,
+    current: usize,
+}
+
+impl FolderHistory {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            visits: vec![root.clone()],
+            root,
+            current: 0,
+        }
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn path(&self) -> &Path {
+        &self.visits[self.current]
+    }
+    pub fn can_back(&self) -> bool {
+        self.current > 0
+    }
+    pub fn can_forward(&self) -> bool {
+        self.current + 1 < self.visits.len()
+    }
+    pub fn open(&mut self, path: PathBuf) {
+        if path != self.path() && path.starts_with(&self.root) {
+            self.visits.truncate(self.current + 1);
+            self.visits.push(path);
+            self.current += 1;
+        }
+    }
+    pub fn back(&mut self) {
+        self.current = self.current.saturating_sub(1);
+    }
+    pub fn forward(&mut self) {
+        self.current = (self.current + 1).min(self.visits.len() - 1);
+    }
+    pub fn up(&mut self) {
+        if let Some(parent) = self.path().parent().filter(|_| self.path() != self.root) {
+            self.open(parent.to_owned());
+        }
+    }
+}
+
+pub fn references<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths.filter(|path| seen.insert(*path)).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_and_first_rule_match_case_insensitively() {
+        let entry = Entry {
+            path: "Invoice-March.PDF".into(),
+            folder: false,
+            bytes: 42,
+            newest: None,
+        };
+        let source = PathBuf::from("inbox");
+        let rules = [
+            Rule {
+                source: source.clone(),
+                target: "invoice".into(),
+                filter: Filter {
+                    wildcard: "invoice-*.pdf".into(),
+                    ..Filter::default()
+                },
+            },
+            Rule {
+                source: source.clone(),
+                target: "all".into(),
+                filter: Filter::default(),
+            },
+        ];
+        assert_eq!(
+            route(&rules, &source, &entry, SystemTime::now()),
+            Some("invoice")
+        );
+        assert!(glob_match("t?*.txt", "Text.TXT"));
+        assert!(!glob_match("*.pdf", "Image.png"));
+    }
+
+    #[test]
+    fn history_stays_at_the_root_and_a_new_visit_clears_forward_history() {
+        let root = PathBuf::from("root");
+        let mut history = FolderHistory::new(root.clone());
+        history.up();
+        assert_eq!(history.path(), root);
+        history.open(root.join("one"));
+        history.back();
+        assert!(history.can_forward());
+        history.open(root.join("two"));
+        assert!(!history.can_forward());
+        history.up();
+        assert_eq!(history.path(), root);
+    }
+}

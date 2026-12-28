@@ -1,3 +1,4 @@
+mod find;
 mod menu;
 mod settings;
 mod surface;
@@ -11,6 +12,11 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 enum Request {
+    Find {
+        look: Look,
+        mode: find::Mode,
+        reply: mpsc::Sender<find::Choice>,
+    },
     Menu {
         rows: Vec<menu::Entry>,
         look: Look,
@@ -28,6 +34,7 @@ enum Request {
 
 fn serve(app: &mut App, request: Request) {
     match request {
+        Request::Find { look, mode, reply } => find::show(app, look, mode, reply),
         Request::Menu {
             rows,
             look,
@@ -41,6 +48,39 @@ fn serve(app: &mut App, request: Request) {
             available,
             reply,
         } => settings::show(app, appearance, host, available, reply),
+    }
+}
+
+pub fn text(
+    look: &Look,
+    title: &'static str,
+    initial: String,
+    hint: &'static str,
+    multiline: bool,
+) -> Option<String> {
+    match request(|reply| Request::Find {
+        look: look.clone(),
+        mode: find::Mode::Text {
+            title,
+            initial,
+            hint,
+            multiline,
+        },
+        reply,
+    })? {
+        find::Choice::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+pub fn find(look: &Look, paths: Vec<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    match request(|reply| Request::Find {
+        look: look.clone(),
+        mode: find::Mode::Search(paths),
+        reply,
+    })? {
+        find::Choice::Path(path) => Some(path),
+        _ => None,
     }
 }
 

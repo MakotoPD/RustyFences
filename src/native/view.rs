@@ -20,6 +20,21 @@ pub struct Tab {
     pub icon: Icon,
     pub image: Option<PathBuf>,
     pub custom_picture: bool,
+    pub accepts_files: bool,
+}
+
+#[derive(Clone)]
+pub struct Portal {
+    pub path: PathBuf,
+    pub back: bool,
+    pub forward: bool,
+    pub up: bool,
+}
+
+#[derive(Clone)]
+pub enum Widget {
+    Note(String),
+    Clock { time: String, date: String },
 }
 
 #[derive(Clone)]
@@ -29,6 +44,11 @@ pub struct Scene {
     pub paths: Vec<PathBuf>,
     pub scroll: usize,
     pub folder: bool,
+    pub portal: Option<Portal>,
+    pub widget: Option<Widget>,
+    pub query: String,
+    pub details: Vec<String>,
+    pub locked: bool,
     pub note: Option<String>,
     pub style: Style,
     pub look: Look,
@@ -48,6 +68,10 @@ pub enum Hit {
     Menu,
     Tabs,
     Tab(usize),
+    Back,
+    Forward,
+    Up,
+    Note(usize),
     Item(usize),
     Resize,
     Body,
@@ -121,7 +145,16 @@ impl Scene {
     }
 
     fn item_top(&self) -> u32 {
-        px(HEADER + 6, self.dpi)
+        px(
+            HEADER
+                + 6
+                + if self.portal.is_some() || !self.query.is_empty() {
+                    30
+                } else {
+                    0
+                },
+            self.dpi,
+        )
     }
 
     fn row_height(&self) -> u32 {
@@ -131,21 +164,27 @@ impl Scene {
 
     fn item_grid(&self, width: u32) -> ItemGrid {
         let p = |d| px(d, self.dpi);
+        let icon = self
+            .style
+            .icon_size
+            .map(u32::from)
+            .unwrap_or(if self.look.compact_items { 40 } else { 48 })
+            .clamp(24, 96);
         match self.style.item_view {
             ItemView::Grid => ItemGrid::new(
                 width,
                 p(9),
-                p(if self.look.compact_items { 75 } else { 89 }),
+                p((icon + 23).max(if self.look.compact_items { 75 } else { 89 })),
                 if self.show_names {
-                    p(if self.look.compact_items { 63 } else { 74 }).max(
-                        p(if self.look.compact_items { 47 } else { 55 })
-                            + self.look.text_px(16, self.dpi),
-                    )
+                    p(if self.look.compact_items { 63 } else { 74 })
+                        .max(p(icon + 10) + self.look.text_px(16, self.dpi))
                 } else {
-                    p(if self.look.compact_items { 50 } else { 58 })
+                    p(icon + 10)
                 },
             ),
-            ItemView::List => ItemGrid::new(width, p(8), u32::MAX, self.row_height()),
+            ItemView::List | ItemView::Details => {
+                ItemGrid::new(width, p(8), u32::MAX, self.row_height())
+            }
         }
     }
 
@@ -158,7 +197,7 @@ impl Scene {
             return Hit::Title;
         }
         let grip = px(16, self.dpi);
-        if x >= b.width.saturating_sub(grip) && y >= b.height.saturating_sub(grip) {
+        if !self.locked && x >= b.width.saturating_sub(grip) && y >= b.height.saturating_sub(grip) {
             return Hit::Resize;
         }
         if y < px(HEADER, self.dpi) {
@@ -179,6 +218,20 @@ impl Scene {
             }
             return Hit::Title;
         }
+        if y < self.item_top()
+            && let Some(portal) = &self.portal
+        {
+            let p = |value| px(value, self.dpi);
+            return match x {
+                x if x < p(30) && portal.back => Hit::Back,
+                x if (p(30)..p(57)).contains(&x) && portal.forward => Hit::Forward,
+                x if (p(57)..p(83)).contains(&x) && portal.up => Hit::Up,
+                _ => Hit::Body,
+            };
+        }
+        if matches!(self.widget, Some(Widget::Note(_))) && y >= self.item_top() {
+            return Hit::Note(self.scroll + ((y - self.item_top()) / self.row_height()) as usize);
+        }
         let grid = self.item_grid(b.width);
         if let Some(index) = grid.at(x, y, self.item_top()) {
             let item = self.scroll * grid.columns as usize + index;
@@ -190,10 +243,40 @@ impl Scene {
     }
 
     pub fn max_scroll(&self, bounds: Bounds) -> usize {
+        if let Some(Widget::Note(text)) = &self.widget {
+            let rows = bounds.height.saturating_sub(self.item_top()) / self.row_height();
+            return text.lines().count().saturating_sub(rows.max(1) as usize);
+        }
         self.item_grid(bounds.width).max_scroll(
             self.paths.len(),
             bounds.height.saturating_sub(self.item_top()),
         )
+    }
+
+    pub fn fit_height(&self, width: u32) -> u32 {
+        let grid = self.item_grid(width);
+        let height = match &self.widget {
+            Some(Widget::Note(text)) => text.lines().count().max(1) as u32 * self.row_height(),
+            Some(Widget::Clock { .. }) => px(92, self.dpi),
+            None => self.paths.len().div_ceil(grid.columns as usize).max(1) as u32 * grid.height,
+        };
+        self.item_top()
+            .saturating_add(height)
+            .saturating_add(px(10, self.dpi))
+    }
+
+    pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<&str> {
+        if self.compact.is_some() {
+            return None;
+        }
+        let index = match self.hit(bounds, x, y) {
+            Hit::Tab(index) => index,
+            _ => self.active,
+        };
+        self.tabs
+            .get(index)
+            .filter(|tab| tab.accepts_files)
+            .map(|tab| tab.id.as_str())
     }
 }
 
@@ -456,7 +539,103 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
     }
 
-    if scene.paths.is_empty() || scene.note.is_some() {
+    if let Some(portal) = &scene.portal {
+        for (x, arrow, enabled) in [
+            (6, "‹", portal.back),
+            (32, "›", portal.forward),
+            (58, "↑", portal.up),
+        ] {
+            if enabled {
+                labels.draw_aligned(
+                    block(p(x), heading, p(24), p(30)),
+                    arrow,
+                    label_color,
+                    true,
+                    DT_CENTER,
+                );
+            }
+        }
+        let location = portal
+            .path
+            .file_name()
+            .unwrap_or(portal.path.as_os_str())
+            .to_string_lossy();
+        let line = if scene.query.is_empty() {
+            location.into_owned()
+        } else {
+            format!("{location} · {}", scene.query)
+        };
+        labels.draw(
+            block(p(86), heading, b.width.saturating_sub(p(91)), p(30)),
+            &line,
+            label_color,
+            false,
+        );
+    } else if !scene.query.is_empty() {
+        labels.draw(
+            block(p(12), heading, b.width.saturating_sub(p(24)), p(30)),
+            &scene.query,
+            label_color,
+            false,
+        );
+    }
+    if let Some(widget) = &scene.widget {
+        let top = scene.item_top();
+        match widget {
+            Widget::Note(value) => {
+                if value.is_empty() {
+                    labels.draw(
+                        block(p(12), top, b.width.saturating_sub(p(24)), row_height),
+                        "Double-click to edit the note",
+                        label_color,
+                        false,
+                    );
+                }
+                for (i, line) in value.lines().skip(scene.scroll).enumerate() {
+                    let y = top + i as u32 * row_height;
+                    if y >= b.height {
+                        break;
+                    }
+                    let line = if let Some(task) = line.strip_prefix("[ ]") {
+                        format!("□ {task}")
+                    } else if let Some(task) = line.strip_prefix("[x]") {
+                        format!("✓ {task}")
+                    } else {
+                        line.into()
+                    };
+                    labels.draw(
+                        block(p(12), y, b.width.saturating_sub(p(24)), row_height),
+                        &line,
+                        label_color,
+                        false,
+                    );
+                }
+            }
+            Widget::Clock { time, date } => {
+                let mut clock_look = scene.look.clone();
+                clock_look.text_percent = 175;
+                let large = Text {
+                    dc: labels.dc,
+                    look: &clock_look,
+                    dpi: scene.dpi,
+                };
+                large.draw_aligned(
+                    block(0, top, b.width, p(47)),
+                    time,
+                    label_color,
+                    true,
+                    DT_CENTER,
+                );
+                labels.draw_aligned(
+                    block(0, top + p(49), b.width, p(25)),
+                    date,
+                    label_color,
+                    false,
+                    DT_CENTER,
+                );
+            }
+        }
+    } else if scene.paths.is_empty() || scene.note.is_some() {
         let hint = scene.note.as_deref().unwrap_or(if scene.folder {
             "This folder is empty"
         } else {
@@ -498,6 +677,12 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     (true, true) => 40,
                     (false, true) => 48,
                 };
+                let logical_edge = scene
+                    .style
+                    .icon_size
+                    .map(u32::from)
+                    .unwrap_or(logical_edge)
+                    .clamp(24, 96);
                 let size = p(logical_edge).min(tile.width);
                 let icon = block(x + (tile.width - size) / 2, y + p(5), size, size);
                 images.add(icon, path, preview);
@@ -528,17 +713,43 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     icons::thumbnail(path),
                 );
                 if scene.show_names {
+                    let details_width =
+                        if scene.style.item_view == ItemView::Details && tile.width > p(240) {
+                            (tile.width / 2).min(p(215))
+                        } else {
+                            0
+                        };
                     labels.draw(
-                        block(x + p(31), y, tile.width.saturating_sub(p(39)), row_height),
+                        block(
+                            x + p(31),
+                            y,
+                            tile.width.saturating_sub(p(39) + details_width),
+                            row_height,
+                        ),
                         &label,
                         label_color,
                         false,
                     );
+                    if details_width > 0
+                        && let Some(details) = scene.details.get(start + index)
+                    {
+                        labels.draw(
+                            block(
+                                x + tile.width - details_width,
+                                y,
+                                details_width.saturating_sub(p(6)),
+                                row_height,
+                            ),
+                            details,
+                            label_color,
+                            false,
+                        );
+                    }
                 }
             }
         }
     }
-    if b.width >= p(13) && b.height >= p(13) {
+    if !scene.locked && b.width >= p(13) && b.height >= p(13) {
         for offset in [4, 8] {
             let size = p(offset);
             fill(

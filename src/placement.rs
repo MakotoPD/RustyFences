@@ -36,6 +36,71 @@ pub fn tab_rects(natural: &[f32], start: f32, gap: f32, available: f32) -> Vec<(
         .collect()
 }
 
+/// Align nearby edges or leave a fixed gap between neighbouring panels.
+pub fn snap_neighbors(
+    bounds: Bounds,
+    neighbors: impl Iterator<Item = Bounds>,
+    threshold: u32,
+    gap: i32,
+    resize: bool,
+) -> Bounds {
+    let mut x = None;
+    let mut y = None;
+    let consider = |best: &mut Option<i32>, delta: i32| {
+        if delta.unsigned_abs() <= threshold
+            && best.is_none_or(|old| delta.unsigned_abs() < old.unsigned_abs())
+        {
+            *best = Some(delta);
+        }
+    };
+    for next in neighbors {
+        let overlap_x = bounds.x < next.right() && bounds.right() > next.x;
+        let overlap_y = bounds.y < next.bottom() && bounds.bottom() > next.y;
+        if overlap_y {
+            consider(&mut x, next.right().saturating_sub(bounds.right()));
+            consider(
+                &mut x,
+                next.x.saturating_sub(gap).saturating_sub(bounds.right()),
+            );
+            if !resize {
+                consider(&mut x, next.x.saturating_sub(bounds.x));
+                consider(
+                    &mut x,
+                    next.right().saturating_add(gap).saturating_sub(bounds.x),
+                );
+            }
+        }
+        if overlap_x {
+            consider(&mut y, next.bottom().saturating_sub(bounds.bottom()));
+            consider(
+                &mut y,
+                next.y.saturating_sub(gap).saturating_sub(bounds.bottom()),
+            );
+            if !resize {
+                consider(&mut y, next.y.saturating_sub(bounds.y));
+                consider(
+                    &mut y,
+                    next.bottom().saturating_add(gap).saturating_sub(bounds.y),
+                );
+            }
+        }
+    }
+    let (x, y) = (x.unwrap_or_default(), y.unwrap_or_default());
+    if resize {
+        Bounds {
+            width: bounds.width.saturating_add_signed(x),
+            height: bounds.height.saturating_add_signed(y),
+            ..bounds
+        }
+    } else {
+        Bounds {
+            x: bounds.x.saturating_add(x),
+            y: bounds.y.saturating_add(y),
+            ..bounds
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {

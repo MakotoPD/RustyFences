@@ -19,7 +19,7 @@ index 83351a3..c46caaf 100644
          "colors": {
              "window": hex(p.window_bg),
 diff --git a/crates/rf-app/src/shell/desktop/input.rs b/crates/rf-app/src/shell/desktop/input.rs
-index 9609f6b..5f55c24 100644
+index 9609f6b..a6bd67d 100644
 --- a/crates/rf-app/src/shell/desktop/input.rs
 +++ b/crates/rf-app/src/shell/desktop/input.rs
 @@ -111,7 +111,7 @@ impl DesktopView {
@@ -31,7 +31,21 @@ index 9609f6b..5f55c24 100644
                  } else {
                      this.show_item_menu(window, cx);
                  }
-@@ -346,7 +346,7 @@ impl DesktopView {
+@@ -340,13 +340,21 @@ impl DesktopView {
+         if !additive {
+             self.sel.clear();
+         }
++        if ev.click_count == 2 && !ev.modifiers.modified() && !self.read_only() {
++            let addon = cx.background_spawn(async { crate::addons::program("rustyfences") });
++            cx.spawn(async move |_, cx| {
++                if let Some(exe) = addon.await {
++                    cx.update(|cx| crate::addons_page::start_program_with(exe, vec!["--desktop-double-click".into()], cx));
++                }
++            }).detach();
++        }
+         self.band_fade = None;
+         let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
+         self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive });
          cx.notify();
      }
  
@@ -40,7 +54,7 @@ index 9609f6b..5f55c24 100644
          // The press did not activate the cover (see activation.rs). There is no marquee or drag to wait for with this button: as in
          // Explorer the desktop comes forward with its menu, so the menu and what it starts (Paste, New) act here and not in the
          // program that had the keyboard.
-@@ -367,9 +367,8 @@ impl DesktopView {
+@@ -367,9 +375,8 @@ impl DesktopView {
              self.sel.clear();
          }
          // "New" and "Paste" from this menu mean "here"

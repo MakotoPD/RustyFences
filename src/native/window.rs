@@ -15,9 +15,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Ref, implement, w};
@@ -37,6 +35,11 @@ pub enum Command {
     Create(POINT),
     Draw,
     Settings,
+    Peek,
+    ToggleHidden,
+    DesktopClick,
+    Undo,
+    Redo,
 }
 
 pub enum Event {
@@ -52,10 +55,23 @@ pub enum Event {
     Double(HWND, POINT),
     Context(HWND, POINT),
     Wheel(HWND, i16),
+    Zoom(HWND, i16),
+    Key(HWND, Key),
     Cancel(HWND),
-    Drop(HWND, Vec<PathBuf>),
+    Drop(HWND, Option<String>, Vec<PathBuf>),
     Refresh,
     GlassPaintFailed(HWND),
+}
+
+#[derive(Clone, Copy)]
+pub enum Key {
+    Undo,
+    Redo,
+    Filter,
+    Cycle(bool),
+    Back,
+    Forward,
+    Up,
 }
 
 thread_local! {
@@ -112,6 +128,30 @@ pub fn capture(hwnd: HWND) {
     }
 }
 
+pub fn focus(hwnd: HWND) {
+    // SAFETY: This follows a click in our own window on its owning thread.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+pub fn hotkeys(hwnd: HWND, enable: bool) {
+    // SAFETY: Registration is scoped to the live controller and changes no system settings.
+    unsafe {
+        if enable {
+            let _ = RegisterHotKey(
+                Some(hwnd),
+                1,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(VK_SPACE.0),
+            );
+        } else {
+            let _ = UnregisterHotKey(Some(hwnd), 1);
+        }
+    }
+}
+
 pub fn release(hwnd: HWND) {
     // SAFETY: Releases capture only if this thread owns it on this window.
     unsafe {
@@ -134,6 +174,11 @@ pub fn send(hwnd: HWND, command: Command) -> bool {
         Command::Create(p) => [1, p.x, p.y],
         Command::Draw => [2, 0, 0],
         Command::Settings => [3, 0, 0],
+        Command::Peek => [4, 0, 0],
+        Command::ToggleHidden => [5, 0, 0],
+        Command::Undo => [6, 0, 0],
+        Command::Redo => [7, 0, 0],
+        Command::DesktopClick => [8, 0, 0],
     };
     let data = COPYDATASTRUCT {
         dwData: IPC,
@@ -180,6 +225,11 @@ unsafe extern "system" fn control_proc(
                 1 => Command::Create(POINT { x, y }),
                 2 => Command::Draw,
                 3 => Command::Settings,
+                4 => Command::Peek,
+                5 => Command::ToggleHidden,
+                6 => Command::Undo,
+                7 => Command::Redo,
+                8 => Command::DesktopClick,
                 _ => return LRESULT(0),
             };
             queue(Event::Command(command));
@@ -187,6 +237,7 @@ unsafe extern "system" fn control_proc(
             return LRESULT(1);
         }
         WM_TIMER => queue(Event::Tick),
+        WM_HOTKEY if wp.0 == 1 => queue(Event::Command(Command::Peek)),
         FRAME => queue(Event::Frame),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => queue(Event::Refresh),
         TRAY if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) => {
@@ -237,13 +288,39 @@ unsafe extern "system" fn surface_proc(
         WM_MOUSEMOVE => queue(Event::Move(hwnd, point(lp))),
         WM_LBUTTONUP => queue(Event::Release(hwnd, point(lp))),
         WM_LBUTTONDBLCLK => queue(Event::Double(hwnd, point(lp))),
+        WM_MOUSEWHEEL if wp.0 & 8 != 0 => queue(Event::Zoom(hwnd, (wp.0 >> 16) as i16)),
         WM_MOUSEWHEEL => queue(Event::Wheel(hwnd, (wp.0 >> 16) as i16)),
+        WM_XBUTTONUP => queue(Event::Key(
+            hwnd,
+            if wp.0 >> 16 == 1 {
+                Key::Back
+            } else {
+                Key::Forward
+            },
+        )),
         WM_CONTEXTMENU => queue(Event::Context(
             hwnd,
             if lp.0 == -1 { cursor() } else { point(lp) },
         )),
         WM_CAPTURECHANGED | WM_CANCELMODE => queue(Event::Cancel(hwnd)),
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => queue(Event::Cancel(hwnd)),
+        WM_KEYDOWN => {
+            // SAFETY: GetKeyState reads the modifier state for this window's message.
+            let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) < 0 };
+            let key = match (VIRTUAL_KEY(wp.0 as u16), held(VK_CONTROL), held(VK_MENU)) {
+                (VK_Z, true, _) => Some(if held(VK_SHIFT) { Key::Redo } else { Key::Undo }),
+                (VK_Y, true, _) => Some(Key::Redo),
+                (VK_F, true, _) => Some(Key::Filter),
+                (VK_TAB, true, _) => Some(Key::Cycle(held(VK_SHIFT))),
+                (VK_LEFT, _, true) => Some(Key::Back),
+                (VK_RIGHT, _, true) => Some(Key::Forward),
+                (VK_UP, _, true) => Some(Key::Up),
+                _ => None,
+            };
+            if let Some(key) = key {
+                queue(Event::Key(hwnd, key));
+            }
+        }
         WM_CLOSE => queue(Event::Close(hwnd)),
         WM_DPICHANGED | WM_DWMCOMPOSITIONCHANGED => queue(Event::Refresh),
         WAKE => {}
@@ -494,12 +571,17 @@ impl FenceDrop_Impl {
         }
     }
 
-    fn enabled(&self) -> bool {
-        SCENES.with_borrow(|scenes| {
-            scenes
-                .get(&(self.hwnd.0 as isize))
-                .is_some_and(|scene| !scene.folder && scene.compact.is_none())
-        })
+    fn tab(&self, point: &POINTL) -> Option<String> {
+        let point = local(
+            self.hwnd,
+            POINT {
+                x: point.x,
+                y: point.y,
+            },
+        );
+        scene(self.hwnd)?
+            .drop_tab(view::client(self.hwnd), point.x, point.y)
+            .map(str::to_owned)
     }
 }
 
@@ -508,7 +590,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         &self,
         data: Ref<IDataObject>,
         _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         // SAFETY: The source COM interface is borrowed for this callback and FORMATETC is valid.
@@ -516,17 +598,17 @@ impl IDropTarget_Impl for FenceDrop_Impl {
             data.as_ref()
                 .is_some_and(|data| unsafe { data.QueryGetData(&format()).is_ok() }),
         );
-        self.set_effect(effect, self.supported.get() && self.enabled());
+        self.set_effect(effect, self.supported.get() && self.tab(point).is_some());
         Ok(())
     }
 
     fn DragOver(
         &self,
         _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.set_effect(effect, self.supported.get() && self.enabled());
+        self.set_effect(effect, self.supported.get() && self.tab(point).is_some());
         Ok(())
     }
 
@@ -539,11 +621,12 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         &self,
         data: Ref<IDataObject>,
         _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let supported = self.supported.replace(false);
-        if !self.set_effect(effect, supported && self.enabled()) {
+        let tab = self.tab(point);
+        if !self.set_effect(effect, supported && tab.is_some()) {
             return Ok(());
         }
         // SAFETY: GetData returns an owned medium for CF_HDROP; only its HGLOBAL variant is read
@@ -572,7 +655,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         if paths.is_empty() {
             self.set_effect(effect, false);
         } else {
-            queue(Event::Drop(self.hwnd, paths));
+            queue(Event::Drop(self.hwnd, tab, paths));
             wake(self.hwnd);
         }
         Ok(())

@@ -15,8 +15,9 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
+    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
@@ -105,6 +106,55 @@ pub fn dpi_at(point: POINT) -> u32 {
     x.max(96)
 }
 
+pub fn clock_text() -> (String, String) {
+    // SAFETY: Reads the local clock into a value owned by this thread.
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (
+        format!("{:02}:{:02}", time.wHour, time.wMinute),
+        format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay),
+    )
+}
+
+pub fn describe_file(path: &Path, entry: Option<&rustyfences::organize::Entry>) -> String {
+    let kind = if entry.is_some_and(|entry| entry.folder) {
+        "Folder".into()
+    } else {
+        path.extension()
+            .map_or_else(|| "File".into(), |ext| ext.to_string_lossy().to_uppercase())
+    };
+    let Some(entry) = entry.filter(|entry| !entry.folder) else {
+        return kind;
+    };
+    let size = if entry.bytes >= 1048576 {
+        format!("{:.1} MB", entry.bytes as f64 / 1048576.)
+    } else if entry.bytes >= 1024 {
+        format!("{:.1} KB", entry.bytes as f64 / 1024.)
+    } else {
+        format!("{} B", entry.bytes)
+    };
+    let date = entry.newest.and_then(|time| {
+        let secs = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + 11_644_473_600;
+        let raw = secs.checked_mul(10_000_000)?;
+        let file = FILETIME {
+            dwLowDateTime: raw as u32,
+            dwHighDateTime: (raw >> 32) as u32,
+        };
+        let mut date = SYSTEMTIME::default();
+        // SAFETY: The FILETIME buffer is initialized and SYSTEMTIME is writable.
+        unsafe {
+            windows::Win32::System::Time::FileTimeToSystemTime(&file, &mut date).ok()?;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02}",
+            date.wYear, date.wMonth, date.wDay
+        ))
+    });
+    date.map_or_else(
+        || format!("{kind}  {size}"),
+        |date| format!("{kind}  {size}  {date}"),
+    )
+}
+
 pub fn px(value: u32, dpi: u32) -> u32 {
     (value * dpi + 48) / 96
 }
@@ -160,19 +210,56 @@ pub fn pick_font(hwnd: HWND, initial: &str) -> Option<String> {
 }
 
 pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
-    pick_item(hwnd, true)
+    pick_item(hwnd, true, None)
 }
 
 pub fn pick_icon(hwnd: HWND) -> Option<PathBuf> {
-    pick_item(hwnd, false)
+    pick_item(hwnd, false, None)
 }
 
-fn pick_item(hwnd: HWND, folder: bool) -> Option<PathBuf> {
+pub fn pick_import(hwnd: HWND) -> Option<PathBuf> {
+    pick_item(hwnd, false, Some(w!("Import RustyFences configuration")))
+}
+
+pub fn pick_export(hwnd: HWND) -> Option<PathBuf> {
+    // SAFETY: The UI thread owns hwnd and initialized COM. IFileSaveDialog handles the path
+    // selection and confirms an overwrite before returning an existing destination.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetDefaultExtension(w!("json")).ok()?;
+        dialog.SetFileName(w!("rustyfences-layout.json")).ok()?;
+        dialog
+            .SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)
+            .ok()?;
+        dialog.Show(Some(hwnd)).ok()?;
+        dialog_path(&dialog)
+    }
+}
+
+fn dialog_path(dialog: &IFileDialog) -> Option<PathBuf> {
+    // SAFETY: Windows's terminated path is copied while it is live, then freed once.
+    unsafe {
+        let path = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let owned = OsString::from_wide(path.as_wide());
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0.cast()));
+        Some(PathBuf::from(owned))
+    }
+}
+
+fn pick_item(hwnd: HWND, folder: bool, title: Option<PCWSTR>) -> Option<PathBuf> {
     // SAFETY: The UI thread is initialized by OleInitialize and owns hwnd. The string returned by
     // IShellItem is allocated by COM and released after copying it.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Some(title) = title {
+            dialog.SetTitle(title).ok()?;
+        }
         dialog
             .SetOptions(
                 dialog.GetOptions().ok()?
@@ -185,14 +272,7 @@ fn pick_item(hwnd: HWND, folder: bool) -> Option<PathBuf> {
             )
             .ok()?;
         dialog.Show(Some(hwnd)).ok()?;
-        let path = dialog
-            .GetResult()
-            .ok()?
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .ok()?;
-        let owned = OsString::from_wide(path.as_wide());
-        windows::Win32::System::Com::CoTaskMemFree(Some(path.0.cast()));
-        Some(PathBuf::from(owned))
+        dialog_path(&dialog)
     }
 }
 
@@ -229,13 +309,21 @@ pub fn open_path(hwnd: HWND, path: &Path) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<Layout, String> {
-    let layout: Layout = match File::open(path) {
-        Ok(file) => {
-            serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Layout::default(),
-        Err(error) => return Err(error.to_string()),
-    };
+    match File::open(path) {
+        Ok(file) => read_layout(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Layout::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn read_copy(path: &Path) -> Result<Layout, String> {
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    read_layout(file)
+}
+
+fn read_layout(file: File) -> Result<Layout, String> {
+    let layout: Layout =
+        serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?;
     layout.validate()?;
     Ok(layout)
 }
@@ -243,24 +331,40 @@ pub fn load(path: &Path) -> Result<Layout, String> {
 pub fn save(path: &Path, layout: &Layout) -> Result<(), String> {
     fn write(path: &Path, layout: &Layout) -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(path.parent().ok_or("missing configuration directory")?)?;
-        let temporary = path.with_extension("json.tmp");
-        let mut writer = BufWriter::new(File::create(&temporary)?);
-        serde_json::to_writer_pretty(&mut writer, layout)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, layout)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result?;
         let from = wide(&temporary);
         let to = wide(path);
         // SAFETY: Both strings are null-terminated and live for the call. The single instance
         // owns the temporary file, alongside the destination on the same filesystem.
-        unsafe {
+        let committed = unsafe {
             MoveFileExW(
                 PCWSTR(from.as_ptr()),
                 PCWSTR(to.as_ptr()),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )?;
+            )
+        };
+        if committed.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
+        committed?;
         Ok(())
     }
     write(path, layout).map_err(|error| format!("{}: {error}", path.display()))

@@ -64,7 +64,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(glass::has_frame(first), "first frame submitted before returning to the pump");
         let source = directory.join("test-file.txt");
         fs::write(&source, "a file in the test profile").unwrap();
-        app.handle(Event::Drop(first, vec![source.clone(), source.clone()]))
+        app.handle(Event::Drop(first, None, vec![source.clone(), source.clone()]))
             .unwrap();
         assert!(matches!(&app.layout.zones[0].content, ZoneContent::Group { items } if items == std::slice::from_ref(&source)));
         // SAFETY: Both windows are owned by this test thread. Query and change only their z-order.
@@ -171,10 +171,76 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.panels.len(), 2);
         assert_eq!(app.layout.zone(&target).unwrap().dock, None);
         assert_eq!(app.layout.zone(active).unwrap().bounds, expanded);
+
+        app.action(
+            app.panels.iter().find(|panel| &panel.id == active).unwrap().hwnd,
+            Action::MoveReference {
+                target: target.clone(),
+                path: source.clone(),
+            },
+        )
+        .unwrap();
+        let saved = system::load(&file).unwrap();
+        assert!(matches!(&saved.zone(&target).unwrap().content, ZoneContent::Group { items } if items == std::slice::from_ref(&source)));
+        assert!(matches!(&saved.zone(active).unwrap().content, ZoneContent::Group { items } if items.is_empty()));
+        assert!(source.is_file());
+
+        let nested = directory.join("scratch");
+        fs::create_dir(&nested).unwrap();
+        let preview = nested.join("scan-me.PDF");
+        fs::write(&preview, b"An isolated scan fixture").unwrap();
+        let found = organize::scan(&Source::Smart(SmartSearch {
+            root: directory.clone(),
+            recursive: true,
+            filter: Filter {
+                extensions: vec!["pdf".into()],
+                ..Filter::default()
+            },
+        }))
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, preview);
+
+        app.new_zone(
+            POINT { x: 120, y: 120 },
+            None,
+            ZoneContent::Folder { path: directory.clone() },
+            Some("Test portal".into()),
+            true,
+        )
+        .unwrap();
+        let portal = app.panels.last().unwrap();
+        let (portal_id, portal_window) = (portal.id.clone(), portal.hwnd);
+        app.action(portal_window, Action::Open(nested.clone())).unwrap();
+        assert_eq!(app.portals[&portal_id].path(), nested);
+        app.action(portal_window, Action::Navigate(Navigate::Back)).unwrap();
+        assert_eq!(app.portals[&portal_id].path(), directory);
+        app.action(portal_window, Action::Navigate(Navigate::Forward)).unwrap();
+        assert_eq!(app.portals[&portal_id].path(), nested);
+        app.undo().unwrap();
+        assert!(system::load(&file).unwrap().zone(&portal_id).is_none());
+        app.redo().unwrap();
+        assert!(system::load(&file).unwrap().zone(&portal_id).is_some());
+
+        let keep = app.panels.iter().find(|panel| panel.id == portal_id).unwrap().hwnd;
+        let hide = app.panels.iter().find(|panel| panel.id == target).unwrap().hwnd;
+        app.action(keep, Action::KeepVisible).unwrap();
+        app.set_hidden(true);
+        // SAFETY: Both handles belong to live windows on this private desktop.
+        unsafe {
+            assert!(IsWindowVisible(keep).as_bool());
+            assert!(!IsWindowVisible(hide).as_bool());
+        }
+        app.set_hidden(false);
+        // SAFETY: The same test fence remains live and is visible again.
+        assert!(unsafe { IsWindowVisible(hide) }.as_bool());
+
         drop(app);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();
         fs::remove_file(source).unwrap();
+        fs::remove_file(preview).unwrap();
+        fs::remove_dir(nested).unwrap();
         fs::remove_dir(directory).unwrap();
     })
     .join();

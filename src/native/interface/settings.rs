@@ -52,6 +52,7 @@ enum Choice {
     Items,
     Motion,
     Names,
+    QuickHide,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -171,6 +172,7 @@ impl SettingsView {
         self.draft = Appearance {
             title_opacity: self.draft.title_opacity,
             hide_file_names: self.draft.hide_file_names,
+            desktop_double_click: self.draft.desktop_double_click,
             ..Appearance::default()
         };
         self.expanded = None;
@@ -191,6 +193,10 @@ impl SettingsView {
             Choice::Items => names(&DENSITY, self.draft.compact_items),
             Choice::Motion => names(&MOTION, self.draft.animations),
             Choice::Names => names(&NAMES, self.draft.hide_file_names),
+            Choice::QuickHide => names(
+                &[(false, "Off"), (true, "On")],
+                self.draft.desktop_double_click,
+            ),
         }
     }
 
@@ -202,6 +208,7 @@ impl SettingsView {
             Choice::Items => self.draft.compact_items = DENSITY[index].0,
             Choice::Motion => self.draft.animations = MOTION[index].0,
             Choice::Names => self.draft.hide_file_names = NAMES[index].0,
+            Choice::QuickHide => self.draft.desktop_double_click = index == 1,
         }
         self.expanded = None;
         self.update_look(window, cx);
@@ -615,6 +622,13 @@ impl Render for SettingsView {
                 self.setting_choice(Choice::Menus, I::Rows3, "Context menu density", p, cx),
                 self.setting_choice(Choice::Items, I::LayoutGrid, "Item density", p, cx),
                 self.setting_choice(Choice::Motion, I::Sparkles, "Animations", p, cx),
+                self.setting_choice(
+                    Choice::QuickHide,
+                    I::Monitor,
+                    "Hide fences with a desktop double-click",
+                    p,
+                    cx,
+                ),
             ]
         };
         let panel = v_flex()

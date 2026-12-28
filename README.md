@@ -1,6 +1,6 @@
 # RustyFences
 
-RustyFences is a Windows desktop organizer add-on for RustyFiles. Each fence can group references to files and shortcuts or show the contents of a folder.
+RustyFences is a Windows desktop organizer add-on for RustyFiles. A fence can group files and shortcuts, show a folder or live file search, or hold a note or clock.
 
 ## Run on Windows
 
@@ -11,10 +11,19 @@ cargo run --locked
 Open the RustyFences menu from its icon in the Windows system tray.
 
 - Choose **Create fence** to open a new fence. To set its size and position as you create it, choose **Draw fence…**, hold the left mouse button, and drag a rectangle. Release the button to create the fence or press Esc to cancel. You can also enter drawing mode with `rustyfences.exe --draw-fence`.
-- Drag the title bar to move a fence and the lower-right corner to resize it. Near an edge of the monitor's work area, the fence snaps to the edge and collapses to its title bar. Rest the pointer on the bar briefly to expand it.
+- Drag the title bar to move a fence and the lower-right corner to resize it. Fences snap to monitor edges and neighboring fences. Hold Alt while dragging to bypass snapping. Fences at a monitor edge collapse to the title bar and expand on hover. Double-click the title bar to roll up a fence manually. Use **Fit to content** or **Lock position and size** from the fence menu.
 - Drag one fence's title bar onto another or choose **Stack with** to combine them. Click a tab to switch to it, drag between tabs to reorder them, or drop it on another fence's title bar to move it there. Drag it into open space or choose **Detach active tab** to give it its own window.
-- Right-click a fence to change its name or color, choose a title icon file, or return to its folder or first item's icon. **View** switches between an icon grid and a list.
-- Drop a file, folder, or shortcut onto an open fence to add a reference. Fences show original icons, image thumbnails, and the first page of PDFs. Use **Remove from fence** to remove a reference, or double-click it to open the item. **Create folder fence…** opens a read-only view of a folder's current contents. Desktop icons stay on the desktop.
+- Drop files, folders, or shortcuts onto a group or group tab to add references. Drag an item from one group into another to move its reference. Use **Remove from fence** to remove a reference, or double-click an item to open it. Fences show original icons, image thumbnails, and PDF first pages. File operations inside groups affect the layout.
+- Right-click a fence to change its name, color, or title icon. **View** switches among Grid, List, and Details. Hold Ctrl and scroll to resize grid icons. **Sort by** offers name, type, date, and size. Use Ctrl+Tab or Ctrl+Shift+Tab to switch tabs.
+- **Create folder fence…** opens a live, read-only view. Double-click a subfolder to open it in the same fence. The menu and Alt+Left, Alt+Right, and Alt+Up provide Back, Forward, and Up. Use Ctrl+F or **Filter files…** to narrow the current view.
+- **Create smart fence** scans a chosen folder and its subfolders. Choose Recent files, Large files, Images, PDF documents, or a custom condition. From a group, choose **Add sorting rule…** to route references from a source folder. The newest matching rule takes priority.
+- **Create note…** opens a note fence. Start a line with `[ ]` to make it a checklist item. Click the item to toggle it. **Create clock** shows the local time and date.
+
+## Desktop and layout
+
+- Choose **Peek and search…** from the tray, or press Ctrl+Alt+Space, to bring fences forward and look for files in their loaded contents.
+- Use **Hide fences** in the tray or double-click blank space on the patched RustyFiles desktop. Use the same gesture again to reveal them. The **Stay visible when fences are hidden** option exempts a fence. Where Windows exposes virtual desktop information, the fence menu also lets you select a desktop.
+- Use **Undo layout change** and **Redo layout change** in the tray, or Ctrl+Z and Ctrl+Y with a fence focused. In the tray, **Layout snapshots** saves and restores named snapshots and imports or exports full JSON configurations. Automatic snapshots preserve the previous layout before the first saved change of the day.
 
 The layout is saved to `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use a separate test directory. When launched with `RUSTYFILES_CONFIG_DIR`, RustyFences uses the `rustyfences` subdirectory of that profile.
 
@@ -29,7 +38,7 @@ Open **Settings…** from the tray or a fence and choose **Apply** to update all
 
 ## Create fence in the RustyFiles desktop menu
 
-The RustyFiles patch adds **Create fence** to both the Fluent and classic context menus for the desktop background. The command appears when the add-on is installed and creates a fence at the click position. [Patch](integration/rustyfiles-create-fence.patch) · [Test profile setup](integration/README.md)
+The RustyFiles patch adds **Create fence** to both desktop background menus when the add-on is installed. It creates a fence at the click position and forwards blank desktop double-clicks to the running add-on. [Patch](integration/rustyfiles-create-fence.patch) · [Test profile setup](integration/README.md)
 
 ## Build and test
 
