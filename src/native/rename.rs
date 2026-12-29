@@ -36,7 +36,7 @@ impl Editor {
         let top = shown.y + (caption.height as i32 - height) / 2;
         let active = &scene.tabs[scene.active];
         let title = system::wide(&active.title);
-        let face = system::wide(&scene.look.font);
+        let face = system::wide(&scene.title_look().font);
         let bg = system::color(scene.body_color());
         // SAFETY: Both window classes are registered, both strings are terminated, and the
         // boxed palette and GDI resources remain live until the owned popup is destroyed.
@@ -75,13 +75,22 @@ impl Editor {
             );
             let mut client = RECT::default();
             GetClientRect(popup, &mut client)?;
-            let font_height = scene.look.text_px(14, scene.dpi) as i32;
+            let font_height = scene.title_look().text_px(14, scene.dpi) as i32;
             let extra = (client.bottom - font_height - system::px(3, scene.dpi) as i32).max(0);
             editor.edit = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
                 PCWSTR(title.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WINDOW_STYLE(
+                        (ES_AUTOHSCROLL
+                            | if scene.tab_look.is_some() {
+                                ES_CENTER
+                            } else {
+                                ES_LEFT
+                            }) as u32,
+                    ),
                 0,
                 extra / 2,
                 client.right,
@@ -96,7 +105,7 @@ impl Editor {
                 0,
                 0,
                 0,
-                600,
+                if scene.tab_look.is_some() { 400 } else { 600 },
                 0,
                 0,
                 0,

@@ -357,7 +357,7 @@ unsafe extern "system" fn surface_proc(
                         queue(Event::GlassPaintFailed(hwnd));
                     }
                 } else {
-                    view::paint_fence(dc, None, b, &scene).paint(dc);
+                    view::paint_fence(dc, None, None, b, &scene).paint(dc);
                 }
             } else {
                 view::fill(dc, b, [16, 23, 38]);

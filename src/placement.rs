@@ -452,7 +452,7 @@ impl Scroll {
         self.target = self.target.min(limit as f32);
         self.position = self.position.min(limit as f32);
         if animated {
-            let fraction = 1. - (-seconds / 0.045).exp();
+            let fraction = 1. - (-seconds / 0.065).exp();
             self.position += (self.target - self.position) * fraction;
             if (self.target - self.position).abs() >= 0.5 {
                 return true;

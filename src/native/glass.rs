@@ -1,4 +1,4 @@
-use super::{system, view, window};
+use super::{system, typography, view, window};
 use rustyfences::layout::{Bounds, Material};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -125,6 +125,8 @@ struct Bitmap {
     presented: SIZE,
     scene: Weak<view::Scene>,
     scroll: view::ScrollFrame,
+    title_reveal: u8,
+    pill_shift: Option<view::PillShift>,
     selection_revision: u64,
     label_mask: Option<Box<Bitmap>>,
 }
@@ -206,6 +208,8 @@ impl Bitmap {
                 presented: SIZE::default(),
                 scene: Weak::new(),
                 scroll: view::ScrollFrame::default(),
+                title_reveal: 0,
+                pill_shift: None,
                 selection_revision: 0,
                 label_mask: None,
             })
@@ -254,8 +258,12 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         _ => Bitmap::new(canvas.width as i32, canvas.height as i32)?,
     };
     let scroll = scene.scroll.get();
+    let title_reveal = scene.title_reveal.get();
+    let pill_shift = scene.pill_shift.get();
     let selection_revision = scene.selection.borrow().revision;
     let redraw = bitmap.scroll != scroll
+        || bitmap.title_reveal != title_reveal
+        || bitmap.pill_shift != pill_shift
         || bitmap.selection_revision != selection_revision
         || bitmap
             .scene
@@ -271,6 +279,8 @@ pub fn paint(hwnd: HWND, area: Bounds, scene: &Rc<view::Scene>) -> windows::core
         render(&bitmap, canvas, scene);
         bitmap.scene = Rc::downgrade(scene);
         bitmap.scroll = scroll;
+        bitmap.title_reveal = title_reveal;
+        bitmap.pill_shift = pill_shift;
         bitmap.selection_revision = selection_revision;
     }
     let result = if redraw || bitmap.presented.cx != size.cx || bitmap.presented.cy != size.cy {
@@ -315,7 +325,22 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
     if let Some(mask) = mask {
         view::fill(mask.dc, area, [0; 3]);
     }
-    let images = view::paint_fence(bitmap.dc, mask.map(|mask| mask.dc), area, scene);
+    let canvas = typography::Canvas::begin(area);
+    let used_canvas = canvas.is_some();
+    let mut images = view::paint_fence(
+        bitmap.dc,
+        mask.map(|mask| mask.dc),
+        canvas.as_ref(),
+        area,
+        scene,
+    );
+    let text = canvas.and_then(typography::Canvas::finish);
+    if used_canvas && text.is_none() {
+        if let Some(mask) = mask {
+            view::fill(mask.dc, area, [0; 3]);
+        }
+        images = view::paint_fence(bitmap.dc, mask.map(|mask| mask.dc), None, area, scene);
+    }
     let wash_color = scene.style.color.unwrap_or_else(|| scene.look.surface());
     let wash_alpha = if scene.glass {
         scene.look.glass_alpha()
@@ -353,12 +378,15 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
         let highlight = scene.title_highlight(area.width, area.height);
         let pill_strength = if scene.look.dark() { 43. } else { 148. };
         let hover_strength =
-            (if scene.look.dark() { 62. } else { 190. }) * f32::from(scene.title_opacity) / 100.;
+            (if scene.look.dark() { 62. } else { 190. }) * f32::from(scene.title_opacity) / 100.
+                * f32::from(scene.highlight_strength())
+                / 255.;
         let hover_radius = system::px(8, scene.dpi) as f32;
         let title_base = premultiplied(title, alpha);
         for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
             let dy = radius.saturating_sub(y.min(height - 1 - y));
             let is_title = vertical || y < heading;
+            let text = text.as_ref().map(|pixels| pixels.row(y));
             for (x, pixel) in row.iter_mut().enumerate() {
                 let dx = radius.saturating_sub(x.min(width - 1 - x));
                 let mut value = if is_title {
@@ -383,6 +411,9 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
                         value = over_ink(value, label_ink, coverage);
                     }
                 }
+                if let Some(text) = text {
+                    value = over_text(value, text[x]);
+                }
                 *pixel = if dx == 0 || dy == 0 {
                     value
                 } else {
@@ -397,6 +428,20 @@ fn render(bitmap: &Bitmap, area: Bounds, scene: &view::Scene) {
             }
         }
         images.blend(pixels, width, height);
+    }
+}
+
+fn over_text(base: u32, text: [u8; 4]) -> u32 {
+    match text[3] {
+        0 => base,
+        255 => u32::from_le_bytes(text),
+        alpha => {
+            let remaining = 255 - u16::from(alpha);
+            let base = base.to_le_bytes();
+            u32::from_le_bytes(std::array::from_fn(|i| {
+                text[i].saturating_add(((u16::from(base[i]) * remaining + 127) / 255) as u8)
+            }))
+        }
     }
 }
 

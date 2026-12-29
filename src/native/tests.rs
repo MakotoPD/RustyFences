@@ -177,8 +177,8 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let now = now + Duration::from_millis(200);
         app.tick_panels(now, 0.05, p, HWND::default(), false);
         app.tick_panels(
-            now + Duration::from_millis(250),
-            0.25,
+            now + Duration::from_millis(290),
+            0.29,
             p,
             HWND::default(),
             false,
@@ -191,7 +191,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.panels[1].shown, expanded);
         assert!(system::load(&file).unwrap().zones[1].dock_open);
         app.action(second, Action::Roll).unwrap();
-        app.tick_panels(now + Duration::from_millis(250), 0.25, p, HWND::default(), false);
+        app.tick_panels(now + Duration::from_millis(290), 0.29, p, HWND::default(), false);
         assert_eq!(app.panels[1].shown, collapsed);
 
         let target = app.panels[1].id.clone();
@@ -204,6 +204,24 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.action(second, Action::Tab(target.clone())).unwrap();
         let changed = window::scene(second).unwrap();
         assert_eq!(changed.tabs[changed.active].id, target);
+        let mut previous_tab = (*changed).clone();
+        previous_tab.compact = None;
+        previous_tab.pill_shift.set(None);
+        previous_tab.active = (changed.active + 1) % changed.tabs.len();
+        let mut next_tab = previous_tab.clone();
+        next_tab.active = changed.active;
+        let from = previous_tab.active_pill(expanded.width).unwrap();
+        let to = next_tab.active_pill(expanded.width).unwrap();
+        assert_ne!(from, to);
+        assert_eq!(previous_tab.title_caption(expanded.width).y, next_tab.title_caption(expanded.width).y);
+        next_tab.follow_tab(&previous_tab, expanded.width);
+        assert_eq!(next_tab.active_pill(expanded.width), Some(from));
+        assert!(next_tab.advance_tab(0.06, true));
+        let moving = next_tab.active_pill(expanded.width).unwrap();
+        assert_ne!(moving, from);
+        assert_ne!(moving, to);
+        assert!(next_tab.advance_tab(0.10, true));
+        assert_eq!(next_tab.active_pill(expanded.width), Some(to));
         app.action(second, Action::Tab(active.clone())).unwrap();
         assert_eq!(saved.zone(active).unwrap().style.show_names, Some(false));
         assert!(!window::scene(second).unwrap().show_names);
@@ -264,9 +282,20 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         .unwrap();
         let portal = app.panels.last().unwrap();
         let (portal_id, portal_window) = (portal.id.clone(), portal.hwnd);
+        let root = window::scene(portal_window).unwrap();
+        let portal_bounds = view::client(portal_window);
+        let nav_y = px(HEADER + 15, root.dpi) as i32;
+        for x in [18, 44, 70] {
+            assert!(matches!(root.hit(portal_bounds, px(x, root.dpi) as i32, nav_y), Hit::PortalBar));
+        }
         app.action(portal_window, Action::Open(nested.clone())).unwrap();
         assert_eq!(app.portals[&portal_id].path(), nested);
         wait_for_items(&mut app, portal_window, 1);
+        let nested_scene = window::scene(portal_window).unwrap();
+        assert!(matches!(nested_scene.hit(portal_bounds, px(18, root.dpi) as i32, nav_y), Hit::Back));
+        assert!(matches!(nested_scene.hit(portal_bounds, px(44, root.dpi) as i32, nav_y), Hit::PortalBar));
+        assert!(matches!(nested_scene.hit(portal_bounds, px(70, root.dpi) as i32, nav_y), Hit::Up));
+        assert_eq!(root.viewport(portal_bounds).y, nested_scene.viewport(portal_bounds).y);
         app.layout.zone_mut(&portal_id).unwrap().style.item_view = ItemView::Details;
         app.draw(app.index(portal_window).unwrap());
         let subfolder = nested.join("folder-without-size");
@@ -354,6 +383,8 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         let scene = window::scene(hide).unwrap();
         assert!(scene.scroll.get().visible);
         assert!(matches!(scene.hit(bounds, x, y), Hit::Item(0)));
+        app.tick_panels(now + Duration::from_millis(16), 0.016, point, hide, false);
+        assert!((1..255).contains(&scene.scroll.get().opacity));
         let item = POINT { x, y };
         app.press(hide, item);
         assert_eq!(scene.selected_paths(), vec![scene.paths[0].clone()]);

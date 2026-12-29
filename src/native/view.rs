@@ -2,6 +2,7 @@ use super::{
     icons,
     selection::Selection,
     system::{FileDetails, Look, bounds, color, px, rect, wide},
+    typography,
 };
 use rustyfences::layout::{Alignment, Bounds, Icon, ItemView, Style};
 use rustyfences::placement::{
@@ -23,6 +24,7 @@ pub const GLASS_KEY: [u8; 3] = [1, 254, 1];
 pub struct Tab {
     pub id: String,
     pub title: String,
+    pub title_width: u32,
     pub icon: Icon,
     pub image: Option<PathBuf>,
     pub custom_picture: bool,
@@ -41,6 +43,25 @@ pub struct Portal {
     pub back: bool,
     pub forward: bool,
     pub up: bool,
+}
+
+impl Portal {
+    fn buttons(&self, dpi: u32) -> [(Bounds, Hit, Edge, bool); 3] {
+        let p = |value| px(value, dpi);
+        [
+            (6, Hit::Back, Edge::Left, self.back),
+            (32, Hit::Forward, Edge::Right, self.forward),
+            (58, Hit::Up, Edge::Top, self.up),
+        ]
+        .map(|(x, hit, direction, enabled)| {
+            (
+                block(p(x), p(HEADER), p(24), p(30)),
+                hit,
+                direction,
+                enabled,
+            )
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -69,6 +90,7 @@ pub struct Scene {
     pub note: Option<String>,
     pub style: Style,
     pub look: Look,
+    pub tab_look: Option<Look>,
     pub backdrop: bool,
     pub glass: bool,
     pub layered: bool,
@@ -77,14 +99,25 @@ pub struct Scene {
     pub full: Option<Bounds>,
     pub compact: Option<Edge>,
     pub title_hot: bool,
+    pub title_reveal: Cell<u8>,
+    pub(super) pill_shift: Cell<Option<PillShift>>,
     pub can_pin: bool,
     pub dpi: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PillShift {
+    from: Bounds,
+    to: Bounds,
+    width: u32,
+    phase: u8,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScrollFrame {
     pub offset: u32,
     pub visible: bool,
+    pub opacity: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +130,7 @@ pub enum Hit {
     Back,
     Forward,
     Up,
+    PortalBar,
     Note(usize),
     Item(usize),
     Scrollbar,
@@ -130,8 +164,17 @@ impl Scene {
         mix(
             self.title_color(),
             [255; 3],
-            base * u16::from(self.title_opacity) / 100,
+            (base * u16::from(self.title_opacity) / 100) * u16::from(self.highlight_strength())
+                / 255,
         )
+    }
+
+    pub fn highlight_strength(&self) -> u8 {
+        if self.fence_selected || self.compact.is_some() {
+            255
+        } else {
+            eased_opacity(self.title_reveal.get())
+        }
     }
 
     pub fn vertical_title(&self) -> bool {
@@ -146,12 +189,10 @@ impl Scene {
         let natural: Vec<_> = self.tabs[start..end]
             .iter()
             .map(|tab| {
-                let estimate = self
-                    .look
-                    .text_px(7, self.dpi)
-                    .saturating_mul(tab.title.chars().count() as u32);
                 let padding = if tab.image.is_some() { 42 } else { 22 };
-                (estimate + px(padding, self.dpi)).clamp(px(54, self.dpi), px(178, self.dpi)) as f32
+                tab.title_width
+                    .saturating_add(px(padding, self.dpi))
+                    .clamp(px(54, self.dpi), px(178, self.dpi)) as f32
             })
             .collect();
         (
@@ -168,7 +209,11 @@ impl Scene {
     fn tab_caption(&self, x: u32, pitch: u32, icon: bool) -> Bounds {
         let p = |n| px(n, self.dpi);
         let inset = p(if icon { 29 } else { 11 });
-        block(x + inset, 0, pitch.saturating_sub(inset + p(9)), p(HEADER))
+        block(x + inset, 0, pitch.saturating_sub(inset + p(11)), p(HEADER))
+    }
+
+    pub fn title_look(&self) -> &Look {
+        self.tab_look.as_ref().unwrap_or(&self.look)
     }
 
     pub fn title_caption(&self, width: u32) -> Bounds {
@@ -184,7 +229,7 @@ impl Scene {
         }
     }
 
-    pub fn active_pill(&self, width: u32) -> Option<Bounds> {
+    fn tab_pill(&self, width: u32) -> Option<Bounds> {
         if self.tabs.len() < 2 || self.compact.is_some() {
             return None;
         }
@@ -199,8 +244,63 @@ impl Scene {
         ))
     }
 
+    pub fn active_pill(&self, width: u32) -> Option<Bounds> {
+        let target = self.tab_pill(width)?;
+        let Some(shift) = self
+            .pill_shift
+            .get()
+            .filter(|shift| shift.width == width && shift.to == target)
+        else {
+            return Some(target);
+        };
+        Some(super::tween(
+            shift.from,
+            target,
+            f32::from(shift.phase) / 255.,
+        ))
+    }
+
+    pub(super) fn follow_tab(&self, previous: &Self, width: u32) {
+        let Some(to) = self.tab_pill(width) else {
+            return;
+        };
+        if self.tabs[self.active].id == previous.tabs[previous.active].id {
+            self.pill_shift.set(
+                previous
+                    .pill_shift
+                    .get()
+                    .filter(|shift| shift.width == width && shift.to == to),
+            );
+        } else if self
+            .tabs
+            .iter()
+            .map(|tab| &tab.id)
+            .eq(previous.tabs.iter().map(|tab| &tab.id))
+            && self.tab_range(width).0 == previous.tab_range(width).0
+            && let Some(from) = previous.active_pill(width).filter(|from| *from != to)
+        {
+            self.pill_shift.set(Some(PillShift {
+                from,
+                to,
+                width,
+                phase: 0,
+            }));
+        }
+    }
+
+    pub(super) fn advance_tab(&self, time: f32, animate: bool) -> bool {
+        let Some(mut shift) = self.pill_shift.get() else {
+            return false;
+        };
+        let next = super::fade(shift.phase, true, time, animate);
+        let changed = next != shift.phase;
+        shift.phase = next;
+        self.pill_shift.set((next != 255).then_some(shift));
+        changed
+    }
+
     pub fn title_highlight(&self, width: u32, height: u32) -> Option<Bounds> {
-        (self.title_hot || self.fence_selected || self.compact.is_some())
+        (self.highlight_strength() != 0)
             .then(|| {
                 let pad = px(4, self.dpi);
                 block(
@@ -408,13 +508,11 @@ impl Scene {
         if y < self.item_top()
             && let Some(portal) = &self.portal
         {
-            let p = |value| px(value, self.dpi);
-            return match x {
-                x if x < p(30) && portal.back => Hit::Back,
-                x if (p(30)..p(57)).contains(&x) && portal.forward => Hit::Forward,
-                x if (p(57)..p(83)).contains(&x) && portal.up => Hit::Up,
-                _ => Hit::Body,
-            };
+            return portal
+                .buttons(self.dpi)
+                .into_iter()
+                .find(|(area, _, _, enabled)| *enabled && area.contains(x as i32, y as i32))
+                .map_or(Hit::PortalBar, |(_, hit, _, _)| hit);
         }
         if !self.viewport(b).contains(x as i32, y as i32) {
             return Hit::Body;
@@ -638,6 +736,11 @@ fn mix(a: [u8; 3], b: [u8; 3], percent: u16) -> [u8; 3] {
     })
 }
 
+fn eased_opacity(opacity: u8) -> u8 {
+    let t = f32::from(opacity) / 255.;
+    (255. * t * t * (3. - 2. * t)).round() as u8
+}
+
 fn contrast(rgb: [u8; 3]) -> [u8; 3] {
     let [red, green, blue] = rgb.map(u16::from);
     if red * 21 + green * 72 + blue * 7 > 14300 {
@@ -765,13 +868,36 @@ fn paint_chevron(dc: HDC, area: Bounds, direction: Edge, dpi: u32, bg: [u8; 3], 
     }
 }
 
+#[derive(Clone, Copy)]
 struct Text<'a> {
     dc: HDC,
     look: &'a Look,
     dpi: u32,
+    canvas: Option<&'a typography::Canvas>,
+    mask_ink: Option<[u8; 3]>,
+    clip: Option<Bounds>,
 }
 
 impl Text<'_> {
+    fn soft(&self, area: Bounds, value: &str, rgb: [u8; 3], style: TextStyle) -> bool {
+        self.canvas.is_some_and(|canvas| {
+            let (color, opacity) = self.mask_ink.map_or((rgb, 255), |ink| (ink, rgb[0]));
+            canvas.draw(typography::Label {
+                area,
+                text: value,
+                family: &self.look.font,
+                size: self.look.text_px(14, self.dpi),
+                color,
+                opacity,
+                bold: style.bold,
+                align: style.align,
+                multiline: style.multiline,
+                clip: self.clip,
+                rotated: style.rotated,
+            })
+        })
+    }
+
     fn draw(&self, area: Bounds, value: &str, rgb: [u8; 3], bold: bool) {
         self.draw_aligned(area, value, rgb, bold, DT_LEFT);
     }
@@ -787,6 +913,18 @@ impl Text<'_> {
         // An empty Vec has no readable text pointer. Some Win32 text paths still
         // inspect the buffer when its reported length is zero.
         if value.is_empty() || area.width == 0 || area.height == 0 {
+            return;
+        }
+        if self.soft(
+            area,
+            value,
+            rgb,
+            TextStyle {
+                bold,
+                align,
+                ..TextStyle::default()
+            },
+        ) {
             return;
         }
         self.with_font(rgb, bold, 0, || {
@@ -808,6 +946,18 @@ impl Text<'_> {
         if value.is_empty() || area.width == 0 || area.height == 0 {
             return;
         }
+        if self.soft(
+            area,
+            value,
+            rgb,
+            TextStyle {
+                align,
+                multiline: true,
+                ..TextStyle::default()
+            },
+        ) {
+            return;
+        }
         self.with_font(rgb, false, 0, || {
             let mut r = rect(area);
             let mut text: Vec<u16> = value.encode_utf16().collect();
@@ -824,6 +974,20 @@ impl Text<'_> {
     }
 
     fn vertical(&self, area: Bounds, value: &str, rgb: [u8; 3], has_icon: bool) {
+        let start = px(if has_icon { 31 } else { 12 }, self.dpi);
+        let room = area.height.saturating_sub(start + px(56, self.dpi));
+        if self.soft(
+            block(start, 0, room, area.width),
+            value,
+            rgb,
+            TextStyle {
+                bold: true,
+                rotated: true,
+                ..TextStyle::default()
+            },
+        ) {
+            return;
+        }
         self.with_font(rgb, true, 2700, || {
             let content: Vec<_> = value
                 .chars()
@@ -839,7 +1003,7 @@ impl Text<'_> {
                 let _ = TextOutW(
                     self.dc,
                     area.width as i32 - px(8, self.dpi) as i32,
-                    px(if has_icon { 31 } else { 12 }, self.dpi) as i32,
+                    start as i32,
                     &content,
                 );
             }
@@ -884,6 +1048,14 @@ impl Text<'_> {
     }
 }
 
+#[derive(Default)]
+struct TextStyle {
+    bold: bool,
+    align: DRAW_TEXT_FORMAT,
+    multiline: bool,
+    rotated: bool,
+}
+
 fn align(value: Alignment) -> DRAW_TEXT_FORMAT {
     match value {
         Alignment::Left => DT_LEFT,
@@ -892,7 +1064,13 @@ fn align(value: Alignment) -> DRAW_TEXT_FORMAT {
     }
 }
 
-pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -> icons::Layer {
+pub fn paint_fence(
+    dc: HDC,
+    label_mask: Option<HDC>,
+    canvas: Option<&typography::Canvas>,
+    b: Bounds,
+    scene: &Scene,
+) -> icons::Layer {
     let mut images = icons::Layer::default();
     if b.width == 0 || b.height == 0 {
         return images;
@@ -901,13 +1079,23 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     let row_height = scene.row_height();
     let text = Text {
         dc,
-        look: &scene.look,
+        look: scene.title_look(),
         dpi: scene.dpi,
+        canvas,
+        mask_ink: scene.layered.then(|| scene.title_ink()),
+        clip: None,
     };
     let labels = Text {
         dc: label_mask.unwrap_or(dc),
-        look: text.look,
-        dpi: text.dpi,
+        look: &scene.look,
+        mask_ink: label_mask.map(|_| {
+            if scene.paths.is_empty() || scene.note.is_some() {
+                scene.look.muted()
+            } else {
+                scene.look.text()
+            }
+        }),
+        ..text
     };
     let label_color = if label_mask.is_some() {
         [255; 3]
@@ -1008,7 +1196,9 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
         );
         return images;
     }
-    if scene.title_hot {
+    let reveal = u16::from(eased_opacity(scene.title_reveal.get()));
+    if reveal > 0 {
+        let control_ink = mix(chevron_bg, ink, 91 * reveal / 255);
         let direction = if scene.can_pin {
             Edge::Bottom
         } else {
@@ -1020,21 +1210,29 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             direction,
             scene.dpi,
             chevron_bg,
-            chevron_ink,
+            control_ink,
         );
         if scene.widget.is_none() {
             let left = b.width.saturating_sub(p(51));
             let top = heading.saturating_sub(p(9)) / 2;
             for row in [0, 4, 8] {
-                fill(dc, block(left, top + p(row), p(2), p(1).max(1)), ink);
-                fill(dc, block(left + p(4), top + p(row), p(8), p(1).max(1)), ink);
+                fill(
+                    dc,
+                    block(left, top + p(row), p(2), p(1).max(1)),
+                    control_ink,
+                );
+                fill(
+                    dc,
+                    block(left + p(4), top + p(row), p(8), p(1).max(1)),
+                    control_ink,
+                );
             }
         }
         if scene.overflow_tabs(b.width) {
             text.draw_aligned(
                 block(b.width.saturating_sub(p(81)), 0, p(24), heading),
                 "⋯",
-                ink,
+                control_ink,
                 false,
                 DT_CENTER,
             );
@@ -1062,30 +1260,27 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                     tab.custom_picture,
                 );
             }
-            text.draw(
+            text.draw_aligned(
                 scene.tab_caption(x, pitch, tab.image.is_some()),
                 &tab.title,
                 ink,
-                start + index == scene.active,
+                false,
+                DT_CENTER,
             );
         }
     }
 
     if let Some(portal) = &scene.portal {
-        for (x, arrow, enabled) in [
-            (6, "‹", portal.back),
-            (32, "›", portal.forward),
-            (58, "↑", portal.up),
-        ] {
-            if enabled {
-                labels.draw_aligned(
-                    block(p(x), heading, p(24), p(30)),
-                    arrow,
-                    label_color,
-                    true,
-                    DT_CENTER,
-                );
-            }
+        let background = if label_mask.is_some() { [0; 3] } else { body };
+        for (area, _, direction, enabled) in portal.buttons(scene.dpi) {
+            paint_chevron(
+                labels.dc,
+                area,
+                direction,
+                scene.dpi,
+                background,
+                mix(background, label_color, if enabled { 94 } else { 40 }),
+            );
         }
         let location = portal
             .path
@@ -1113,6 +1308,10 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     }
     let viewport = scene.viewport(b);
     let offset = scene.scroll_offset(b);
+    let labels = Text {
+        clip: Some(viewport),
+        ..labels
+    };
     let raster_clip = Clip::new(dc, viewport);
     let label_clip = label_mask.map(|mask| Clip::new(mask, viewport));
     images.clip_to(viewport);
@@ -1160,9 +1359,8 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 let mut clock_look = scene.look.clone();
                 clock_look.text_percent = 175;
                 let large = Text {
-                    dc: labels.dc,
                     look: &clock_look,
-                    dpi: scene.dpi,
+                    ..labels
                 };
                 large.draw_aligned(
                     block(0, top, b.width, p(47)),
@@ -1403,7 +1601,8 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
     }
     drop(label_clip);
     drop(raster_clip);
-    if scene.scroll.get().visible
+    let scroll_opacity = u16::from(eased_opacity(scene.scroll.get().opacity));
+    if scroll_opacity > 0
         && let Some(bar) = scene.scrollbar(b)
     {
         let width = p(4).min(bar.thumb.width);
@@ -1413,12 +1612,12 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
             ..bar.thumb
         };
         let thumb_ink = if label_mask.is_some() {
-            [88; 3]
+            [(88 * scroll_opacity / 255) as u8; 3]
         } else {
             mix(
                 body,
                 scene.look.muted(),
-                if scene.look.dark() { 38 } else { 42 },
+                (if scene.look.dark() { 38 } else { 42 }) * scroll_opacity / 255,
             )
         };
         fill_pill(labels.dc, thumb, thumb_ink);

@@ -71,7 +71,7 @@ pub fn apply_controls(app: &mut gpui::App, look: &Look) {
         border: p.border,
         accent: p.accent,
         font_family: look.font.clone().into(),
-        animations: || true,
+        animations: if look.animations() { || true } else { || false },
     });
 }
 

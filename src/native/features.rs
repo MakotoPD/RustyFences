@@ -77,11 +77,16 @@ impl App {
             let advancing = scroll.advance(time.min(0.05), max, animate);
             (scroll.pixels(), advancing)
         });
-        let next = ScrollFrame { offset, visible };
+        let opacity = fade(scene.scroll.get().opacity, visible, time, animate);
+        let next = ScrollFrame {
+            offset,
+            visible,
+            opacity,
+        };
         if scene.scroll.replace(next) != next {
             window::repaint(panel.hwnd);
         }
-        advancing
+        advancing || opacity != if visible { 255 } else { 0 }
     }
 
     pub(super) fn set_hidden(&mut self, hidden: bool) {

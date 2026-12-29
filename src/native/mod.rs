@@ -25,6 +25,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 mod tooltip;
+mod typography;
 mod updates;
 mod view;
 mod window;
@@ -79,6 +80,7 @@ struct Panel {
     rolled: bool,
     dock_open: bool,
     title_hot: bool,
+    title_reveal: u8,
     dpi: u32,
     progress: f32,
     open: bool,
@@ -163,11 +165,9 @@ impl Panel {
     }
 
     fn compact(&self) -> Option<Edge> {
-        if self.progress < 0.27 {
-            self.roll_edge()
-        } else {
-            None
-        }
+        self.roll_edge().filter(|edge| {
+            self.progress == 0. || matches!(edge, Edge::Left | Edge::Right) && self.progress < 0.27
+        })
     }
 
     fn strip(&self) -> Bounds {
@@ -407,6 +407,7 @@ impl Drop for App {
         window::tray(self.control, false);
         window::hotkeys(self.control, false);
         window::destroy(self.control, false);
+        typography::clear();
     }
 }
 
@@ -743,6 +744,7 @@ impl App {
             rolled: zone.rolled,
             dock_open: zone.dock_open,
             title_hot: false,
+            title_reveal: 0,
             dpi,
             progress: if edge.is_some() { 0. } else { 1. },
             open: edge.is_none(),
@@ -868,6 +870,20 @@ impl App {
             .map(|zone| Tab {
                 id: zone.id.clone(),
                 title: zone.title.clone(),
+                title_width: if ids.len() > 1 {
+                    typography::text_width(
+                        &self.look.font,
+                        self.look.text_px(14, panel.dpi),
+                        &zone.title,
+                    )
+                    .unwrap_or_else(|| {
+                        self.look
+                            .text_px(7, panel.dpi)
+                            .saturating_mul(zone.title.chars().count() as u32)
+                    })
+                } else {
+                    0
+                },
                 icon: zone.style.icon,
                 image: zone.title_icon.clone().or_else(|| {
                     if !zone.style.auto_title_icon {
@@ -1088,7 +1104,8 @@ impl App {
         let panel = &self.panels[index];
         let scroll = ScrollFrame {
             offset: scroll,
-            visible: window::scene(panel.hwnd).is_some_and(|scene| scene.scroll.get().visible),
+            ..window::scene(panel.hwnd)
+                .map_or_else(ScrollFrame::default, |scene| scene.scroll.get())
         };
         let selection = self
             .selections
@@ -1116,6 +1133,7 @@ impl App {
             note,
             style,
             look,
+            tab_look: (ids.len() > 1 && panel.compact().is_none()).then(|| self.look.clone()),
             backdrop: panel.has_backdrop,
             glass: panel.has_backdrop
                 && panel
@@ -1133,6 +1151,8 @@ impl App {
             .then_some(panel.full),
             compact: panel.compact(),
             title_hot: panel.title_hot,
+            title_reveal: std::cell::Cell::new(panel.title_reveal),
+            pill_shift: std::cell::Cell::new(None),
             can_pin: panel.foldable_edge().is_some(),
             dpi: panel.dpi,
         };
@@ -1167,7 +1187,16 @@ impl App {
                 panel.place();
             }
         }
+        if self.look.animations()
+            && let Some(previous) = window::scene(panel.hwnd)
+        {
+            scene.follow_tab(&previous, panel.full.width);
+        }
+        let moving_tab = scene.pill_shift.get().is_some();
         window::show_scene(panel.hwnd, scene);
+        if moving_tab {
+            self.request_frame();
+        }
     }
 
     fn command(&mut self, command: Command) -> Result<(), String> {
@@ -2792,7 +2821,7 @@ impl App {
 
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
-        let time = now.duration_since(self.last_tick).as_secs_f32();
+        let time = now.duration_since(self.last_tick).as_secs_f32().min(0.034);
         self.last_tick = now;
         if self.drawing.is_some() {
             self.tooltip.reset();
@@ -2890,7 +2919,19 @@ impl App {
         }
         if scrolling
             || self.panels.iter().any(|panel| {
-                panel.roll_edge().is_some() && panel.progress > 0. && panel.progress < 1.
+                self.is_visible(&panel.id)
+                    && !self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.includes(panel.hwnd))
+                    && !self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.owner == panel.hwnd)
+                    && (panel.roll_edge().is_some() && panel.progress > 0. && panel.progress < 1.
+                        || panel.title_reveal > 0 && panel.title_reveal < 255
+                        || window::scene(panel.hwnd)
+                            .is_some_and(|scene| scene.pill_shift.get().is_some()))
             })
         {
             self.request_frame();
@@ -2942,6 +2983,7 @@ impl App {
                 && (panel.compact().is_some()
                     || point.y < panel.shown.y + px(HEADER, panel.dpi) as i32);
             let title_changed = title_hot != std::mem::replace(&mut panel.title_hot, title_hot);
+            panel.title_reveal = fade(panel.title_reveal, title_hot, time, animate);
             let previous = panel.compact();
             if panel.roll_edge().is_some() {
                 let mut strip = panel.strip();
@@ -2973,8 +3015,8 @@ impl App {
                 }
                 let goal = if panel.open { 1. } else { 0. };
                 if animate {
-                    panel.progress += (goal - panel.progress)
-                        .clamp(-time / (roll_seconds * 0.86), time / roll_seconds);
+                    let step = time / roll_seconds;
+                    panel.progress += (goal - panel.progress).clamp(-step, step);
                 } else {
                     panel.progress = goal;
                 }
@@ -3006,8 +3048,18 @@ impl App {
             }
             if refresh || redraw || rescaled && matches!(panel.progress, 0. | 1.) {
                 self.draw(index);
-            } else if rescaled {
-                window::repaint(panel.hwnd);
+            } else {
+                let title_changed = window::scene(panel.hwnd).is_some_and(|scene| {
+                    scene.title_reveal.replace(panel.title_reveal) != panel.title_reveal
+                });
+                if rescaled || title_changed {
+                    window::repaint(panel.hwnd);
+                }
+            }
+            if let Some(scene) = window::scene(self.panels[index].hwnd)
+                && scene.advance_tab(time, animate)
+            {
+                window::repaint(self.panels[index].hwnd);
             }
             scrolling |= self.update_scroll(index, time, hovered, animate);
         }
@@ -3083,5 +3135,17 @@ fn tween(a: Bounds, b: Bounds, t: f32) -> Bounds {
         y: lerp(a.y, b.y),
         width: lerp(a.width as i32, b.width as i32) as u32,
         height: lerp(a.height as i32, b.height as i32) as u32,
+    }
+}
+
+fn fade(current: u8, visible: bool, time: f32, animate: bool) -> u8 {
+    if !animate {
+        return if visible { 255 } else { 0 };
+    }
+    let step = (255. * time / 0.14).round() as u8;
+    if visible {
+        current.saturating_add(step)
+    } else {
+        current.saturating_sub(step)
     }
 }
