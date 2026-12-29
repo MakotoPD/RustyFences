@@ -1,8 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [string[]]$Packages,
-    [string]$License
+    [string[]]$Packages
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +39,7 @@ $entry = [ordered]@{
     version = $version
     by = 'community'
     author = 'MakotoPD'
+    license = 'AGPL-3.0-only'
     experimental = $true
     source = $repository
     files = $files
@@ -49,5 +49,4 @@ $entry = [ordered]@{
     description = 'Group file references, browse folders, run local searches and arrange fences on the RustyFiles desktop. Layouts are stored on your computer. RustyFences does not send telemetry. Opening a network folder or running a user-selected script can access the network.'
     usage = 'Open RustyFences from its tray icon to create a fence or change its settings. Drop files onto a group to add references. The desktop context menu command is also available on hosts with the RustyFences integration.'
 }
-if ($License) { $entry.license = $License }
 @{ addons = @($entry) } | ConvertTo-Json -Depth 8

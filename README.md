@@ -46,7 +46,7 @@ Standalone packages check GitHub for stable updates in the background. After a v
 
 The [desktop integration patch](integration/rustyfiles-create-fence.patch) adds **Create fence** to both RustyFiles desktop menus and passes the original click coordinates to the add-on. The patched host can also hide desktop tiles that belong to visible fences, and it connects RustyFences to DirectLook and HyperSearch.
 
-The tray menu works on a standard Windows desktop. An [optional desktop setting](docs/user-guide.md#hide-grouped-desktop-files) hides grouped files on standard Windows and RustyFiles desktops using the Windows Hidden attribute. With a compatible RustyFiles host, RustyFences follows the theme, accent, font, and language published in **look.json**. See the [integration guide](integration/README.md) for test profiles, installation, and catalog packaging.
+The tray menu works on a standard Windows desktop. By default RustyFences [hides grouped desktop files](docs/user-guide.md#hide-grouped-desktop-files) using the Windows Hidden attribute. With a compatible RustyFiles host, RustyFences follows the theme, accent, font, and language published in **look.json**. See the [integration guide](integration/README.md) for test profiles, installation, and catalog packaging.
 
 ## Build and test
 
@@ -68,3 +68,7 @@ Run the packaging script to write an x64 ZIP and its matching updater asset to `
 To validate a layout, run `cargo run --locked -- check-config examples/layout.json`. Use `rustyfences.exe config show` or `rustyfences.exe fence list` to inspect the current profile as JSON. The native integration test uses a separate Windows desktop.
 
 Layouts are stored at `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use an isolated profile. When launched with `RUSTYFILES_CONFIG_DIR`, the add-on uses the `rustyfences` subdirectory of that profile. Removing the add-on preserves layouts and user files.
+
+## License
+
+RustyFences is created by [MakotoPD](https://makoto.com.pl) and licensed under the [GNU Affero General Public License, version 3](LICENSE). Each ZIP includes the license and third-party notices.

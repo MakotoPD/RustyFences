@@ -2,6 +2,8 @@
 
 The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`. It uses the built-in add-on launcher, which passes the `look.json` path, language, and theme to RustyFences. The patch also exports menu material, menu density, item density, and animation preferences in that file. [RustyFiles license](RustyFiles-LICENSE.txt)
 
+The add-on embeds matching language catalogs from `locales/`. Shared terms use the host's MIT-licensed translations where applicable. Add-on-specific labels can be corrected in the corresponding catalog. US English is the source language and fallback.
+
 ## Catalog package
 
 The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs and standalone update executables as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
@@ -15,7 +17,7 @@ Generate a catalog manifest from the release ZIPs so the checksums and byte size
 ) | Set-Content -Encoding utf8 -LiteralPath dist/addons.json
 ```
 
-Supply `-License` after choosing the add-on license. The result uses the RustyFiles catalog's `addons` wrapper and can be passed as `RUSTYFILES_ADDONS_MANIFEST` in a scratch host profile after the asset URLs are available. [RustyFiles add-on requirements](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
+The manifest declares `AGPL-3.0-only` and uses the RustyFiles catalog's `addons` wrapper. Pass it as `RUSTYFILES_ADDONS_MANIFEST` in a scratch host profile after the asset URLs are available. [RustyFiles add-on requirements](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
 
 `--uninstall` asks the existing process for that profile to exit after pending file operations complete. It waits for the process so the host can remove the version directory. The settings file and the contents of all fences and portals are preserved.
 

@@ -286,8 +286,8 @@ impl Default for Interaction {
             push_expanded: false,
             file_tooltips: true,
             show_hidden_files: false,
-            hide_grouped_desktop_icons: false,
-            hide_grouped_desktop_files: false,
+            hide_grouped_desktop_icons: true,
+            hide_grouped_desktop_files: true,
         }
     }
 }
@@ -703,6 +703,24 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::{Appearance, Layout, Material, ZoneContent};
+
+    #[test]
+    fn desktop_defaults_preserve_explicit_choices_from_older_profiles() {
+        let defaults: Appearance = serde_json::from_str("{}").unwrap();
+        assert!(defaults.desktop_double_click);
+        assert!(!defaults.interaction.show_hidden_files);
+        assert!(defaults.interaction.hide_grouped_desktop_icons);
+        assert!(defaults.interaction.hide_grouped_desktop_files);
+
+        let saved: Appearance = serde_json::from_str(
+            r#"{"desktop_double_click":false,"interaction":{"show_hidden_files":true,"hide_grouped_desktop_files":false}}"#,
+        )
+        .unwrap();
+        assert!(!saved.desktop_double_click);
+        assert!(saved.interaction.show_hidden_files);
+        assert!(saved.interaction.hide_grouped_desktop_icons);
+        assert!(!saved.interaction.hide_grouped_desktop_files);
+    }
 
     #[test]
     fn existing_material_is_migrated_into_shared_appearance() {

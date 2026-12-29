@@ -24,9 +24,15 @@ try {
     $update = Join-Path $directory.FullName "rustyfences-$version-$Architecture-update.exe"
     $exe = Join-Path $metadata.target_directory "$target\release\rustyfences.exe"
     $portable = Join-Path $PSScriptRoot 'integration\rustyfences-portable.json'
-    $notices = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'integration') -File -Filter '*.txt' |
-        ForEach-Object FullName
-    Compress-Archive -LiteralPath (@($exe, $portable) + @($notices)) -DestinationPath $zip -Force
+    $license = Join-Path $PSScriptRoot 'LICENSE'
+    $notices = Join-Path $directory.FullName 'THIRD-PARTY-NOTICES.txt'
+    $noticeFiles = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'integration') -File -Filter '*.txt' |
+        Sort-Object Name
+    $sections = foreach ($notice in $noticeFiles) {
+        "$($notice.BaseName)`n`n$([IO.File]::ReadAllText($notice.FullName).TrimEnd())"
+    }
+    [IO.File]::WriteAllText($notices, ($sections -join "`n`n") + "`n")
+    Compress-Archive -LiteralPath @($exe, $portable, $license, $notices) -DestinationPath $zip -Force
     Copy-Item -LiteralPath $exe -Destination $update -Force
     [pscustomobject]@{
         path = $zip

@@ -1,21 +1,47 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+
+struct Catalog {
+    code: &'static str,
+    json: &'static str,
+    text: OnceLock<BTreeMap<String, String>>,
+}
+
+macro_rules! catalogs {
+    ($($code:literal),+ $(,)?) => {
+        static CATALOGS: [Catalog; [$($code),+].len()] = [$(Catalog {
+            code: $code,
+            json: include_str!(concat!("../../locales/", $code, ".json")),
+            text: OnceLock::new(),
+        }),+];
+    };
+}
+
+// US English is the source language. These tags match the other RustyFiles choices.
+catalogs!(
+    "af", "ar", "be-BY", "bg", "ca", "cs-CZ", "da", "de-DE", "el", "en-GB", "es-419", "es-ES",
+    "fa-IR", "fi-FI", "fil-PH", "fr-FR", "he-IL", "hi-IN", "hr-HR", "hu-HU", "hy-AM", "id-ID",
+    "it-IT", "ja-JP", "ka", "km-KH", "ko-KR", "lt-LT", "lv-LV", "ms-MY", "nb-NO", "nl-NL", "pl-PL",
+    "pt-BR", "pt-PT", "ro-RO", "ru-RU", "sk-SK", "sq-AL", "sr-Cyrl", "sv-SE", "ta", "th-TH", "tr",
+    "uk-UA", "vi", "zh-Hans", "zh-Hant",
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Locale {
-    English,
-    Polish,
-}
+pub(super) struct Locale(Option<usize>);
 
 impl Locale {
     pub fn select(code: &str) -> Self {
+        let code = code.trim();
         if code.is_empty() || code.eq_ignore_ascii_case("system") {
             static SYSTEM: OnceLock<Locale> = OnceLock::new();
             return *SYSTEM.get_or_init(|| {
                 let mut name = [0; 85];
-                // SAFETY: The buffer is writable and its length is passed by the binding.
-                let length = unsafe { GetUserDefaultLocaleName(&mut name) };
+                // SAFETY: The binding passes the length of the writable buffer, and
+                // the default UI language identifier can be used as a locale ID.
+                let length = unsafe {
+                    LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0)
+                };
                 let code = usize::try_from(length)
                     .ok()
                     .and_then(|length| name.get(..length.saturating_sub(1)))
@@ -27,29 +53,49 @@ impl Locale {
     }
 
     fn from_code(code: &str) -> Self {
-        if code
-            .split(['-', '_'])
-            .next()
-            .is_some_and(|part| part.eq_ignore_ascii_case("pl"))
-        {
-            Self::Polish
-        } else {
-            Self::English
+        let tag = code.replace('_', "-").to_ascii_lowercase();
+        let mut parts = tag.split('-');
+        let language = parts.next().unwrap_or_default();
+        let exact = |code: &str| {
+            CATALOGS
+                .iter()
+                .position(|catalog| catalog.code.eq_ignore_ascii_case(code))
+        };
+        if let Some(index) = exact(&tag) {
+            return Self(Some(index));
         }
+        let preferred = match language {
+            "en" => return Self(None),
+            "es" => "es-419",
+            "iw" => "he-IL",
+            "no" | "nn" => "nb-NO",
+            "pt" => "pt-PT",
+            "tl" => "fil-PH",
+            "zh" if parts.any(|part| matches!(part, "hant" | "tw" | "hk" | "mo")) => "zh-Hant",
+            "zh" => "zh-Hans",
+            _ => {
+                return Self(
+                    CATALOGS
+                        .iter()
+                        .position(|catalog| catalog.code.split('-').next() == Some(language)),
+                );
+            }
+        };
+        Self(exact(preferred))
     }
 
     pub fn text(self, english: &str) -> &str {
-        if self == Self::Polish {
-            static POLISH: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-            let catalog = POLISH.get_or_init(|| {
-                serde_json::from_str(include_str!("../../locales/pl.json"))
-                    .expect("the embedded Polish language catalog is valid JSON")
-            });
-            if let Some(text) = catalog.get(english) {
-                return text;
-            }
-        }
-        english
+        let Some(index) = self.0 else {
+            return english;
+        };
+        CATALOGS[index]
+            .text
+            .get_or_init(|| {
+                serde_json::from_str(CATALOGS[index].json)
+                    .expect("the embedded language catalog is valid JSON")
+            })
+            .get(english)
+            .map_or(english, String::as_str)
     }
 }
 
@@ -58,16 +104,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn localizes_host_language_and_preserves_english_fallback() {
+    fn selects_regional_variants_and_falls_back_to_english() {
         assert_eq!(
-            Locale::select("PL-pl").text("Create fence"),
+            Locale::select("PL_pl").text("Create fence"),
             "Utwórz ogrodzenie"
         );
+        assert_eq!(Locale::select("zh-TW"), Locale::select("zh-Hant"));
+        assert_eq!(Locale::select("zh-CN"), Locale::select("zh-Hans"));
+        assert_ne!(Locale::select("pt-BR"), Locale::select("pt-PT"));
+        assert_ne!(Locale::select("es-419"), Locale::select("es-ES"));
+        assert_eq!(Locale::select("de-AT"), Locale::select("de-DE"));
         assert_eq!(Locale::select("en").text("Create fence"), "Create fence");
-        assert_eq!(Locale::select("fr").text("Create fence"), "Create fence");
+        assert_eq!(
+            Locale::select("unknown").text("Create fence"),
+            "Create fence"
+        );
         assert_eq!(
             Locale::select("pl").text("Untranslated term"),
             "Untranslated term"
         );
+    }
+
+    #[test]
+    fn every_host_locale_has_translated_settings_and_menus() {
+        assert_eq!(CATALOGS.len() + 1, 49);
+        let keys = [
+            "About",
+            "Appearance",
+            "Creator",
+            "Create fence",
+            "Desktop",
+            "Hide grouped desktop files using Windows attributes",
+            "Hide grouped RustyFiles desktop icons",
+            "Layouts and backups",
+            "License",
+            "Show hidden files",
+            "Source code",
+            "Version",
+        ];
+        let expected = Locale::select("pl-PL").0.unwrap();
+        let expected =
+            serde_json::from_str::<BTreeMap<String, String>>(CATALOGS[expected].json).unwrap();
+        for (index, catalog) in CATALOGS.iter().enumerate() {
+            let locale = Locale::select(catalog.code);
+            assert_eq!(locale, Locale(Some(index)), "{}", catalog.code);
+            let has_localized_text = keys.iter().any(|&key| locale.text(key) != key);
+            assert!(
+                has_localized_text || catalog.code == "en-GB",
+                "{}",
+                catalog.code
+            );
+            let translations = catalog.text.get().unwrap();
+            assert!(translations.keys().eq(expected.keys()), "{}", catalog.code);
+            for key in keys {
+                assert!(
+                    translations.get(key).is_some_and(|text| !text.is_empty()),
+                    "{}: {key}",
+                    catalog.code
+                );
+            }
+        }
     }
 }

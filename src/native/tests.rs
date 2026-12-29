@@ -616,8 +616,9 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         // SAFETY: The call only reads the isolated test controller's publication marker.
         let property = || unsafe { GetPropW(ctrl, w!("rustyfiles.RustyFencesDesktopIcons")) };
         assert_eq!(property().0, ctrl.0);
-        app.interaction.hide_grouped_desktop_icons = false;
-        app.refresh_desktop_icons();
+        let mut appearance = app.layout.appearance();
+        appearance.interaction.hide_grouped_desktop_icons = false;
+        app.apply_appearance(appearance).unwrap();
         assert!(property().is_invalid());
         fs::remove_file(publication).unwrap();
         fs::remove_file(hidden_file).unwrap();

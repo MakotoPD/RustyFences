@@ -19,7 +19,7 @@
 - Group drops and saved layouts normalize local short paths and deduplicate existing local Windows objects by file ID. Reparse-point entries retain their own identity. Unavailable paths keep their spelling.
 - Portal and smart scans use debounced filesystem events and a bounded worker pool. A slower verification scan covers missed notifications, unavailable watches, and age-dependent filters.
 - Windows Hidden attributes are respected by every file view. The optional hidden-file view displays those entries at half opacity.
-- An opt-in mode hides grouped files from the personal desktop by setting the Windows Hidden attribute. Group fences show the files they hide, and a recovery journal lets the add-on restore visibility.
+- Grouped files on the personal desktop are hidden by default using the Windows Hidden attribute. Group fences show the files they hide, and a recovery journal lets the add-on restore visibility. Desktop preferences let users turn this behavior off.
 - Portal drops support native copy and opt-in Shift-move with safe conflict renaming. Opt-in deletion uses the Shell's recycle verb.
 - Icon and thumbnail workers and decoded images have explicit queue and cache limits. [Windows measurements](integration/performance.md)
 - The settings window applies edits while fences remain interactive. Desktop, portal, and layout controls are reachable from its search, and accent and fence colors have preset swatches.
@@ -29,7 +29,7 @@
 
 1. Use a Windows test profile to try the patched RustyFiles menu, dragging references from the desktop, `Win+D`, and restarting the shell. Check DPI changes, a monitor to the left of the primary display, and disconnecting a monitor.
 2. Verify HyperGlass and the Windows materials on supported hardware and check the Acrylic fallback.
-3. Choose a license for the add-on. The x64 and ARM64 build jobs produce the packages. Generate the catalog manifest from the release ZIPs to record the exact SHA-256 and file size. Test Install, Open, and Remove with the catalog override.
+3. Generate the catalog manifest from the x64 and ARM64 release ZIPs to record the exact SHA-256 and file size. Test Install, Open, and Remove with the catalog override. RustyFences uses AGPL-3.0-only.
 
 ## Open decisions
 

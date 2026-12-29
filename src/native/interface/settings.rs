@@ -10,7 +10,9 @@ use rf_ui::{
     tokens::{self, BORDER, icon, radius, space, typography},
     v_flex,
 };
-use rustyfences::layout::{Alignment, Appearance, ItemView, Material, SortOrder, Style, Theme};
+use rustyfences::layout::{
+    Alignment, Appearance, Interaction, ItemView, Material, SortOrder, Style, Theme,
+};
 use rustyfences::organize::name_matches;
 use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::Sender, time::Duration};
 use windows::Win32::Foundation::HWND;
@@ -109,10 +111,11 @@ enum Page {
     Desktop,
     Fences,
     Layouts,
+    About,
 }
 
 impl Page {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Glass,
         Self::Snapping,
@@ -120,6 +123,7 @@ impl Page {
         Self::Desktop,
         Self::Fences,
         Self::Layouts,
+        Self::About,
     ];
 
     fn title(self) -> &'static str {
@@ -131,7 +135,12 @@ impl Page {
             Self::Desktop => "Desktop",
             Self::Fences => "Fences",
             Self::Layouts => "Layouts and backups",
+            Self::About => "About",
         }
+    }
+
+    fn has_reset(self) -> bool {
+        !matches!(self, Self::Layouts | Self::About)
     }
 
     fn entries(self) -> &'static [(&'static str, &'static str)] {
@@ -239,6 +248,12 @@ impl Page {
                 ("Restore display profile…", "monitor configuration recover"),
                 ("Export configuration…", "settings backup json"),
                 ("Import configuration…", "settings restore json"),
+            ],
+            Self::About => &[
+                ("Version", "RustyFences program"),
+                ("Creator", "MakotoPD author developer makoto.com.pl"),
+                ("Source code", "GitHub repository"),
+                ("License", "GNU Affero General Public License AGPL"),
             ],
         }
     }
@@ -732,7 +747,7 @@ impl SettingsView {
         self.focus.focus(window, cx);
         self.scroll.set_offset(Point::default());
         self.scroll
-            .scroll_to_item(index + if page == Page::Layouts { 2 } else { 3 });
+            .scroll_to_item(index + if page.has_reset() { 3 } else { 2 });
         cx.notify();
     }
 
@@ -1082,12 +1097,15 @@ impl SettingsView {
     ) -> AnyElement {
         let locale = self.host.locale();
         let mut values = self.values(which);
-        if which != Choice::Fence {
-            for (label, _) in &mut values {
-                let localized = locale.text(label);
-                if localized != label {
-                    *label = localized.to_owned();
-                }
+        let translated = match which {
+            Choice::Fence => 0,
+            Choice::FenceTargets => 1,
+            _ => values.len(),
+        };
+        for (label, _) in values.iter_mut().take(translated) {
+            let localized = locale.text(label);
+            if localized != label {
+                *label = localized.to_owned();
             }
         }
         let selected = values
@@ -1275,7 +1293,13 @@ impl SettingsView {
         ]
         .into_iter()
         .map(|(item, glyph, title)| {
-            card(p, glyph, title, self.slider(item, look, p, cx)).into_any_element()
+            card(
+                p,
+                glyph,
+                look.locale().text(title),
+                self.slider(item, look, p, cx),
+            )
+            .into_any_element()
         })
         .collect()
     }
@@ -1383,27 +1407,37 @@ impl Render for SettingsView {
                 .into_any_element(),
         };
         let nav = v_flex()
+            .id("settings-navigation")
             .w(px(168.))
+            .h_full()
             .flex_shrink_0()
+            .overflow_y_scroll()
             .px_3()
             .pt_4()
+            .pb_2()
             .gap_2()
             .children(
                 [
-                    (Page::Appearance, I::Palette, "Appearance"),
-                    (Page::Glass, I::Sparkles, "Liquid Glass"),
-                    (Page::Snapping, I::LayoutGrid, "Snapping"),
-                    (Page::Interaction, I::Settings, "Interaction"),
-                    (Page::Desktop, I::Monitor, "Desktop"),
-                    (Page::Fences, I::Layers, "Fences"),
-                    (Page::Layouts, I::Archive, "Layouts and backups"),
+                    (Page::Appearance, I::Palette),
+                    (Page::Glass, I::Sparkles),
+                    (Page::Snapping, I::LayoutGrid),
+                    (Page::Interaction, I::Settings),
+                    (Page::Desktop, I::Monitor),
+                    (Page::Fences, I::Layers),
+                    (Page::Layouts, I::Archive),
+                    (Page::About, I::Info),
                 ]
                 .into_iter()
-                .filter(|(page, _, _)| *page != Page::Fences || !self.fences.is_empty())
-                .map(|(page, glyph, label)| {
+                .filter(|(page, _)| *page != Page::Fences || !self.fences.is_empty())
+                .map(|(page, glyph)| {
+                    let label = tr(page.title());
                     h_flex()
                         .id(("page", page as usize))
                         .role(Role::Button)
+                        .aria_label(label)
+                        .tooltip(move |_, cx| rf_ui::tooltip::text(label, cx))
+                        .w_full()
+                        .flex_shrink_0()
                         .rounded(radius::SMALL)
                         .px_3()
                         .py_2()
@@ -1415,8 +1449,15 @@ impl Render for SettingsView {
                             transparent_black()
                         })
                         .hover(|style| style.bg(p.hover))
-                        .child(Icon::new(glyph).size(icon::MD))
-                        .child(typography::BODY.apply(div()).child(tr(label)))
+                        .child(div().flex_shrink_0().child(Icon::new(glyph).size(icon::MD)))
+                        .child(
+                            typography::BODY
+                                .apply(div())
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(label),
+                        )
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.page = page;
                             view.expanded = None;
@@ -1433,6 +1474,8 @@ impl Render for SettingsView {
             "Desktop gestures and visibility of grouped files"
         } else if self.page == Page::Layouts {
             "Sorting rules, snapshots, display profiles, and configuration files"
+        } else if self.page == Page::About {
+            "RustyFences"
         } else if self.page == Page::Snapping {
             "Hold Alt while dragging to bypass snapping"
         } else if self.page == Page::Glass {
@@ -1447,7 +1490,7 @@ impl Render for SettingsView {
             "This profile has not published a RustyFiles appearance"
         };
         let reset = if self.page == Page::Fences {
-            button("reset-fence", "Reset fence appearance", p, false).on_click(cx.listener(
+            button("reset-fence", tr("Reset fence appearance"), p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.edit_fences(|fence| {
                         fence.style = Style {
@@ -1464,10 +1507,10 @@ impl Render for SettingsView {
                 },
             ))
         } else if self.page == Page::Interaction {
-            button("reset-interaction", "Reset interaction", p, false).on_click(cx.listener(
+            button("reset-interaction", tr("Reset interaction"), p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     let old = view.draft.interaction;
-                    view.draft.interaction = rustyfences::layout::Interaction {
+                    view.draft.interaction = Interaction {
                         show_hidden_files: old.show_hidden_files,
                         hide_grouped_desktop_icons: old.hide_grouped_desktop_icons,
                         hide_grouped_desktop_files: old.hide_grouped_desktop_files,
@@ -1480,16 +1523,19 @@ impl Render for SettingsView {
         } else if self.page == Page::Desktop {
             button("reset-desktop", tr("Reset desktop options"), p, false).on_click(cx.listener(
                 |view, _, _, cx| {
-                    view.draft.desktop_double_click = true;
-                    view.draft.interaction.show_hidden_files = false;
-                    view.draft.interaction.hide_grouped_desktop_icons = false;
-                    view.draft.interaction.hide_grouped_desktop_files = false;
+                    let defaults = Interaction::default();
+                    view.draft.desktop_double_click = Appearance::default().desktop_double_click;
+                    view.draft.interaction.show_hidden_files = defaults.show_hidden_files;
+                    view.draft.interaction.hide_grouped_desktop_icons =
+                        defaults.hide_grouped_desktop_icons;
+                    view.draft.interaction.hide_grouped_desktop_files =
+                        defaults.hide_grouped_desktop_files;
                     view.expanded = None;
                     cx.notify();
                 },
             ))
         } else if self.page == Page::Snapping {
-            button("reset-snapping", "Reset snapping", p, false).on_click(cx.listener(
+            button("reset-snapping", tr("Reset snapping"), p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.draft.snapping = Default::default();
                     view.expanded = None;
@@ -1497,14 +1543,14 @@ impl Render for SettingsView {
                 },
             ))
         } else if self.page == Page::Glass {
-            button("follow", "Follow RustyFiles values", p, false).on_click(cx.listener(
+            button("follow", tr("Follow RustyFiles values"), p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.draft.glass = None;
                     cx.notify();
                 },
             ))
         } else {
-            button("follow", "Use RustyFiles appearance", p, false)
+            button("follow", tr("Use RustyFiles appearance"), p, false)
                 .on_click(cx.listener(|view, _, w, cx| view.follow(w, cx)))
         };
         let cards = if self.page == Page::Fences {
@@ -1554,7 +1600,7 @@ impl Render for SettingsView {
                 self.fences[self.selected]
                     .font
                     .clone()
-                    .unwrap_or_else(|| "Choose font…".into()),
+                    .unwrap_or_else(|| tr("Choose font…").into()),
                 p,
                 false,
             )
@@ -1569,7 +1615,7 @@ impl Render for SettingsView {
                     cx.notify();
                 }
             }));
-            let clear_font = button("fence-font-reset", "Follow add-on", p, false).on_click(
+            let clear_font = button("fence-font-reset", tr("Follow add-on"), p, false).on_click(
                 cx.listener(|view, _, _, cx| {
                     view.edit_fences(|fence| fence.font = None);
                     cx.notify();
@@ -1579,7 +1625,7 @@ impl Render for SettingsView {
                 card(
                     p,
                     I::Type,
-                    "Fence font",
+                    tr("Fence font"),
                     h_flex()
                         .gap_2()
                         .child(font)
@@ -1623,7 +1669,7 @@ impl Render for SettingsView {
                 )
                 .into_any_element(),
             );
-            let icon = button("fence-icon", "Choose icon…", p, false).on_click(cx.listener(
+            let icon = button("fence-icon", tr("Choose icon…"), p, false).on_click(cx.listener(
                 |view, _, w, cx| {
                     if let Some(path) = system::pick_icon(HWND(surface::hwnd(w) as *mut _)) {
                         view.edit_fences(|fence| fence.title_icon = Some(path.clone()));
@@ -1631,20 +1677,20 @@ impl Render for SettingsView {
                     }
                 },
             ));
-            let clear_icon = button("fence-icon-reset", "No icon", p, false).on_click(cx.listener(
-                |view, _, _, cx| {
+            let clear_icon = button("fence-icon-reset", tr("No icon"), p, false).on_click(
+                cx.listener(|view, _, _, cx| {
                     view.edit_fences(|fence| {
                         fence.style.auto_title_icon = false;
                         fence.title_icon = None;
                     });
                     cx.notify();
-                },
-            ));
+                }),
+            );
             cards.push(
                 card(
                     p,
                     I::FileText,
-                    "Title icon",
+                    tr("Title icon"),
                     h_flex()
                         .gap_2()
                         .child(icon)
@@ -1734,6 +1780,54 @@ impl Render for SettingsView {
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
+            .collect()
+        } else if self.page == Page::About {
+            let link = |id, label, url| {
+                button(id, label, p, false)
+                    .role(Role::Link)
+                    .child(Icon::new(I::ExternalLink).size(icon::SM))
+                    .on_click(move |_, _, cx| cx.open_url(url))
+                    .into_any_element()
+            };
+            [
+                card(
+                    p,
+                    I::Info,
+                    tr("Version"),
+                    typography::BODY
+                        .apply(div())
+                        .child(env!("CARGO_PKG_VERSION"))
+                        .into_any_element(),
+                ),
+                card(
+                    p,
+                    I::User,
+                    tr("Creator"),
+                    link(
+                        "creator",
+                        env!("CARGO_PKG_AUTHORS"),
+                        "https://makoto.com.pl",
+                    ),
+                ),
+                card(
+                    p,
+                    I::Code,
+                    tr("Source code"),
+                    link("source", "GitHub", env!("CARGO_PKG_REPOSITORY")),
+                ),
+                card(
+                    p,
+                    I::FileText,
+                    tr("License"),
+                    link(
+                        "license",
+                        "GNU AGPL v3",
+                        concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/LICENSE"),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .map(IntoElement::into_any_element)
             .collect()
         } else if self.page == Page::Layouts {
             self.page
@@ -1825,7 +1919,7 @@ impl Render for SettingsView {
                 self.draft
                     .font
                     .clone()
-                    .unwrap_or_else(|| "Choose font…".into()),
+                    .unwrap_or_else(|| tr("Choose font…").into()),
                 p,
                 false,
             )
@@ -1852,19 +1946,24 @@ impl Render for SettingsView {
                         .into_any_element(),
                 )
                 .into_any_element(),
-                card(p, I::Type, "Interface font", font_picker.into_any_element())
-                    .into_any_element(),
                 card(
                     p,
                     I::Type,
-                    "Text size",
+                    tr("Interface font"),
+                    font_picker.into_any_element(),
+                )
+                .into_any_element(),
+                card(
+                    p,
+                    I::Type,
+                    tr("Text size"),
                     self.slider(Slider::Text, &look, p, cx),
                 )
                 .into_any_element(),
                 card(
                     p,
                     I::Layers,
-                    "Title bar opacity",
+                    tr("Title bar opacity"),
                     self.slider(Slider::Opacity, &look, p, cx),
                 )
                 .into_any_element(),
@@ -1922,7 +2021,7 @@ impl Render for SettingsView {
                                 .text_color(p.muted)
                                 .child(tr(status)),
                         )
-                        .when(self.page != Page::Layouts, |panel| {
+                        .when(self.page.has_reset(), |panel| {
                             panel.child(h_flex().py_2().child(reset))
                         })
                         .children(cards)
