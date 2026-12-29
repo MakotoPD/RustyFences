@@ -35,8 +35,8 @@ RustyFences lets you arrange files, shortcuts, and live folders in small desktop
 ## Get started
 
 1. Download the ZIP for your Windows architecture from [GitHub Releases](https://github.com/MakotoPD/RustyFences/releases). For a development build, open a successful [Windows build](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml) and extract the package ZIP inside its artifact.
-2. Run **rustyfences.exe** and open its menu from the Windows system tray.
-3. Choose **Create fence** for a group, **Draw fence…** for a custom size, or **Create folder fence…** to browse a live folder.
+2. Run **rustyfences.exe**. On a new profile, preview the appearance and choose whether to organize the desktop, start with an empty fence, or skip setup.
+3. Open the Windows system tray menu to choose **Create fence** for a group, **Draw fence…** for a custom size, or **Create folder fence…** to browse a live folder.
 
 Drag a title to move its fence and the lower-right corner to resize it. Double-click a title to roll it up. Hover to peek inside, or click the expand arrow to leave it open. See the [user guide](docs/user-guide.md) for shortcuts, file operations, and settings.
 

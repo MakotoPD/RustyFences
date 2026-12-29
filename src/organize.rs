@@ -384,16 +384,17 @@ pub struct SuggestedGroup {
     pub items: Vec<PathBuf>,
 }
 
+pub const DESKTOP_GROUPS: [&str; 6] = [
+    "Games",
+    "Programs",
+    "Documents",
+    "Photos",
+    "Projects",
+    "Other",
+];
+
 pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<SuggestedGroup> {
-    let mut groups = [
-        "Shortcuts and apps",
-        "Folders",
-        "Files and documents",
-        "Images and media",
-        "Archives",
-        "Other files",
-    ]
-    .map(|title| SuggestedGroup {
+    let mut groups = DESKTOP_GROUPS.map(|title| SuggestedGroup {
         title,
         items: Vec::new(),
     });
@@ -408,16 +409,25 @@ pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<Suggest
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let category = if entry.folder {
-            1
+        let category = if entry.shortcut.as_deref().is_some_and(game_target) {
+            0
+        } else if entry.folder {
+            let name = name.to_string_lossy().to_lowercase();
+            match name.as_str() {
+                "games" | "gry" => 0,
+                "projects" | "projekty" => 4,
+                _ => 5,
+            }
         } else {
             match extension.as_str() {
-                "lnk" | "url" | "exe" | "appref-ms" => 0,
+                "lnk" | "exe" | "msi" | "msix" | "appx" | "appref-ms" => 1,
                 "txt" | "md" | "doc" | "docx" | "odt" | "pdf" | "xls" | "xlsx" | "ods" | "ppt"
                 | "pptx" | "odp" | "csv" | "rtf" | "epub" => 2,
                 "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" | "bmp" | "tiff"
-                | "mp3" | "mp4" | "mkv" | "wav" | "flac" | "m4a" | "mov" | "avi" | "webm" => 3,
-                "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => 4,
+                | "avif" | "dng" | "raw" | "cr2" | "nef" => 3,
+                "sln" | "slnx" | "csproj" | "vcxproj" | "rs" | "py" | "ts" | "js" | "html"
+                | "css" | "ipynb" | "blend" | "psd" | "ai" | "aep" | "prproj" | "drp" | "flp"
+                | "uproject" | "godot" | "kicad_pro" | "dwg" | "fig" => 4,
                 _ => 5,
             }
         };
@@ -433,9 +443,71 @@ pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<Suggest
         .collect()
 }
 
+fn game_target(target: &str) -> bool {
+    let target = target.to_ascii_lowercase();
+    if [
+        "steam://rungameid/",
+        "steam://run/",
+        "com.epicgames.launcher://apps/",
+        "goggalaxy://launch",
+        "uplay://launch/",
+        "origin://launchgame/",
+    ]
+    .iter()
+    .any(|prefix| target.starts_with(prefix))
+    {
+        return true;
+    }
+    let path = target.replace('\\', "/");
+    if path.ends_with("/epicgameslauncher.exe") {
+        return false;
+    }
+    [
+        "/steamapps/common/",
+        "/epic games/",
+        "/gog games/",
+        "/xboxgames/",
+    ]
+    .iter()
+    .any(|folder| path.contains(folder))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_grouping_recognizes_game_shortcuts_and_project_files() {
+        let fixtures = [
+            ("A game.url", Some("steam://rungameid/100")),
+            (
+                "Another game.lnk",
+                Some(r"C:\Steam\steamapps\common\Game\Game.exe"),
+            ),
+            ("Editor.lnk", Some(r"C:\Program Files\Editor\Editor.exe")),
+            ("Invoice.PDF", None),
+            ("Photo.jpg", None),
+            ("Model.blend", None),
+            ("Website.url", Some("https://example.com")),
+            ("desktop.ini", None),
+        ];
+        let groups = suggested_groups(fixtures.map(|(path, target)| Entry {
+            path: path.into(),
+            folder: false,
+            bytes: 0,
+            newest: None,
+            shortcut: target.map(str::to_owned),
+            hidden: false,
+        }));
+        assert_eq!(
+            groups.iter().map(|group| group.title).collect::<Vec<_>>(),
+            DESKTOP_GROUPS
+        );
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[1].items, [PathBuf::from("Editor.lnk")]);
+        assert_eq!(groups[4].items, [PathBuf::from("Model.blend")]);
+        assert_eq!(groups[5].items, [PathBuf::from("Website.url")]);
+    }
 
     #[test]
     fn wildcard_and_first_rule_match_case_insensitively() {

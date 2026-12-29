@@ -682,6 +682,9 @@ impl Look {
 
     pub fn resolved(&self, appearance: &Appearance) -> Self {
         let mut look = self.clone();
+        if let Some(language) = &appearance.language {
+            look.language.clone_from(language);
+        }
         if appearance.theme != Theme::Host {
             look.theme = match appearance.theme {
                 Theme::Light => "light",
@@ -1068,6 +1071,7 @@ mod look_tests {
             r##"{
             "version": 1, "theme": "light", "material": "glass", "font": "Inter",
             "text_percent": 115, "accent": "#925000", "compact_menus": true, "animations": false,
+            "language": "pl-PL",
             "colors": {"window":"#EEE8E0", "card":"#FF000080", "hover":"#00000020"},
             "glass": {"frost":72,"tint":43,"refraction":29,"saturation":47,"surface":81}
         }"##,
@@ -1078,6 +1082,7 @@ mod look_tests {
         assert_eq!(followed.accent(), [146, 80, 0]);
         assert_eq!(followed.chrome().card, [247, 116, 112]);
         assert_eq!(followed.font, "Inter");
+        assert_eq!(followed.locale().code(), "pl-PL");
         assert_eq!(followed.text_percent, 115);
         assert!(followed.compact_menus);
         assert!(!followed.animations());
@@ -1086,12 +1091,14 @@ mod look_tests {
 
         let customized = host.resolved(&Appearance {
             theme: Theme::Black,
+            language: Some("de-DE".into()),
             accent: Some([50, 180, 90]),
             glass: Some(GlassAppearance::default()),
             ..Appearance::default()
         });
         assert_eq!(customized.chrome().window, [0; 3]);
         assert_eq!(customized.font, followed.font);
+        assert_eq!(customized.locale().code(), "de-DE");
         assert_eq!(customized.accent(), [50, 180, 90]);
         assert_eq!(customized.glass().frost, 52);
     }

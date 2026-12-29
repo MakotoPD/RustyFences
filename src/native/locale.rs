@@ -4,14 +4,16 @@ use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
 struct Catalog {
     code: &'static str,
+    name: &'static str,
     json: &'static str,
     text: OnceLock<BTreeMap<String, String>>,
 }
 
 macro_rules! catalogs {
-    ($($code:literal),+ $(,)?) => {
+    ($($code:literal => $name:literal),+ $(,)?) => {
         static CATALOGS: [Catalog; [$($code),+].len()] = [$(Catalog {
             code: $code,
+            name: $name,
             json: include_str!(concat!("../../locales/", $code, ".json")),
             text: OnceLock::new(),
         }),+];
@@ -20,17 +22,69 @@ macro_rules! catalogs {
 
 // US English is the source language. These tags match the other RustyFiles choices.
 catalogs!(
-    "af", "ar", "be-BY", "bg", "ca", "cs-CZ", "da", "de-DE", "el", "en-GB", "es-419", "es-ES",
-    "fa-IR", "fi-FI", "fil-PH", "fr-FR", "he-IL", "hi-IN", "hr-HR", "hu-HU", "hy-AM", "id-ID",
-    "it-IT", "ja-JP", "ka", "km-KH", "ko-KR", "lt-LT", "lv-LV", "ms-MY", "nb-NO", "nl-NL", "pl-PL",
-    "pt-BR", "pt-PT", "ro-RO", "ru-RU", "sk-SK", "sq-AL", "sr-Cyrl", "sv-SE", "ta", "th-TH", "tr",
-    "uk-UA", "vi", "zh-Hans", "zh-Hant",
+    "af" => "Afrikaans",
+    "ar" => "العربية",
+    "be-BY" => "Беларуская",
+    "bg" => "Български",
+    "ca" => "Català",
+    "cs-CZ" => "Čeština",
+    "da" => "Dansk",
+    "de-DE" => "Deutsch",
+    "el" => "Ελληνικά",
+    "en-GB" => "English (United Kingdom)",
+    "es-419" => "Español (Latinoamérica)",
+    "es-ES" => "Español (España)",
+    "fa-IR" => "فارسی",
+    "fi-FI" => "Suomi",
+    "fil-PH" => "Filipino",
+    "fr-FR" => "Français",
+    "he-IL" => "עברית",
+    "hi-IN" => "हिन्दी",
+    "hr-HR" => "Hrvatski",
+    "hu-HU" => "Magyar",
+    "hy-AM" => "Հայերեն",
+    "id-ID" => "Bahasa Indonesia",
+    "it-IT" => "Italiano",
+    "ja-JP" => "日本語",
+    "ka" => "ქართული",
+    "km-KH" => "ខ្មែរ",
+    "ko-KR" => "한국어",
+    "lt-LT" => "Lietuvių",
+    "lv-LV" => "Latviešu",
+    "ms-MY" => "Bahasa Melayu",
+    "nb-NO" => "Norsk bokmål",
+    "nl-NL" => "Nederlands",
+    "pl-PL" => "Polski",
+    "pt-BR" => "Português (Brasil)",
+    "pt-PT" => "Português (Portugal)",
+    "ro-RO" => "Română",
+    "ru-RU" => "Русский",
+    "sk-SK" => "Slovenčina",
+    "sq-AL" => "Shqip",
+    "sr-Cyrl" => "Српски",
+    "sv-SE" => "Svenska",
+    "ta" => "தமிழ்",
+    "th-TH" => "ไทย",
+    "tr" => "Türkçe",
+    "uk-UA" => "Українська",
+    "vi" => "Tiếng Việt",
+    "zh-Hans" => "简体中文",
+    "zh-Hant" => "繁體中文",
 );
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Locale(Option<usize>);
 
 impl Locale {
+    pub fn choices() -> impl Iterator<Item = (&'static str, &'static str)> {
+        std::iter::once(("en", "English (United States)"))
+            .chain(CATALOGS.iter().map(|catalog| (catalog.code, catalog.name)))
+    }
+
+    pub fn code(self) -> &'static str {
+        self.0.map_or("en", |index| CATALOGS[index].code)
+    }
+
     pub fn select(code: &str) -> Self {
         let code = code.trim();
         if code.is_empty() || code.eq_ignore_ascii_case("system") {
@@ -127,7 +181,7 @@ mod tests {
 
     #[test]
     fn every_host_locale_has_translated_settings_and_menus() {
-        assert_eq!(CATALOGS.len() + 1, 49);
+        assert_eq!(Locale::choices().count(), 49);
         let keys = [
             "About",
             "Appearance",
@@ -136,11 +190,14 @@ mod tests {
             "Desktop",
             "Hide grouped desktop files using Windows attributes",
             "Hide grouped RustyFiles desktop icons",
+            "Language",
             "Layouts and backups",
             "License",
             "Show hidden files",
             "Source code",
             "Version",
+            "Welcome to RustyFences",
+            "Group files automatically",
         ];
         let expected = Locale::select("pl-PL").0.unwrap();
         let expected =

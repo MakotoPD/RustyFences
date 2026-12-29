@@ -221,6 +221,8 @@ pub struct Appearance {
     #[serde(skip_serializing_if = "Theme::is_host")]
     pub theme: Theme,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
@@ -332,6 +334,7 @@ impl Default for Appearance {
             material: Material::default(),
             title_opacity: 55,
             theme: Theme::Host,
+            language: None,
             accent: None,
             font: None,
             text_percent: None,

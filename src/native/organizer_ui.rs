@@ -1,9 +1,11 @@
 use super::*;
 use interface::Field;
 use organize::{EntryKind, MAX_RESULTS, SuggestedGroup, default_result_limit};
+use windows::Win32::System::Ole::OleInitialize;
 
 pub(super) struct PendingSuggestions {
     point: POINT,
+    automatic: bool,
     results: mpsc::Receiver<Result<Vec<Entry>, String>>,
 }
 
@@ -136,14 +138,29 @@ fn absolute_folder(value: &str) -> Result<PathBuf, String> {
 
 impl App {
     pub(super) fn plan_organization(&mut self, root: PathBuf) {
+        self.start_organization(root, false);
+    }
+
+    pub(super) fn start_organization(&mut self, root: PathBuf, automatic: bool) {
+        if self.desktop_suggestions.is_some() {
+            return;
+        }
         let (sender, results) = mpsc::channel();
         std::thread::spawn(move || {
-            let entries = organize::scan(&Source::Folder(root.clone()))
-                .map_err(|error| format!("Could not read {}. {error}", root.display()));
+            let source = Source::Folder(root.clone());
+            // SAFETY: This worker owns the STA and balances initialization with its local guard.
+            let ole = unsafe { OleInitialize(None) }.ok().map(|()| Ole);
+            let entries = if ole.is_some() {
+                organize::scan_with_shortcuts(&source, system::shortcut_target)
+            } else {
+                organize::scan(&source)
+            }
+            .map_err(|error| format!("Could not read {}. {error}", root.display()));
             let _ = sender.send(entries);
         });
         self.desktop_suggestions = Some(PendingSuggestions {
             point: cursor(),
+            automatic,
             results,
         });
     }
@@ -159,12 +176,15 @@ impl App {
                 Err("The file organizer stopped while scanning.".into())
             }
         };
-        let point = self
-            .desktop_suggestions
-            .take()
-            .expect("pending organizer")
-            .point;
+        let pending = self.desktop_suggestions.take().expect("pending organizer");
         let suggestions = self.group_suggestions(entries?);
+        if pending.automatic {
+            return if suggestions.is_empty() {
+                Ok(())
+            } else {
+                self.apply_suggestions(suggestions, pending.point)
+            };
+        }
         if suggestions.is_empty() {
             return Err("There are no ungrouped files in this folder.".into());
         }
@@ -179,12 +199,17 @@ impl App {
         )];
         rows.extend(suggestions.iter().enumerate().map(|(index, group)| {
             Row::item(
-                format!("Create {} · {} items", group.title, group.items.len()),
+                format!(
+                    "{} {} · {}",
+                    self.look.locale().text("Create"),
+                    self.look.locale().text(group.title),
+                    group.items.len()
+                ),
                 Mark::Add,
                 Some(index),
             )
         }));
-        let Some(selection) = self.menu(self.control, point, rows) else {
+        let Some(selection) = self.menu(self.control, pending.point, rows) else {
             return Ok(());
         };
         let chosen = suggestions
@@ -196,7 +221,7 @@ impl App {
                     .then_some(group)
             })
             .collect();
-        self.apply_suggestions(chosen, point)
+        self.apply_suggestions(chosen, pending.point)
     }
 
     pub(super) fn group_suggestions(&self, entries: Vec<Entry>) -> Vec<SuggestedGroup> {
@@ -213,11 +238,11 @@ impl App {
             .chain(self.assignments.values().flatten())
             .map(|path| key(path))
             .collect();
-        organize::suggested_groups(
-            entries
-                .into_iter()
-                .filter(|entry| entry.path.is_absolute() && known.insert(key(&entry.path))),
-        )
+        organize::suggested_groups(entries.into_iter().filter(|entry| {
+            entry.path.is_absolute()
+                && (!entry.hidden || self.interaction.show_hidden_files)
+                && known.insert(key(&entry.path))
+        }))
     }
 
     pub(super) fn apply_suggestions(
@@ -249,7 +274,7 @@ impl App {
             let id = self.next_fence_id();
             self.append_zone(
                 id.clone(),
-                group.title.into(),
+                self.look.locale().text(group.title).into(),
                 bounds,
                 None,
                 ZoneContent::Group { items: group.items },

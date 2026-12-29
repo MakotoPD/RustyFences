@@ -2,11 +2,13 @@ mod find;
 mod menu;
 mod settings;
 mod surface;
+mod welcome;
 
 pub(super) use find::Field;
 #[cfg(test)]
 pub(crate) use menu::test_cascade;
 pub(super) use settings::{FenceOptions, SettingsEvent, SettingsResult, SettingsTool};
+pub(super) use welcome::Start;
 
 use super::system::Look;
 use gpui::{App, QuitMode};
@@ -43,6 +45,10 @@ enum Request {
         current: Option<String>,
         reply: mpsc::Sender<SettingsEvent>,
     },
+    Welcome {
+        host: Look,
+        reply: mpsc::Sender<SettingsEvent>,
+    },
 }
 
 fn serve(app: &mut App, request: Request) {
@@ -64,7 +70,16 @@ fn serve(app: &mut App, request: Request) {
             current,
             reply,
         } => settings::show(app, appearance, host, available, fences, current, reply),
+        Request::Welcome { host, reply } => welcome::show(app, host, reply),
     }
+}
+
+pub fn welcome(host: Look, reply: mpsc::Sender<SettingsEvent>) -> bool {
+    sender().is_some_and(|sender| {
+        sender
+            .send_blocking(Request::Welcome { host, reply })
+            .is_ok()
+    })
 }
 
 pub fn text(

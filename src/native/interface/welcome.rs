@@ -1,0 +1,501 @@
+use super::{
+    super::{locale::Locale, system::Look},
+    settings::{SettingsEvent, button},
+    surface::{self, DesktopShade, Palette},
+};
+use gpui::*;
+use rf_ui::{
+    FluentBuilder, Icon, IconName as I, h_flex,
+    tokens::{icon, radius, typography},
+    v_flex,
+};
+use rustyfences::{
+    layout::{Appearance, Material, Theme},
+    organize::DESKTOP_GROUPS,
+};
+use std::{
+    sync::{Arc, mpsc::Sender},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    Keep,
+    EmptyFence,
+    Organize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Selection {
+    pub theme: Theme,
+    pub material: Material,
+    pub(crate) start: Start,
+}
+
+const THEMES: [(Theme, &str); 4] = [
+    (Theme::Host, "Follow RustyFiles"),
+    (Theme::Light, "Light"),
+    (Theme::Dark, "Dark"),
+    (Theme::Black, "Black"),
+];
+
+const MATERIALS: [(Material, &str); 4] = [
+    (Material::Host, "Follow RustyFiles"),
+    (Material::LiquidGlass, "Liquid Glass"),
+    (Material::Blur, "Acrylic"),
+    (Material::Solid, "Solid"),
+];
+
+const STARTS: [(Start, &str); 3] = [
+    (Start::Keep, "Keep desktop as it is"),
+    (Start::EmptyFence, "Start with an empty fence"),
+    (Start::Organize, "Group files automatically"),
+];
+
+const SAMPLE_ICONS: [I; 6] = [
+    I::Play,
+    I::AppWindow,
+    I::FileText,
+    I::Image,
+    I::Folder,
+    I::Archive,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Welcome,
+    Theme,
+    Material,
+    Desktop,
+}
+
+impl Step {
+    const ALL: [Self; 4] = [Self::Welcome, Self::Theme, Self::Material, Self::Desktop];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Welcome => "Welcome to RustyFences",
+            Self::Theme => "Theme",
+            Self::Material => "Window material",
+            Self::Desktop => "Organize your desktop",
+        }
+    }
+}
+
+struct Welcome {
+    host: Look,
+    selection: Selection,
+    step: Step,
+    logo: Option<Arc<RenderImage>>,
+    wallpaper: Option<Arc<RenderImage>>,
+    shade: Option<DesktopShade>,
+    preview_revision: usize,
+    focus: FocusHandle,
+    reply: Option<Sender<SettingsEvent>>,
+}
+
+pub fn show(app: &mut App, host: Look, reply: Sender<SettingsEvent>) {
+    let Some(display) = app.primary_display() else {
+        let _ = reply.send(SettingsEvent::Welcome(None));
+        return;
+    };
+    let screen = display.visible_bounds().size;
+    let bounds = Bounds::centered(
+        Some(display.id()),
+        size(screen.width.min(px(680.)), screen.height.min(px(424.))),
+        app,
+    );
+    let failed = reply.clone();
+    let opened = app.open_window_sync(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id: Some(display.id()),
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            titlebar: None,
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title(host.locale().text("Welcome to RustyFences"));
+            surface::style(surface::hwnd(window), host.dark(), false);
+            let shade = DesktopShade::behind(window);
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                Welcome {
+                    host,
+                    selection: Selection {
+                        theme: Theme::Host,
+                        material: Material::Host,
+                        start: Start::Keep,
+                    },
+                    step: Step::Welcome,
+                    logo: surface::app_icon(),
+                    wallpaper: surface::welcome_wallpaper(),
+                    shade,
+                    preview_revision: 0,
+                    focus,
+                    reply: Some(reply),
+                }
+            })
+        },
+    );
+    if opened.is_err() {
+        let _ = failed.send(SettingsEvent::Welcome(None));
+    }
+}
+
+impl Drop for Welcome {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(SettingsEvent::Welcome(None));
+        }
+    }
+}
+
+impl Welcome {
+    fn set_step(&mut self, step: Step, cx: &mut Context<Self>) {
+        self.step = step;
+        self.refresh_preview(cx);
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn finish(&mut self, window: &mut Window) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(SettingsEvent::Welcome(Some(self.selection)));
+        }
+        self.close(window);
+    }
+
+    fn close(&mut self, window: &mut Window) {
+        self.shade.take();
+        window.remove_window();
+    }
+
+    fn preview(&self, look: &Look, p: Palette, locale: Locale) -> AnyElement {
+        let fill = match look.material(self.selection.material) {
+            Material::LiquidGlass => p.window.opacity(0.58),
+            Material::Blur => p.window.opacity(0.78),
+            Material::Glass | Material::MicaAlt => p.window.opacity(0.91),
+            _ => Hsla { a: 1., ..p.window },
+        };
+        let tile = |glyph, name, fill: Option<Hsla>| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h(px(60.))
+                .justify_center()
+                .items_center()
+                .gap_1()
+                .rounded(radius::SMALL)
+                .text_color(if fill.is_some() { p.text } else { white() })
+                .when_some(fill, |tile, color| {
+                    tile.bg(color).border_1().border_color(p.border)
+                })
+                .child(Icon::new(glyph).size(icon::MD))
+                .child(
+                    typography::BODY
+                        .apply(div())
+                        .max_w_full()
+                        .px_1()
+                        .truncate()
+                        .child(locale.text(name)),
+                )
+        };
+        let display = match (self.step, self.selection.start) {
+            (Step::Desktop, Start::Keep | Start::Organize) => {
+                let fill = (self.selection.start == Start::Organize).then_some(fill);
+                let items = |range: std::ops::Range<usize>| {
+                    h_flex().gap_2().children(
+                        range.map(|index| tile(SAMPLE_ICONS[index], DESKTOP_GROUPS[index], fill)),
+                    )
+                };
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(items(0..3))
+                    .child(items(3..6))
+            }
+            (step, start) => {
+                let empty = step == Step::Desktop && start == Start::EmptyFence;
+                v_flex()
+                    .w(px(332.))
+                    .max_w_full()
+                    .rounded(radius::MEDIUM)
+                    .border_1()
+                    .border_color(rgba(0xffffff45))
+                    .bg(fill)
+                    .text_color(p.text)
+                    .child(
+                        typography::BODY
+                            .apply(h_flex())
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_t(radius::MEDIUM)
+                            .bg(p.hover)
+                            .child(Icon::new(I::LayoutGrid).size(icon::SM))
+                            .child(locale.text(if empty {
+                                "Empty fence"
+                            } else {
+                                "Files and documents"
+                            })),
+                    )
+                    .child(h_flex().min_h(px(68.)).px_2().gap_2().when(!empty, |row| {
+                        row.children((2..5).map(|index| {
+                            tile(SAMPLE_ICONS[index], DESKTOP_GROUPS[index], None)
+                                .text_color(p.text)
+                        }))
+                    }))
+            }
+        };
+        let preview = v_flex()
+            .relative()
+            .h(px(164.))
+            .justify_center()
+            .items_center()
+            .px_4()
+            .rounded(radius::MEDIUM)
+            .overflow_hidden()
+            .bg(rgb(0x244163))
+            .when_some(self.wallpaper.as_ref(), |preview, wallpaper| {
+                preview
+                    .child(
+                        img(wallpaper.clone())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .bg(rgba(0x00000022)),
+                    )
+            });
+        if look.animations() {
+            preview
+                .child(
+                    display.with_animation(
+                        ("welcome-preview", self.preview_revision),
+                        Animation::new(Duration::from_millis(240))
+                            .with_easing(|t| 1. - (1. - t).powi(3)),
+                        |preview, t| {
+                            preview
+                                .opacity(0.58 + 0.42 * t)
+                                .relative()
+                                .top(px(8. * (1. - t)))
+                        },
+                    ),
+                )
+                .into_any_element()
+        } else {
+            preview.child(display.relative()).into_any_element()
+        }
+    }
+
+    fn options<T: Copy + PartialEq + 'static>(
+        &self,
+        values: &[(T, &'static str)],
+        selected: T,
+        choose: impl Fn(&mut Selection, T) + Copy + 'static,
+        p: Palette,
+        locale: Locale,
+        cx: &Context<Self>,
+    ) -> Div {
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(values.iter().enumerate().map(|(index, &(value, label))| {
+                button(
+                    ("welcome-option", index),
+                    locale.text(label),
+                    p,
+                    value == selected,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    choose(&mut view.selection, value);
+                    view.refresh_preview(cx);
+                }))
+            }))
+    }
+}
+
+impl Render for Welcome {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = self.host.resolved(&Appearance {
+            theme: self.selection.theme,
+            material: self.selection.material,
+            ..Appearance::default()
+        });
+        let p = Palette::from(&look);
+        let locale = look.locale();
+        let tr = |label: &'static str| locale.text(label);
+        let selection = self.selection;
+        let current = self.step as usize;
+        let heading = |step: Step| {
+            typography::TITLE
+                .apply(div())
+                .text_size(px(23.))
+                .child(tr(step.title()))
+        };
+        let section = if self.step == Step::Welcome {
+            v_flex()
+                .h(px(284.))
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(76.))
+                        .mb_2()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(if let Some(logo) = &self.logo {
+                            img(logo.clone()).size_full().into_any_element()
+                        } else {
+                            Icon::new(I::LayoutGrid).size(px(38.)).into_any_element()
+                        }),
+                )
+                .child(heading(self.step))
+                .child(
+                    typography::BODY
+                        .apply(div())
+                        .max_w(px(400.))
+                        .text_center()
+                        .text_color(p.muted)
+                        .child(tr(
+                            "Set up your fences and choose how to organize your desktop.",
+                        )),
+                )
+        } else {
+            let options = match self.step {
+                Step::Theme => self.options(
+                    &THEMES,
+                    selection.theme,
+                    |s, value| s.theme = value,
+                    p,
+                    locale,
+                    cx,
+                ),
+                Step::Material => self.options(
+                    &MATERIALS,
+                    selection.material,
+                    |s, value| s.material = value,
+                    p,
+                    locale,
+                    cx,
+                ),
+                Step::Desktop => self.options(
+                    &STARTS,
+                    selection.start,
+                    |s, value| s.start = value,
+                    p,
+                    locale,
+                    cx,
+                ),
+                Step::Welcome => unreachable!(),
+            };
+            let hint = match self.step {
+                Step::Theme => "Choose the colors used by your fences.",
+                Step::Material => "Choose how much of the wallpaper shows through.",
+                Step::Desktop => "Groups keep files in their original locations.",
+                Step::Welcome => unreachable!(),
+            };
+            v_flex()
+                .min_h(px(284.))
+                .gap_3()
+                .child(heading(self.step))
+                .child(
+                    typography::BODY
+                        .apply(div())
+                        .text_color(p.muted)
+                        .child(tr(hint)),
+                )
+                .child(self.preview(&look, p, locale))
+                .child(options)
+        };
+        let next = if let Some(&next_step) = Step::ALL.get(current + 1) {
+            button("welcome-next", tr("Continue"), p, true)
+                .tab_index(0)
+                .on_click(cx.listener(move |view, _, _, cx| view.set_step(next_step, cx)))
+        } else {
+            button("welcome-finish", tr("Finish setup"), p, true)
+                .tab_index(0)
+                .on_click(cx.listener(|view, _, window, _| view.finish(window)))
+        };
+        v_flex()
+            .id("welcome")
+            .track_focus(&self.focus)
+            .size_full()
+            .on_key_down(cx.listener(|view, key: &KeyDownEvent, window, cx| {
+                if key.keystroke.key == "escape" {
+                    view.close(window);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                v_flex()
+                    .id("welcome-dialog")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .py_5()
+                    .gap_4()
+                    .bg(Hsla { a: 1., ..p.window })
+                    .font(font(look.font))
+                    .text_color(p.text)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .children(Step::ALL.into_iter().enumerate().map(|(index, _)| {
+                                div().flex_1().h(px(3.)).rounded_full().bg(
+                                    match index.cmp(&current) {
+                                        std::cmp::Ordering::Less => p.accent.opacity(0.5),
+                                        std::cmp::Ordering::Equal => p.accent,
+                                        std::cmp::Ordering::Greater => p.divider,
+                                    },
+                                )
+                            })),
+                    )
+                    .child(section)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(p.divider)
+                            .pt_3()
+                            .child(
+                                button("welcome-skip", tr("Skip setup"), p, false)
+                                    .tab_index(0)
+                                    .on_click(cx.listener(|view, _, window, _| view.close(window))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .children(current.checked_sub(1).map(|index| {
+                                        button("welcome-back", tr("Back"), p, false)
+                                            .tab_index(0)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_step(Step::ALL[index], cx);
+                                            }))
+                                    }))
+                                    .child(next),
+                            ),
+                    ),
+            )
+    }
+}

@@ -1,5 +1,8 @@
 use super::{
-    super::system::{self, Look},
+    super::{
+        locale::Locale,
+        system::{self, Look},
+    },
     surface,
 };
 use gpui::*;
@@ -44,6 +47,7 @@ const MOTION: [(Option<bool>, &str); 3] = [
 const NAMES: [(bool, &str); 2] = [(false, "Show"), (true, "Hide")];
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
+    Language,
     Theme,
     Material,
     Menus,
@@ -146,6 +150,7 @@ impl Page {
     fn entries(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Appearance => &[
+                ("Language", "translation locale language interface"),
                 ("Theme", "light dark black follow RustyFiles"),
                 ("Window material", "glass acrylic mica solid backdrop"),
                 ("Accent color", "colour tint"),
@@ -368,6 +373,7 @@ pub struct SettingsResult {
 pub enum SettingsEvent {
     Apply(Box<SettingsResult>),
     Tool(SettingsTool),
+    Welcome(Option<super::welcome::Selection>),
 }
 
 #[derive(Clone, Copy)]
@@ -401,7 +407,7 @@ impl SettingsResult {
 }
 
 fn merge_appearance(base: &Appearance, draft: &Appearance, live: &mut Appearance) {
-    changed!(base, draft, live; material, title_opacity, theme, accent, font, text_percent, glass,
+    changed!(base, draft, live; material, title_opacity, theme, language, accent, font, text_percent, glass,
         compact_menus, compact_items, animations, hide_file_names, desktop_double_click);
     changed!(base.snapping, draft.snapping, live.snapping; monitor_edges, other_fences,
         center_lines, resize_cells, allow_overlap, guide_lines, distance, gap);
@@ -696,7 +702,7 @@ impl SettingsView {
         let query = self.search.read(cx).value();
         let has_fences = !self.fences.is_empty();
         let has_portal = self.fences.iter().any(|fence| fence.portal);
-        let locale = self.host.locale();
+        let locale = self.locale();
         Page::ALL
             .into_iter()
             .filter(move |page| *page != Page::Fences || has_fences)
@@ -785,7 +791,7 @@ impl SettingsView {
         } else {
             self.draft.accent
         };
-        let locale = self.host.locale();
+        let locale = self.locale();
         h_flex()
             .gap_1()
             .children(system::COLOR_PRESETS.into_iter().enumerate().map(
@@ -839,6 +845,7 @@ impl SettingsView {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = Appearance {
             title_opacity: self.draft.title_opacity,
+            language: self.draft.language.take(),
             hide_file_names: self.draft.hide_file_names,
             desktop_double_click: self.draft.desktop_double_click,
             snapping: self.draft.snapping,
@@ -849,6 +856,13 @@ impl SettingsView {
         self.update_look(window, cx);
     }
 
+    fn locale(&self) -> Locale {
+        self.draft
+            .language
+            .as_deref()
+            .map_or_else(|| self.host.locale(), Locale::select)
+    }
+
     fn values(&self, which: Choice) -> Vec<(String, bool)> {
         fn names<T: PartialEq>(choices: &[(T, &str)], current: T) -> Vec<(String, bool)> {
             choices
@@ -857,6 +871,18 @@ impl SettingsView {
                 .collect()
         }
         match which {
+            Choice::Language => {
+                let selected = self
+                    .draft
+                    .language
+                    .as_deref()
+                    .map(|tag| Locale::select(tag).code());
+                std::iter::once(("Follow RustyFiles".into(), selected.is_none()))
+                    .chain(
+                        Locale::choices().map(|(tag, name)| (name.into(), selected == Some(tag))),
+                    )
+                    .collect()
+            }
             Choice::Theme => names(&THEMES, self.draft.theme),
             Choice::Material => names(&MATERIALS, self.draft.material),
             Choice::Menus => names(&DENSITY, self.draft.compact_menus),
@@ -969,6 +995,17 @@ impl SettingsView {
 
     fn choose(&mut self, which: Choice, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         match which {
+            Choice::Language => {
+                self.draft.language = index
+                    .checked_sub(1)
+                    .and_then(|index| Locale::choices().nth(index))
+                    .map(|(tag, _)| tag.to_owned());
+                let locale = self.locale();
+                window.set_window_title(locale.text("RustyFences Settings"));
+                self.search.update(cx, |input, cx| {
+                    input.set_placeholder(locale.text("Find a setting"), window, cx);
+                });
+            }
             Choice::Theme => self.draft.theme = THEMES[index].0,
             Choice::Material => self.draft.material = MATERIALS[index].0,
             Choice::Menus => self.draft.compact_menus = DENSITY[index].0,
@@ -1095,11 +1132,11 @@ impl SettingsView {
         p: surface::Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let locale = self.host.locale();
+        let locale = self.locale();
         let mut values = self.values(which);
         let translated = match which {
             Choice::Fence => 0,
-            Choice::FenceTargets => 1,
+            Choice::FenceTargets | Choice::Language => 1,
             _ => values.len(),
         };
         for (label, _) in values.iter_mut().take(translated) {
@@ -1131,9 +1168,13 @@ impl SettingsView {
         }
         row.child(
             v_flex()
+                .id("choice-values")
                 .pb_2()
                 .px_3()
                 .gap_1()
+                .when(which == Choice::Language, |options| {
+                    options.max_h(px(240.)).overflow_y_scroll()
+                })
                 .children(
                     values
                         .into_iter()
@@ -1141,6 +1182,7 @@ impl SettingsView {
                         .map(|(index, (label, selected))| {
                             button(("choice-value", index), label, p, false)
                                 .w_full()
+                                .flex_shrink_0()
                                 .justify_between()
                                 .children(selected.then(|| {
                                     Icon::new(I::Check).size(icon::SM).text_color(p.accent)
@@ -1305,7 +1347,7 @@ impl SettingsView {
     }
 }
 
-fn button(
+pub(super) fn button(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     p: surface::Palette,
@@ -1932,6 +1974,7 @@ impl Render for SettingsView {
                 }
             }));
             vec![
+                self.setting_choice(Choice::Language, I::Languages, "Language", p, cx),
                 self.setting_choice(Choice::Theme, I::Palette, "Theme", p, cx),
                 self.setting_choice(Choice::Material, I::Layers, "Window material", p, cx),
                 card(
@@ -2118,6 +2161,7 @@ mod tests {
         let base = Appearance::default();
         let mut draft = base.clone();
         draft.accent = Some(system::COLOR_PRESETS[0].0);
+        draft.language = Some("de-DE".into());
         let mut current = base.clone();
         current.snapping.gap = 8;
         let applied = SettingsResult {
@@ -2127,6 +2171,7 @@ mod tests {
         }
         .merge_appearance(current);
         assert_eq!(applied.accent, Some(system::COLOR_PRESETS[0].0));
+        assert_eq!(applied.language.as_deref(), Some("de-DE"));
         assert_eq!(applied.snapping.gap, 8);
     }
 }

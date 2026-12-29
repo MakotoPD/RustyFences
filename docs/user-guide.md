@@ -1,5 +1,11 @@
 # RustyFences user guide
 
+## First launch
+
+The welcome screen dims the primary display on the first normal launch of a new profile. Choose a theme, a window material, and how to start on the desktop on separate screens. Each choice has a live sample preview. **Finish setup** saves your choices. **Skip setup** opens the add-on with its defaults.
+
+Automatic organization creates groups for games, programs, documents, photos, projects, and other items. It uses file extensions and recognizable shortcut destinations to classify files. Files stay in place. Desktop visibility follows the options in **Settings → Desktop**. Use **Organize desktop files** from the tray to review suggested groups later.
+
 ## Working with fences
 
 Open the RustyFences menu from its icon in the Windows system tray.
@@ -50,7 +56,7 @@ Open **Settings…** from the tray or a fence and choose **Apply** to save chang
 - Choose Liquid Glass, Acrylic, Mica, Mica Alt, or Solid. The **Liquid Glass** page adjusts frost, tint, refraction, saturation, and surface strength or follows the RustyFiles values. Liquid Glass uses HyperGlass with an Acrylic fallback for fences. The title appears while the backdrop is prepared.
 - Press Ctrl+F in Settings to find a control. **Interaction** sets the file-opening gesture, marquee selection, scrollbar visibility, file tooltips, hover previews and their delays, hover tab switching, roll animation speed, and double-click behavior. **Push fences below a preview** temporarily clears room below a fence as its hover preview opens.
 - RustyFences omits hidden files by default. Turn on **Show hidden files** on the **Desktop** settings page to include them with dimmed icons and labels. The setting affects group fences, folder portals and smart searches.
-- Settings and menus support the 49 RustyFiles language choices. RustyFences reads the host language from `look.json` or the launcher's `--lang` argument. A standalone copy follows the Windows display language by default. Strings that lack a translation appear in English.
+- Choose **Settings → Appearance → Language** to set a language for RustyFences, then select **Apply**. The default **Follow RustyFiles** uses the language from `look.json` or the launcher's `--lang` argument. A standalone copy follows the Windows display language by default. All 49 RustyFiles language choices are available. Strings that lack a translation appear in English.
 - Open **Fence options…** to adjust a fence or tab. The **Fences** settings page controls view, sorting, icon size and spacing, maximum grid columns, file names and alignment, title alignment, font and text size, color, and title icon. Each Details column can be resized or hidden. **Fit height automatically** adjusts the open height to the contents. **Hide when empty** hides a fence when all its tabs are empty. Use **Edit multiple fences** to apply a setting to selected fences or all fences.
 - Choose a color swatch or open the custom color picker for the add-on accent or an individual fence. The **Fences** page also shows copy, Shift-move, and Recycle Bin controls for a selected folder portal.
 - Open **Layouts and backups** to manage sorting rules, snapshots, display profiles, or configuration import and export.

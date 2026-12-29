@@ -1214,9 +1214,6 @@ impl App {
 
     fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
-            Command::Open if self.layout.zones.is_empty() => {
-                self.new_fence(cursor(), None, None, true)
-            }
             Command::Open => Ok(()),
             Command::Create(point) => self.new_fence(point, None, None, false),
             Command::Draw => self.start_drawing(false),
@@ -2809,6 +2806,25 @@ impl App {
         while let Ok(event) = self.settings_rx.try_recv() {
             match event {
                 interface::SettingsEvent::Apply(settings) => self.apply_settings(*settings)?,
+                interface::SettingsEvent::Welcome(selection) => {
+                    if let Some(selection) = selection {
+                        let mut appearance = self.layout.appearance();
+                        appearance.theme = selection.theme;
+                        appearance.material = selection.material;
+                        self.apply_appearance(appearance)?;
+                        match selection.start {
+                            interface::Start::Keep => {}
+                            interface::Start::EmptyFence => {
+                                self.new_fence(cursor(), None, None, true)?;
+                            }
+                            interface::Start::Organize => {
+                                self.start_organization(system::desktop_folder()?, true);
+                            }
+                        }
+                    } else {
+                        self.save()?;
+                    }
+                }
                 interface::SettingsEvent::Tool(tool) => {
                     use interface::SettingsTool::*;
                     let action = match tool {

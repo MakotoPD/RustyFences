@@ -1,7 +1,7 @@
 use super::{
     App, Ole,
     desktop_files::DesktopFiles,
-    frame_clock,
+    frame_clock, interface,
     system::{self, Look},
     updates,
     window::{self, Command},
@@ -178,6 +178,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
         }
         return Err("The running instance is still starting.".into());
     };
+    let first_launch = matches!(command, Command::Open) && !path.exists();
     let layout = system::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     // SAFETY: This is before any windows are created. The UI thread balances OLE init via its guard.
     unsafe {
@@ -200,7 +201,9 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     window::tray(control, true);
     window::hotkeys(control, true);
     app.reconcile()?;
-    app.command(command)?;
+    if !first_launch || !interface::welcome(app.host_look.clone(), app.settings_tx.clone()) {
+        app.command(command)?;
+    }
     // SAFETY: The timer posts only to our live controller, with no registered callback.
     if unsafe { SetTimer(Some(control), 1, 24, None) } == 0 {
         return Err("The fence timer could not start.".into());
