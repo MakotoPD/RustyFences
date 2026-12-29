@@ -50,7 +50,7 @@ $entry = [ordered]@{
         "https://raw.githubusercontent.com/MakotoPD/RustyFences/v$version/assets/showcase/liquid-glass-light.png"
     )
     summary = 'Organize your Windows desktop with tabbed fences and live folder views.'
-    description = 'Group file references, browse folders, run local searches and arrange fences on the RustyFiles desktop. Layouts are stored on your computer. RustyFences does not send telemetry. Opening a network folder or running a user-selected script can access the network.'
-    usage = 'Open RustyFences from its tray icon to create a fence or change its settings. Drop files onto a group to add references. The desktop context menu command is also available on hosts with the RustyFences integration.'
+    description = 'Group file references, browse folders and search loaded items. RustyFences can hide grouped files on your personal desktop using the Windows Hidden attribute. Folder portals can change files when file operations are enabled. Settings and layouts stay on your computer. RustyFiles handles catalog updates. RustyFences sends no telemetry. Opening a network folder or running a user-selected script can access the network.'
+    usage = 'Use the tray icon to create a fence, open Settings or enable Windows startup. Drop files onto a group to add references. Desktop settings control whether grouping hides desktop files. Removing the add-on clears its startup shortcut and restores the file visibility it changed. Your saved layouts stay in your profile.'
 }
 @{ addons = @($entry) } | ConvertTo-Json -Depth 8
