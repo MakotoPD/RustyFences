@@ -321,12 +321,31 @@ pub fn desktop_folder() -> Result<PathBuf, String> {
         }
         return Err("The RustyFiles scratch desktop directory is unavailable.".into());
     }
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+pub fn desktop_roots() -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![desktop_folder()?];
+    let public = if std::env::var_os("RUSTYFILES_DESKTOP_DIR").is_some() {
+        std::env::var_os("RUSTYFENCES_PUBLIC_DESKTOP_DIR").map(PathBuf::from)
+    } else {
+        known_folder(&windows::Win32::UI::Shell::FOLDERID_PublicDesktop).ok()
+    };
+    if let Some(public) = public.filter(|path| path.is_absolute() && path.is_dir())
+        && super::paths::comparison(&public) != super::paths::comparison(&roots[0])
+    {
+        roots.push(public);
+    }
+    Ok(roots)
+}
+
+pub(super) fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     // SAFETY: The UI thread initialized COM. SHGetKnownFolderPath allocates the returned
     // terminated string, which is copied into an owned path before freeing it.
     unsafe {
-        let value = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
-            .map_err(|error| error.to_string())?;
+        let value =
+            SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|error| error.to_string())?;
         let result = PathBuf::from(OsString::from_wide(value.as_wide()));
         CoTaskMemFree(Some(value.0.cast()));
         Ok(result)
@@ -413,6 +432,14 @@ pub fn file_properties(hwnd: HWND, path: &Path) -> Result<(), String> {
 }
 
 pub fn shortcut_target(path: &Path) -> Option<String> {
+    read_shortcut(path, false)
+}
+
+pub fn desktop_shortcut_target(path: &Path) -> Option<String> {
+    read_shortcut(path, true)
+}
+
+fn read_shortcut(path: &Path, with_arguments: bool) -> Option<String> {
     let extension = path.extension()?.to_str()?;
     if extension.eq_ignore_ascii_case("url") {
         let mut bytes = Vec::new();
@@ -437,22 +464,36 @@ pub fn shortcut_target(path: &Path) -> Option<String> {
     }
     let path = wide(path);
     let mut buffer = vec![0u16; 32_768];
-    // SAFETY: The scanner initialized COM. GetPath reads the target stored in the shortcut
-    // into the provided buffer without following or launching it.
+    let decode = |buffer: &[u16]| {
+        let end = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..end])
+    };
+    // SAFETY: The scanner initialized COM. The buffers are writable and the shell link
+    // reads only the stored path and arguments, without resolving or launching its target.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>()
             .ok()?
             .Load(PCWSTR(path.as_ptr()), STGM_READ)
             .ok()?;
-        link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .ok()?;
+        let mut target = link
+            .GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()
+            .map_or_else(String::new, |()| decode(&buffer));
+        if with_arguments {
+            buffer.fill(0);
+            if link.GetArguments(&mut buffer).is_ok() && buffer[0] != 0 {
+                if !target.is_empty() {
+                    target.push(' ');
+                }
+                target.push_str(&decode(&buffer));
+            }
+        }
+        (!target.is_empty()).then_some(target)
     }
-    let len = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    (len != 0).then(|| String::from_utf16_lossy(&buffer[..len]))
 }
 
 fn url_target(text: &str) -> Option<String> {

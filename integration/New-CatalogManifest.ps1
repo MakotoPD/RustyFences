@@ -45,6 +45,10 @@ $entry = [ordered]@{
     files = $files
     uninstall = '--uninstall'
     icon = "$repository/releases/download/v$version/rustyfences.png"
+    screenshots = @(
+        "https://raw.githubusercontent.com/MakotoPD/RustyFences/v$version/assets/showcase/liquid-glass-dark.png",
+        "https://raw.githubusercontent.com/MakotoPD/RustyFences/v$version/assets/showcase/liquid-glass-light.png"
+    )
     summary = 'Organize your Windows desktop with tabbed fences and live folder views.'
     description = 'Group file references, browse folders, run local searches and arrange fences on the RustyFiles desktop. Layouts are stored on your computer. RustyFences does not send telemetry. Opening a network folder or running a user-selected script can access the network.'
     usage = 'Open RustyFences from its tray icon to create a fence or change its settings. Drop files onto a group to add references. The desktop context menu command is also available on hosts with the RustyFences integration.'

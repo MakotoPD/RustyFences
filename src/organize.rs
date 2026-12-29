@@ -380,22 +380,49 @@ pub fn references<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> 
 }
 
 pub struct SuggestedGroup {
-    pub title: &'static str,
+    pub category: DesktopGroup,
     pub items: Vec<PathBuf>,
 }
 
-pub const DESKTOP_GROUPS: [&str; 6] = [
-    "Games",
-    "Programs",
-    "Documents",
-    "Photos",
-    "Projects",
-    "Other",
-];
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopGroup {
+    Games,
+    Programs,
+    Documents,
+    Photos,
+    Projects,
+    Folders,
+    Other,
+}
+
+impl DesktopGroup {
+    pub const ALL: [Self; 7] = [
+        Self::Games,
+        Self::Programs,
+        Self::Documents,
+        Self::Photos,
+        Self::Projects,
+        Self::Folders,
+        Self::Other,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Games => "Games",
+            Self::Programs => "Programs",
+            Self::Documents => "Documents",
+            Self::Photos => "Photos",
+            Self::Projects => "Projects",
+            Self::Folders => "Folders",
+            Self::Other => "Other",
+        }
+    }
+}
 
 pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<SuggestedGroup> {
-    let mut groups = DESKTOP_GROUPS.map(|title| SuggestedGroup {
-        title,
+    let mut groups = DesktopGroup::ALL.map(|category| SuggestedGroup {
+        category,
         items: Vec::new(),
     });
     for entry in entries {
@@ -409,29 +436,8 @@ pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<Suggest
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let category = if entry.shortcut.as_deref().is_some_and(game_target) {
-            0
-        } else if entry.folder {
-            let name = name.to_string_lossy().to_lowercase();
-            match name.as_str() {
-                "games" | "gry" => 0,
-                "projects" | "projekty" => 4,
-                _ => 5,
-            }
-        } else {
-            match extension.as_str() {
-                "lnk" | "exe" | "msi" | "msix" | "appx" | "appref-ms" => 1,
-                "txt" | "md" | "doc" | "docx" | "odt" | "pdf" | "xls" | "xlsx" | "ods" | "ppt"
-                | "pptx" | "odp" | "csv" | "rtf" | "epub" => 2,
-                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" | "bmp" | "tiff"
-                | "avif" | "dng" | "raw" | "cr2" | "nef" => 3,
-                "sln" | "slnx" | "csproj" | "vcxproj" | "rs" | "py" | "ts" | "js" | "html"
-                | "css" | "ipynb" | "blend" | "psd" | "ai" | "aep" | "prproj" | "drp" | "flp"
-                | "uproject" | "godot" | "kicad_pro" | "dwg" | "fig" => 4,
-                _ => 5,
-            }
-        };
-        groups[category].items.push(entry.path);
+        let category = desktop_group(&entry, &extension);
+        groups[category as usize].items.push(entry.path);
     }
     groups
         .into_iter()
@@ -443,33 +449,116 @@ pub fn suggested_groups(entries: impl IntoIterator<Item = Entry>) -> Vec<Suggest
         .collect()
 }
 
+fn desktop_group(entry: &Entry, extension: &str) -> DesktopGroup {
+    use DesktopGroup::*;
+    let name = entry
+        .path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let target = entry.shortcut.as_deref().unwrap_or_default();
+    let runnable = matches!(extension, "lnk" | "url" | "exe" | "appref-ms");
+    if game_target(target) || ((runnable || entry.folder) && game_name(&name)) {
+        return Games;
+    }
+    if entry.folder {
+        return match name.as_str() {
+            "games" | "gry" => Games,
+            "projects" | "projekty" => Projects,
+            _ => Folders,
+        };
+    }
+    // A folder shortcut can also live on the desktop. Its saved target is
+    // classified as a name and never resolved by launching it.
+    if extension == "lnk"
+        && let target = Path::new(target)
+        && target.is_absolute()
+        && target.extension().is_none()
+    {
+        return Folders;
+    }
+    if extension.is_empty()
+        && matches!(
+            name.as_str(),
+            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_ed25519_sk" | "id_ecdsa_sk"
+        )
+    {
+        return Documents;
+    }
+    match extension {
+        "lnk" | "exe" | "msi" | "msix" | "appx" | "appref-ms" => Programs,
+        "txt" | "md" | "doc" | "docx" | "docm" | "odt" | "pdf" | "xls" | "xlsx" | "ods" | "ppt"
+        | "pptx" | "odp" | "csv" | "rtf" | "epub" | "ppk" | "pub" | "pem" | "key" | "pfx"
+        | "p12" | "crt" | "cer" | "csr" | "der" | "kdbx" | "psd" | "psb" | "afdesign"
+        | "afphoto" | "afpub" | "ai" | "indd" | "idml" | "xcf" | "kra" | "ora" | "sketch"
+        | "xd" | "aseprite" => Documents,
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" | "bmp" | "tiff" | "tif"
+        | "avif" | "dng" | "raw" | "cr2" | "cr3" | "nef" | "arw" => Photos,
+        "sln" | "slnx" | "csproj" | "vcxproj" | "rs" | "py" | "ts" | "js" | "html" | "css"
+        | "ipynb" | "blend" | "aep" | "prproj" | "drp" | "flp" | "uproject" | "godot"
+        | "kicad_pro" | "dwg" | "fig" => Projects,
+        _ => Other,
+    }
+}
+
 fn game_target(target: &str) -> bool {
     let target = target.to_ascii_lowercase();
     if [
-        "steam://rungameid/",
+        "steam://rungameid",
         "steam://run/",
-        "com.epicgames.launcher://apps/",
+        "com.epicgames.launcher://apps",
         "goggalaxy://launch",
         "uplay://launch/",
         "origin://launchgame/",
+        "minecraft://",
+        "battlenet://",
     ]
     .iter()
-    .any(|prefix| target.starts_with(prefix))
-    {
+    .any(|prefix| {
+        target
+            .split(|c: char| c.is_whitespace() || c == '"')
+            .any(|part| part.starts_with(prefix))
+    }) {
         return true;
     }
     let path = target.replace('\\', "/");
-    if path.ends_with("/epicgameslauncher.exe") {
+    if path.contains("/steam.exe") && path.split_whitespace().any(|arg| arg == "-applaunch") {
+        return true;
+    }
+    if path.contains("/epicgameslauncher.exe") {
         return false;
+    }
+    if game_name(path.rsplit('/').next().unwrap_or_default()) {
+        return true;
     }
     [
         "/steamapps/common/",
         "/epic games/",
         "/gog games/",
         "/xboxgames/",
+        "/.minecraft/",
     ]
     .iter()
     .any(|folder| path.contains(folder))
+}
+
+fn game_name(name: &str) -> bool {
+    let name: String = name.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    [
+        "witcher3",
+        "wiedzmin3",
+        "wiedźmin3",
+        "wardogs",
+        "spectralauncher",
+        "minecraft",
+        "prismlauncher",
+        "multimc",
+        "curseforge",
+        "roblox",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
 }
 
 #[cfg(test)]
@@ -488,6 +577,12 @@ mod tests {
             ("Invoice.PDF", None),
             ("Photo.jpg", None),
             ("Model.blend", None),
+            ("The Witcher 3.lnk", None),
+            ("Spectra Launcher.exe", None),
+            ("Key.ppk", None),
+            ("id_ed25519", None),
+            ("Poster.psb", None),
+            ("Layout.afdesign", None),
             ("Website.url", Some("https://example.com")),
             ("desktop.ini", None),
         ];
@@ -500,11 +595,22 @@ mod tests {
             hidden: false,
         }));
         assert_eq!(
-            groups.iter().map(|group| group.title).collect::<Vec<_>>(),
-            DESKTOP_GROUPS
+            groups
+                .iter()
+                .map(|group| group.category)
+                .collect::<Vec<_>>(),
+            [
+                DesktopGroup::Games,
+                DesktopGroup::Programs,
+                DesktopGroup::Documents,
+                DesktopGroup::Photos,
+                DesktopGroup::Projects,
+                DesktopGroup::Other
+            ]
         );
-        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[0].items.len(), 4);
         assert_eq!(groups[1].items, [PathBuf::from("Editor.lnk")]);
+        assert_eq!(groups[2].items.len(), 5);
         assert_eq!(groups[4].items, [PathBuf::from("Model.blend")]);
         assert_eq!(groups[5].items, [PathBuf::from("Website.url")]);
     }

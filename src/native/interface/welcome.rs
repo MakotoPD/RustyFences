@@ -12,7 +12,7 @@ use rf_ui::{
 };
 use rustyfences::{
     layout::{Appearance, Material, Theme},
-    organize::DESKTOP_GROUPS,
+    organize::DesktopGroup,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -57,12 +57,13 @@ const STARTS: [(Start, &str); 3] = [
     (Start::Organize, "Group files automatically"),
 ];
 
-const SAMPLE_ICONS: [I; 6] = [
+const SAMPLE_ICONS: [I; 7] = [
     I::Play,
     I::AppWindow,
     I::FileText,
     I::Image,
     I::Folder,
+    I::FolderOpen,
     I::Archive,
 ];
 
@@ -268,15 +269,15 @@ impl Welcome {
             (Step::Desktop, Start::Keep | Start::Organize) => {
                 let fill = (self.selection.start == Start::Organize).then_some(tint);
                 let items = |range: std::ops::Range<usize>| {
-                    h_flex().gap_2().children(
-                        range.map(|index| tile(SAMPLE_ICONS[index], DESKTOP_GROUPS[index], fill)),
-                    )
+                    h_flex().gap_2().children(range.map(|index| {
+                        tile(SAMPLE_ICONS[index], DesktopGroup::ALL[index].title(), fill)
+                    }))
                 };
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(items(0..3))
-                    .child(items(3..6))
+                    .child(items(0..4))
+                    .child(items(4..7))
             }
             (step, start) => {
                 let empty = step == Step::Desktop && start == Start::EmptyFence;
@@ -359,7 +360,7 @@ impl Welcome {
                     )
                     .child(h_flex().min_h(px(68.)).px_2().gap_2().when(!empty, |row| {
                         row.children((2..5).map(|index| {
-                            tile(SAMPLE_ICONS[index], DESKTOP_GROUPS[index], None)
+                            tile(SAMPLE_ICONS[index], DesktopGroup::ALL[index].title(), None)
                                 .text_color(p.text)
                         }))
                     }))

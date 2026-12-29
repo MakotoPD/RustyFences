@@ -4,9 +4,15 @@
 
 The welcome screen dims the primary display on the first normal launch of a new profile. Choose a theme, a window material, and how to start on the desktop on separate screens. Each choice has a live sample preview. **Finish setup** saves your choices. **Skip setup** opens the add-on with its defaults.
 
-Open **Settings → About → Run introduction** to revisit the walkthrough with your current appearance. The walkthrough uses sample files. Choose **Group files automatically → Organize desktop files** to review suggestions for your own files. Confirm a group or choose **Create all fences** to apply the suggestions.
+Open **Settings → About → Run introduction** to revisit the walkthrough with your current appearance. The walkthrough uses sample files. Choose **Group files automatically → Organize desktop files** to group your own files immediately. **Undo** from the tray restores their previous fence assignments.
 
-Automatic organization creates groups for games, programs, documents, photos, projects, and other items. It uses file extensions and recognizable shortcut destinations to classify files. Files stay in place. Desktop visibility follows the options in **Settings → Desktop**. You can also review suggestions from **Tray icon → Organize files… → Organize desktop files**.
+Automatic organization scans the personal and public desktop folders across all displays. It creates groups for games, programs, documents, photos, projects, folders, and other items. Shortcut destinations and launch arguments help identify games. Photoshop and Affinity documents and recognized SSH key files go into **Documents**. Files stay in place. Desktop visibility follows the options in **Settings → Desktop**.
+
+Use **Tray icon → Organize files… → Organize desktop files** to run the same operation later. It updates recognized automatic groups and preserves separate manual groups. Legacy automatic groups can be recognized by their default titles and unchanged group styling when all their references are desktop files.
+
+## Start with Windows
+
+Turn on **Start with Windows** in the RustyFences tray menu. RustyFences starts in the background when you sign in, alongside RustyFiles when its own startup option is enabled. The same menu item removes the RustyFences shortcut. The RustyFiles add-on catalog keeps using the currently installed version after an update, and the add-on removal command clears the startup shortcut.
 
 ## Working with fences
 

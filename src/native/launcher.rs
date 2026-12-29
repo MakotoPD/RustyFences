@@ -1,7 +1,7 @@
 use super::{
     App, Ole,
     desktop_files::DesktopFiles,
-    frame_clock, interface,
+    frame_clock, interface, startup,
     system::{self, Look},
     updates,
     window::{self, Command},
@@ -99,6 +99,9 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
 }
 
 pub fn run(args_os: &[OsString]) -> Result<(), String> {
+    if startup::is_dispatch(args_os) {
+        return startup::dispatch();
+    }
     let (command, mut look) = args(args_os)?;
     let path = if matches!(command, Command::PrepareUninstall) {
         let directory = system::config_directory()?;
@@ -122,7 +125,9 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
     if matches!(command, Command::PrepareUninstall) {
         prepare_uninstall(PCWSTR(class.as_ptr()))?;
-        return DesktopFiles::for_profile(&path).restore();
+        let startup = startup::unregister(&path);
+        let visibility = DesktopFiles::for_profile(&path).restore();
+        return startup.and(visibility);
     }
     if matches!(
         command,
@@ -178,7 +183,9 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
         }
         return Err("The running instance is still starting.".into());
     };
-    let first_launch = matches!(command, Command::Open) && !path.exists();
+    let first_launch = matches!(command, Command::Open)
+        && !path.exists()
+        && !args_os.iter().any(|arg| arg == "--background");
     let layout = system::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     // SAFETY: This is before any windows are created. The UI thread balances OLE init via its guard.
     unsafe {

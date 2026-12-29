@@ -1,12 +1,12 @@
 use super::*;
 use interface::Field;
-use organize::{EntryKind, MAX_RESULTS, SuggestedGroup, default_result_limit};
+use organize::{DesktopGroup, EntryKind, MAX_RESULTS, SuggestedGroup, default_result_limit};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::core::PCWSTR;
 
 pub(super) struct PendingSuggestions {
     point: POINT,
-    automatic: bool,
+    desktop_roots: Option<Vec<PathBuf>>,
     results: mpsc::Receiver<Result<Vec<Entry>, String>>,
 }
 
@@ -139,29 +139,41 @@ fn absolute_folder(value: &str) -> Result<PathBuf, String> {
 
 impl App {
     pub(super) fn plan_organization(&mut self, root: PathBuf) {
-        self.start_organization(root, false);
+        self.start_organization(vec![root], false);
     }
 
-    pub(super) fn start_organization(&mut self, root: PathBuf, automatic: bool) {
+    pub(super) fn organize_desktop(&mut self) -> Result<(), String> {
+        self.start_organization(system::desktop_roots()?, true);
+        Ok(())
+    }
+
+    fn start_organization(&mut self, roots: Vec<PathBuf>, desktop: bool) {
         if self.desktop_suggestions.is_some() {
             return;
         }
         let (sender, results) = mpsc::channel();
+        let desktop_roots = desktop.then(|| roots.clone());
         std::thread::spawn(move || {
-            let source = Source::Folder(root.clone());
             // SAFETY: This worker owns the STA and balances initialization with its local guard.
             let ole = unsafe { OleInitialize(None) }.ok().map(|()| Ole);
-            let entries = if ole.is_some() {
-                organize::scan_with_shortcuts(&source, system::shortcut_target)
-            } else {
-                organize::scan(&source)
-            }
-            .map_err(|error| format!("Could not read {}. {error}", root.display()));
+            let entries = roots.into_iter().try_fold(Vec::new(), |mut entries, root| {
+                let source = Source::Folder(root.clone());
+                let files = if ole.is_some() && desktop {
+                    organize::scan_with_shortcuts(&source, system::desktop_shortcut_target)
+                } else if ole.is_some() {
+                    organize::scan_with_shortcuts(&source, system::shortcut_target)
+                } else {
+                    organize::scan(&source)
+                }
+                .map_err(|error| format!("Could not read {}. {error}", root.display()))?;
+                entries.extend(files);
+                Ok(entries)
+            });
             let _ = sender.send(entries);
         });
         self.desktop_suggestions = Some(PendingSuggestions {
             point: cursor(),
-            automatic,
+            desktop_roots,
             results,
         });
     }
@@ -178,24 +190,15 @@ impl App {
             }
         };
         let pending = self.desktop_suggestions.take().expect("pending organizer");
-        let suggestions = self.group_suggestions(entries?);
+        let entries = entries?;
+        if let Some(roots) = pending.desktop_roots {
+            return self.apply_desktop_organization(&roots, entries, pending.point);
+        }
+        let suggestions = self.group_suggestions(entries);
         let locale = self.look.locale();
         if suggestions.is_empty() {
-            let message = system::wide(locale.text("No ungrouped files were found."));
-            // SAFETY: The controller belongs to this thread and the terminated
-            // message stays alive while Windows displays it.
-            unsafe {
-                let _ = MessageBoxW(
-                    Some(self.control),
-                    PCWSTR(message.as_ptr()),
-                    w!("RustyFences"),
-                    MB_OK | MB_ICONINFORMATION,
-                );
-            }
+            self.no_ungrouped_files();
             return Ok(());
-        }
-        if pending.automatic {
-            return self.apply_suggestions(suggestions, pending.point);
         }
         let count = suggestions
             .iter()
@@ -211,7 +214,7 @@ impl App {
                 format!(
                     "{} {} · {}",
                     locale.text("Create"),
-                    locale.text(group.title),
+                    locale.text(group.category.title()),
                     group.items.len()
                 ),
                 Mark::Add,
@@ -230,7 +233,21 @@ impl App {
                     .then_some(group)
             })
             .collect();
-        self.apply_suggestions(chosen, pending.point)
+        self.apply_suggestions(chosen, pending.point, false)
+    }
+
+    fn no_ungrouped_files(&self) {
+        let message = system::wide(self.look.locale().text("No ungrouped files were found."));
+        // SAFETY: The controller belongs to this thread and the terminated
+        // message stays alive while Windows displays it.
+        unsafe {
+            let _ = MessageBoxW(
+                Some(self.control),
+                PCWSTR(message.as_ptr()),
+                w!("RustyFences"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
     }
 
     pub(super) fn group_suggestions(&self, entries: Vec<Entry>) -> Vec<SuggestedGroup> {
@@ -254,40 +271,190 @@ impl App {
         }))
     }
 
-    pub(super) fn apply_suggestions(
+    fn apply_desktop_organization(
+        &mut self,
+        roots: &[PathBuf],
+        entries: Vec<Entry>,
+        point: POINT,
+    ) -> Result<(), String> {
+        let roots: HashSet<_> = roots.iter().map(|root| paths::comparison(root)).collect();
+        let on_desktop = |path: &Path| {
+            path.parent()
+                .is_some_and(|parent| roots.contains(&paths::comparison(parent)))
+        };
+        let locale = self.look.locale();
+        let managed: HashMap<_, _> = self
+            .layout
+            .zones
+            .iter()
+            .filter_map(|zone| {
+                let ZoneContent::Group { items } = &zone.content else {
+                    return None;
+                };
+                // Legacy automatic fences have no marker. Recognize their default titles
+                // only in unchanged group styling and when all their references are desktop files.
+                let category = zone.desktop_group.or_else(|| {
+                    (zone.style == Style::default()
+                        && zone.title_icon.is_none()
+                        && zone.font.is_none()
+                        && !items.is_empty()
+                        && items.iter().all(|path| on_desktop(path)))
+                    .then(|| {
+                        DesktopGroup::ALL.into_iter().find(|category| {
+                            zone.title == category.title()
+                                || zone.title == locale.text(category.title())
+                        })
+                    })
+                    .flatten()
+                })?;
+                Some((zone.id.clone(), category))
+            })
+            .collect();
+        let mut known: HashSet<_> = self
+            .layout
+            .zones
+            .iter()
+            .filter_map(|zone| match &zone.content {
+                ZoneContent::Group { items } if !managed.contains_key(&zone.id) => {
+                    Some(items.as_slice())
+                }
+                _ => None,
+            })
+            .flatten()
+            .chain(self.assignments.values().flatten())
+            .map(|path| paths::comparison(path))
+            .collect();
+        let mut groups = organize::suggested_groups(entries.into_iter().filter(|entry| {
+            paths::usable(&entry.path)
+                && (self.interaction.show_hidden_files || !self.entry_is_hidden(true, entry))
+                && known.insert(paths::comparison(&entry.path))
+        }));
+        let mut destinations: HashMap<_, _> = groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .items
+                    .iter()
+                    .map(|path| (paths::comparison(path), group.category))
+            })
+            .collect();
+        let mut changed = false;
+        for zone in &mut self.layout.zones {
+            if let Some(&category) = managed.get(&zone.id)
+                && let ZoneContent::Group { items } = &mut zone.content
+            {
+                let before = items.len();
+                items.retain(|path| {
+                    let key = paths::comparison(path);
+                    match destinations.get(&key) {
+                        Some(&target) if target == category => {
+                            destinations.remove(&key);
+                            true
+                        }
+                        Some(_) => false,
+                        None => true,
+                    }
+                });
+                changed |= before != items.len();
+                zone.desktop_group = Some(category);
+            }
+        }
+        for group in &mut groups {
+            group
+                .items
+                .retain(|path| destinations.contains_key(&paths::comparison(path)));
+            if !group.items.is_empty()
+                && let Some(zone) = self.layout.zones.iter_mut().find(|zone| {
+                    zone.desktop_group == Some(group.category)
+                        && matches!(zone.content, ZoneContent::Group { .. })
+                })
+                && let ZoneContent::Group { items } = &mut zone.content
+            {
+                items.append(&mut group.items);
+                changed = true;
+            }
+        }
+        groups.retain(|group| !group.items.is_empty());
+        if groups.is_empty() && !changed {
+            self.no_ungrouped_files();
+            return Ok(());
+        }
+        self.apply_suggestions(groups, point, true)
+    }
+
+    fn apply_suggestions(
         &mut self,
         groups: Vec<SuggestedGroup>,
         point: POINT,
+        desktop: bool,
     ) -> Result<(), String> {
         let area = system::work_at(point);
-        let dpi = system::dpi_at(point);
-        let gap = px(self.layout.appearance().snapping.gap.min(32), dpi);
+        let spacing = self.layout.appearance().snapping.gap.min(32);
+        let areas = std::iter::once(area)
+            .chain(
+                system::work_areas()
+                    .into_iter()
+                    .filter(|other| desktop && *other != area),
+            )
+            .map(|area| {
+                let dpi = system::dpi_at(POINT {
+                    x: area.x,
+                    y: area.y,
+                });
+                let gap = px(spacing, dpi);
+                let desired = Bounds {
+                    x: area.x.saturating_add_unsigned(gap),
+                    y: area.y.saturating_add_unsigned(gap),
+                    width: px(340, dpi).min(area.width),
+                    height: px(220, dpi).min(area.height),
+                };
+                (area, desired, gap)
+            })
+            .collect::<Vec<_>>();
         let mut occupied: Vec<_> = self
             .panels
             .iter()
-            .filter(|panel| self.on_desktop(&panel.id) && panel.shown.overlaps(area, 0))
+            .filter(|panel| self.on_desktop(&panel.id))
             .map(|panel| panel.shown)
             .collect();
-        let desired = Bounds {
-            x: area.x.saturating_add_unsigned(gap),
-            y: area.y.saturating_add_unsigned(gap),
-            width: px(340, dpi),
-            height: px(220, dpi),
-        };
         let mut previous = None::<(String, Bounds)>;
         for group in groups {
-            let slot = rustyfences::placement::nearest_open(desired, area, &occupied, gap);
+            let slot = areas
+                .iter()
+                .find_map(|&(area, desired, gap)| {
+                    rustyfences::placement::nearest_open(desired, area, &occupied, gap)
+                })
+                .or_else(|| {
+                    if previous.is_none() && desktop {
+                        let (_, desired, _) = areas[0];
+                        Some(Bounds {
+                            x: point
+                                .x
+                                .clamp(area.x, area.right().saturating_sub_unsigned(desired.width)),
+                            y: point.y.clamp(
+                                area.y,
+                                area.bottom().saturating_sub_unsigned(desired.height),
+                            ),
+                            ..desired
+                        })
+                    } else {
+                        None
+                    }
+                });
             let bounds = slot
                 .or_else(|| previous.as_ref().map(|(_, bounds)| *bounds))
                 .ok_or("Make space on this display to add an organized fence.")?;
             let id = self.next_fence_id();
             self.append_zone(
                 id.clone(),
-                self.look.locale().text(group.title).into(),
+                self.look.locale().text(group.category.title()).into(),
                 bounds,
                 None,
                 ZoneContent::Group { items: group.items },
             );
+            if desktop && let Some(zone) = self.layout.zone_mut(&id) {
+                zone.desktop_group = Some(group.category);
+            }
             if slot.is_some() {
                 occupied.push(bounds);
                 previous = Some((id, bounds));

@@ -72,3 +72,5 @@ Layouts are stored at `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONF
 ## License
 
 RustyFences is created by [MakotoPD](https://makoto.com.pl) and licensed under the [GNU Affero General Public License, version 3](LICENSE). Each ZIP includes the license and third-party notices.
+
+Release notes are maintained in [release.txt](release.txt). The [integration guide](integration/README.md#publish-a-release-and-submit-it-to-rustyfiles) describes tagged GitHub builds and the RustyFiles catalog submission.

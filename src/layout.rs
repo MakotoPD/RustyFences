@@ -1,5 +1,5 @@
 use crate::{
-    organize::{Rule, SmartSearch},
+    organize::{DesktopGroup, Rule, SmartSearch},
     placement::Edge,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ pub struct Zone {
     pub title: String,
     pub bounds: Bounds,
     pub content: ZoneContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_group: Option<DesktopGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_icon: Option<PathBuf>,
     #[serde(default)]

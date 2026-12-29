@@ -21,6 +21,7 @@ mod rename;
 mod script;
 mod selection;
 mod shell_menu;
+mod startup;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -251,6 +252,7 @@ enum SmartPreset {
 
 #[derive(Clone)]
 enum Action {
+    ToggleStartup,
     Create,
     Draw,
     SelectFences,
@@ -1341,6 +1343,7 @@ impl App {
             keep_visible: false,
             font: None,
             content,
+            desktop_group: None,
             title_icon: None,
             style: Style::default(),
         });
@@ -1508,6 +1511,12 @@ impl App {
                 rows.extend([
                     Row::Separator,
                     Row::item("Settings…", Mark::Settings, Action::Settings),
+                    Row::choice(
+                        "Start with Windows",
+                        Mark::Settings,
+                        startup::enabled(&self.path),
+                        Action::ToggleStartup,
+                    ),
                     Row::item("Exit RustyFences", Mark::Close, Action::Quit),
                 ]);
                 if let Some(action) = self.menu(self.control, cursor(), rows) {
@@ -2395,9 +2404,9 @@ impl App {
             Action::Smart(preset) => return self.smart(hwnd, preset),
             Action::ManageRules => return self.manage_rules(hwnd),
             Action::OrganizeDesktop => {
-                self.plan_organization(system::desktop_folder()?);
-                return Ok(());
+                return self.organize_desktop();
             }
+            Action::ToggleStartup => return startup::toggle(&self.path),
             Action::OrganizeFolder => {
                 if let Some(path) = system::pick_folder(hwnd) {
                     self.plan_organization(path);
@@ -2818,7 +2827,7 @@ impl App {
                                 self.new_fence(cursor(), None, None, true)?;
                             }
                             interface::Start::Organize => {
-                                self.start_organization(system::desktop_folder()?, true);
+                                self.organize_desktop()?;
                             }
                         }
                     } else {

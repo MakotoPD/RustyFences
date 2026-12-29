@@ -33,6 +33,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --target $env:RUST_TARGET --all-targets -- -D warnings
       - run: cargo test --locked --target $env:RUST_TARGET
+      - name: Validate tagged changelog
+        if: github.ref_type == 'tag'
+        run: .\integration\Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME
       - name: Package RustyFences
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: |
@@ -71,6 +74,16 @@ jobs:
           pattern: rustyfences-*
           merge-multiple: true
           path: dist
+      - name: Prepare release notes and catalog entry
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          .\integration\Get-ReleaseNotes.ps1 -Tag $tag |
+            Set-Content -Encoding utf8NoBOM -LiteralPath dist/CHANGELOG.md
+          .\integration\New-CatalogManifest.ps1 -Packages @(
+            "dist/rustyfences-$version-x64.zip",
+            "dist/rustyfences-$version-arm64.zip"
+          ) | Set-Content -Encoding utf8NoBOM -LiteralPath dist/addons.json
       - name: Publish tagged package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,6 +94,8 @@ jobs:
             "dist/rustyfences-$version-arm64.zip"
             "dist/rustyfences-$version-x64-update.exe"
             "dist/rustyfences-$version-arm64-update.exe"
+            "dist/CHANGELOG.md"
+            "dist/addons.json"
             "assets/rustyfences.png"
           )
-          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --generate-notes
+          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --title "RustyFences $env:GITHUB_REF_NAME" --notes-file dist/CHANGELOG.md

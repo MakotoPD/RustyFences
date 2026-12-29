@@ -11,6 +11,7 @@
 ## Desktop tools
 
 - Folder navigation, live smart folders, automatic assignment of references, and search across loaded fence items.
+- One-click organization of the personal and public desktops. Repeat runs update the generated categories and preserve manually grouped references.
 - Per-fence view and sorting, reference drops on tabs, manual roll-up, position locking, and fit to contents.
 - Quick hide, virtual desktop binding, notes and clock, undo and redo, snapshots, and configuration import and export.
 
@@ -24,12 +25,13 @@
 - Icon and thumbnail workers and decoded images have explicit queue and cache limits. [Windows measurements](integration/performance.md)
 - The settings window applies edits while fences remain interactive. Desktop, portal, and layout controls are reachable from its search, and accent and fence colors have preset swatches.
 - Standalone packages check stable GitHub releases in the background and install a verified x64 or ARM64 update after a clean exit. RustyFiles catalog installs use host-managed updates.
+- Optional Windows startup follows the installed RustyFiles catalog version and is removed when the add-on is uninstalled.
 
 ## Before submitting to the catalog
 
 1. Use a Windows test profile to try the patched RustyFiles menu, dragging references from the desktop, `Win+D`, and restarting the shell. Check DPI changes, a monitor to the left of the primary display, and disconnecting a monitor.
 2. Verify HyperGlass and the Windows materials on supported hardware and check the Acrylic fallback.
-3. Generate the catalog manifest from the x64 and ARM64 release ZIPs to record the exact SHA-256 and file size. Test Install, Open, and Remove with the catalog override. RustyFences uses AGPL-3.0-only.
+3. Publish an approved version tag to build both ZIPs and generate the changelog and catalog manifest. Test Install, Open, and Remove with the catalog override. [Release and submission checklist](integration/README.md#publish-a-release-and-submit-it-to-rustyfiles)
 
 ## Open decisions
 

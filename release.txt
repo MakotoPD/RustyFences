@@ -1,0 +1,14 @@
+## Changes (v0.1.0)
+
+### Features & Improvements
+
+- Organize Windows desktop files in resizable, tabbed fences with folder portals, file previews, snapping, and Liquid Glass.
+- Run the introduction again from About to preview the appearance or group desktop files.
+- Start RustyFences in the background at Windows sign-in using the tray option.
+- Follow RustyFiles appearance and language, or choose from 49 interface languages in Settings.
+
+### Bug Fixes
+
+- Organize files on personal and public desktops in one step. Recognize more game shortcuts and launchers, SSH key filenames, and Photoshop and Affinity documents.
+- Keep folder references in a dedicated group. Reorganizing desktop files corrects automatic groups and preserves separate manual groups.
+- Preview the Liquid Glass rim and wallpaper refraction in the introduction.

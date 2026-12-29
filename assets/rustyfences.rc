@@ -1,3 +1,33 @@
 #include <windows.h>
 
 1 ICON "assets/rustyfences.ico"
+
+1 VERSIONINFO
+FILEVERSION RF_VERSION
+PRODUCTVERSION RF_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", RF_AUTHOR
+            VALUE "FileDescription", RF_DESCRIPTION
+            VALUE "FileVersion", RF_VERSION_TEXT
+            VALUE "InternalName", "rustyfences"
+            VALUE "OriginalFilename", "rustyfences.exe"
+            VALUE "ProductName", "RustyFences"
+            VALUE "ProductVersion", RF_VERSION_TEXT
+            VALUE "LegalCopyright", "Copyright (c) " RF_AUTHOR
+            VALUE "Comments", RF_WEBSITE
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

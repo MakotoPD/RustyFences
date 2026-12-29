@@ -4,9 +4,11 @@ The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`
 
 The add-on embeds matching language catalogs from `locales/`. Shared terms use the host's MIT-licensed translations where applicable. Add-on-specific labels can be corrected in the corresponding catalog. US English is the source language and fallback.
 
+The explicit **Start with Windows** tray switch creates a shortcut in the current user's Startup folder. Its profile launcher reads the catalog's `installed.json` at sign-in to open the current add-on version. The tray switch and `--uninstall` remove that shortcut and its profile launcher. [RustyFiles add-on requirements](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
+
 ## Catalog package
 
-The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs and standalone update executables as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
+The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs and standalone update executables as artifacts. A version-tag push publishes the packages and icon after both jobs pass. The release includes the matching section from `release.txt` as release notes and `CHANGELOG.md`, plus `addons.json` generated from the packaged ZIPs. Each ZIP contains `rustyfences.exe` at its root.
 
 Generate a catalog manifest from the release ZIPs so the checksums and byte sizes come from the actual files.
 
@@ -21,9 +23,16 @@ The manifest declares `AGPL-3.0-only` and uses the RustyFiles catalog's `addons`
 
 `--uninstall` asks the existing process for that profile to exit after pending file operations complete. It waits for the process so the host can remove the version directory. The settings file and the contents of all fences and portals are preserved.
 
+### Publish a release and submit it to RustyFiles
+
+1. Choose a plain version such as `0.1.0` in `Cargo.toml`, and write its changes in `release.txt` under `## Changes (v0.1.0)`. Run `cargo check` to update `Cargo.lock` if the version changed.
+2. Push the approved version tag to the public RustyFences repository. For `0.1.0`, use `git tag v0.1.0` followed by `git push origin v0.1.0`. Wait for both Windows builds and the GitHub Actions release job.
+3. Use the released `addons.json` with `RUSTYFILES_ADDONS_MANIFEST` in an isolated RustyFiles profile. Verify **Install**, **Open**, and **Remove**. Verify that **Remove** clears the optional startup shortcut and that the host follows `look.json`.
+4. In a fork of RustyFiles, append the RustyFences entry from the release's `addons.json` to the root `addons.json`. Run `cargo test -p rf-app --lib addons_page`. Propose a pull request titled **RustyFences joins the add-on list** with the Windows build link, tests performed, and a description of startup, uninstall, network use, and appearance integration. [RustyFiles add-on requirements](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
+
 ### Standalone release updates
 
-For an approved stable release, set the Cargo package version and use the matching `v<version>` tag. The workflow publishes both architecture-specific ZIPs and the corresponding `rustyfences-<version>-<arch>-update.exe` assets. The updater uses the release asset's size and SHA-256 digest from the GitHub API. For a manually published release, upload the same four files from the packaging script and mark it as the latest stable release.
+The workflow publishes both architecture-specific ZIPs and the corresponding `rustyfences-<version>-<arch>-update.exe` assets. The updater uses the release asset's size and SHA-256 digest from the GitHub API.
 
 Only standalone packages carrying the portable marker opt in to these checks. Installations under the RustyFiles catalog's version directories continue to use host-managed updates.
 

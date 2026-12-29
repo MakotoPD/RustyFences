@@ -203,6 +203,8 @@ mod tests {
             "Create all fences",
             "This preview uses sample files.",
             "No ungrouped files were found.",
+            "Folders",
+            "Start with Windows",
         ];
         let expected = Locale::select("pl-PL").0.unwrap();
         let expected =
