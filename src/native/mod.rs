@@ -2861,6 +2861,7 @@ impl App {
                 .iter()
                 .filter(|panel| self.is_visible(&panel.id))
             {
+                glass::invalidate_frame(panel.hwnd);
                 window::repaint(panel.hwnd);
             }
         }

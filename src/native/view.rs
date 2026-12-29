@@ -784,6 +784,11 @@ impl Text<'_> {
         bold: bool,
         align: DRAW_TEXT_FORMAT,
     ) {
+        // An empty Vec has no readable text pointer. Some Win32 text paths still
+        // inspect the buffer when its reported length is zero.
+        if value.is_empty() || area.width == 0 || area.height == 0 {
+            return;
+        }
         self.with_font(rgb, bold, 0, || {
             let mut r = rect(area);
             let mut text: Vec<u16> = value.encode_utf16().collect();
@@ -800,6 +805,9 @@ impl Text<'_> {
     }
 
     fn file_name(&self, area: Bounds, value: &str, rgb: [u8; 3], align: DRAW_TEXT_FORMAT) {
+        if value.is_empty() || area.width == 0 || area.height == 0 {
+            return;
+        }
         self.with_font(rgb, false, 0, || {
             let mut r = rect(area);
             let mut text: Vec<u16> = value.encode_utf16().collect();
@@ -823,6 +831,9 @@ impl Text<'_> {
                 .collect::<String>()
                 .encode_utf16()
                 .collect();
+            if content.is_empty() {
+                return;
+            }
             // SAFETY: This draw uses a length-bounded UTF-16 slice and the active paint DC.
             unsafe {
                 let _ = TextOutW(
@@ -1298,7 +1309,7 @@ pub fn paint_fence(dc: HDC, label_mask: Option<HDC>, b: Bounds, scene: &Scene) -
                 }
             } else {
                 let alternate = !index.is_multiple_of(2);
-                if !selected && !keyboard_focus && (scene.backdrop || alternate) {
+                if !scene.glass && !selected && !keyboard_focus && (scene.backdrop || alternate) {
                     fill(
                         dc,
                         tile,

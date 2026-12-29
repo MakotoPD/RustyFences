@@ -139,6 +139,15 @@ pub fn discard_bitmap(hwnd: HWND) {
     });
 }
 
+pub fn invalidate_frame(hwnd: HWND) {
+    BITMAPS.with_borrow_mut(|bitmaps| {
+        if let Some(bitmap) = bitmaps.get_mut(&(hwnd.0 as isize)) {
+            // Thumbnails can change the pixels while the scene itself stays the same.
+            bitmap.scene = Weak::new();
+        }
+    });
+}
+
 #[cfg(test)]
 pub fn has_frame(hwnd: HWND) -> bool {
     BITMAPS.with_borrow(|bitmaps| bitmaps.contains_key(&(hwnd.0 as isize)))

@@ -267,6 +267,20 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.action(portal_window, Action::Open(nested.clone())).unwrap();
         assert_eq!(app.portals[&portal_id].path(), nested);
         wait_for_items(&mut app, portal_window, 1);
+        app.layout.zone_mut(&portal_id).unwrap().style.item_view = ItemView::Details;
+        app.draw(app.index(portal_window).unwrap());
+        let subfolder = nested.join("folder-without-size");
+        fs::create_dir(&subfolder).unwrap();
+        wait_for_items(&mut app, portal_window, 2);
+        let scene = window::scene(portal_window).unwrap();
+        let folder_index = scene.paths.iter().position(|path| path == &subfolder).unwrap();
+        assert!(scene.details[folder_index].size.is_empty());
+        // SAFETY: This test thread owns the fence. WM_PAINT carries no buffer or borrowed data.
+        unsafe { SendMessageW(portal_window, WM_PAINT, None, None); }
+        fs::remove_dir(&subfolder).unwrap();
+        wait_for_items(&mut app, portal_window, 1);
+        app.layout.zone_mut(&portal_id).unwrap().style.item_view = ItemView::Grid;
+        app.draw(app.index(portal_window).unwrap());
         let changed_file = nested.join("changed-outside-rustyfences.txt");
         fs::write(&changed_file, "watcher fixture").unwrap();
         wait_for_items(&mut app, portal_window, 2);
