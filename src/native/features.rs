@@ -416,17 +416,32 @@ impl App {
         } else {
             dy
         };
-        for (hwnd, original) in members {
-            let Some(index) = self.index(*hwnd) else {
+        let next = |original: Bounds| Bounds {
+            x: original.x.saturating_add(dx),
+            y: original.y.saturating_add(dy),
+            ..original
+        };
+        let settings = self.layout.appearance().snapping;
+        if !settings.allow_overlap {
+            let positions: Vec<_> = members
+                .iter()
+                .map(|(hwnd, original)| (*hwnd, next(*original)))
+                .collect();
+            if self.group_crosses_fences(&positions, settings.gap) {
+                return;
+            }
+        }
+        for &(hwnd, original) in members {
+            let bounds = next(original);
+            let Some(index) = self.index(hwnd) else {
                 continue;
             };
             let panel = &mut self.panels[index];
             let compact = panel.compact().is_some();
-            panel.full = Bounds {
-                x: original.x.saturating_add(dx),
-                y: original.y.saturating_add(dy),
-                ..*original
-            };
+            if panel.full == bounds && panel.open && panel.edge.is_none() {
+                continue;
+            }
+            panel.full = bounds;
             panel.open = true;
             panel.progress = 1.;
             panel.edge = None;
@@ -443,8 +458,31 @@ impl App {
         drag: Drag,
         commit: bool,
     ) -> Result<(), String> {
-        let docking = self.layout.appearance().snapping.monitor_edges && !override_snap();
-        for (hwnd, original) in std::iter::once((drag.hwnd, drag.base)).chain(drag.companions) {
+        let settings = self.layout.appearance().snapping;
+        let docking = settings.monitor_edges && !override_snap();
+        let members: Vec<_> = std::iter::once((drag.hwnd, drag.base))
+            .chain(drag.companions)
+            .collect();
+        let commit = commit
+            && (settings.allow_overlap || {
+                let positions: Vec<_> = members
+                    .iter()
+                    .map(|(hwnd, original)| {
+                        let fitted = self.index(*hwnd).map_or(*original, |index| {
+                            let panel = &self.panels[index];
+                            place_zone(panel.full, None, system::work_for(panel.full), panel.dpi)
+                        });
+                        (*hwnd, fitted)
+                    })
+                    .collect();
+                let new_overlap = positions.iter().enumerate().any(|(i, (_, first))| {
+                    positions[..i].iter().enumerate().any(|(j, (_, second))| {
+                        first.overlaps(*second, 0) && !members[i].1.overlaps(members[j].1, 0)
+                    })
+                });
+                !new_overlap && !self.group_crosses_fences(&positions, settings.gap)
+            });
+        for (hwnd, original) in members {
             let Some(index) = self.index(hwnd) else {
                 continue;
             };
@@ -479,6 +517,16 @@ impl App {
             self.save()?;
         }
         Ok(())
+    }
+
+    fn group_crosses_fences(&self, positions: &[(HWND, Bounds)], gap: u32) -> bool {
+        self.panels.iter().any(|panel| {
+            !positions.iter().any(|(hwnd, _)| *hwnd == panel.hwnd)
+                && self.is_visible(&panel.id)
+                && positions
+                    .iter()
+                    .any(|(_, bounds)| bounds.overlaps(panel.shown, px(gap.min(32), panel.dpi)))
+        })
     }
 
     pub(super) fn type_filter(&mut self, hwnd: HWND, unit: u16) {

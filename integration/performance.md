@@ -11,6 +11,8 @@ The comparison used release binaries on the same x64 Windows machine. Both used 
 
 This short idle run shows the CPU cost with ordinary filesystem notifications and idle portalled folders. The higher handle count includes the watcher. GPU usage, HyperGlass on visible fences, and scrolling are outside this run.
 
+A separate idle run used the same profile with the fences shown and Solid material. It compared the original release binary with the build containing the bounded icon cache. Over 20 seconds the baseline used 468.8 ms of CPU and 35.0 MiB of working set. The candidate used 46.9 ms and 32.7 MiB. Both used 10.3 MiB of private memory. These local runs illustrate the cost of the old polling loop and are sensitive to window activity and filesystem cache state.
+
 ## Work bounds
 
 - Portal and smart-search refresh use debounced directory notifications. Slow verification covers missed notifications, unavailable watches, and age filters. Two workers scan with a bounded queue and initialize OLE only when needed for shortcut filters.

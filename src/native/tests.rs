@@ -524,6 +524,21 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(app.layout.zone(&empty_id).unwrap().bounds, original);
         assert_eq!(app.layout.zone(&companion_id).unwrap().bounds, other);
 
+        let group = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
+        let companion = app.panels.iter().find(|panel| panel.id == companion_id).unwrap().hwnd;
+        let blocker = app.panels.iter().position(|panel| {
+            panel.hwnd != group && panel.hwnd != companion && app.is_visible(&panel.id)
+        }).expect("a visible fence outside the selection");
+        let blocker_bounds = app.panels[blocker].shown;
+        app.panels[blocker].shown = Bounds { x: original.x + 23, y: original.y + 21, ..original };
+        let appearance = app.layout.appearance.clone();
+        app.layout.appearance.get_or_insert_with(Appearance::default).snapping.allow_overlap = false;
+        app.move_fence_selection(&[(group, original), (companion, other)], 23, 21, end);
+        assert_eq!(app.panels[app.index(group).unwrap()].full, original);
+        assert_eq!(app.panels[app.index(companion).unwrap()].full, other);
+        app.layout.appearance = appearance;
+        app.panels[blocker].shown = blocker_bounds;
+
         let publication = directory.join("desktop-icons.json");
         let hidden_file = directory.join("private-fixture.txt");
         fs::write(&hidden_file, "fixture").unwrap();
