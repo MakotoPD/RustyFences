@@ -4,7 +4,7 @@ The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`
 
 ## Catalog package
 
-The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
+The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs and standalone update executables as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
 
 Generate a catalog manifest from the release ZIPs so the checksums and byte sizes come from the actual files.
 
@@ -18,6 +18,14 @@ Generate a catalog manifest from the release ZIPs so the checksums and byte size
 Supply `-License` after choosing the add-on license. The result uses the RustyFiles catalog's `addons` wrapper and can be passed as `RUSTYFILES_ADDONS_MANIFEST` in a scratch host profile after the asset URLs are available. [RustyFiles add-on requirements](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
 
 `--uninstall` asks the existing process for that profile to exit after pending file operations complete. It waits for the process so the host can remove the version directory. The settings file and the contents of all fences and portals are preserved.
+
+### Standalone release updates
+
+For an approved stable release, set the Cargo package version and use the matching `v<version>` tag. The workflow publishes both architecture-specific ZIPs and the corresponding `rustyfences-<version>-<arch>-update.exe` assets. The updater uses the release asset's size and SHA-256 digest from the GitHub API. For a manually published release, upload the same four files from the packaging script and mark it as the latest stable release.
+
+Only standalone packages carrying the portable marker opt in to these checks. Installations under the RustyFiles catalog's version directories continue to use host-managed updates.
+
+## Test the patched host
 
 On a Windows test profile, open PowerShell in the RustyFences repository. Build the add-on and set up an isolated RustyFiles profile.
 

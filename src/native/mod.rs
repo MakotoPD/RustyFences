@@ -24,6 +24,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 mod tooltip;
+mod updates;
 mod view;
 mod window;
 
@@ -53,6 +54,7 @@ use windows::core::w;
 
 pub use launcher::{current_config, report, run};
 pub use pdf_thumbnail::run as pdf_thumbnail;
+pub use updates::apply as apply_update;
 
 const MIN_WIDTH: u32 = 210;
 const MIN_HEIGHT: u32 = 120;

@@ -21,16 +21,22 @@ try {
 
     $directory = New-Item -ItemType Directory -Path dist -Force
     $zip = Join-Path $directory.FullName "rustyfences-$version-$Architecture.zip"
+    $update = Join-Path $directory.FullName "rustyfences-$version-$Architecture-update.exe"
     $exe = Join-Path $metadata.target_directory "$target\release\rustyfences.exe"
+    $portable = Join-Path $PSScriptRoot 'integration\rustyfences-portable.json'
     $notices = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'integration') -File -Filter '*.txt' |
         ForEach-Object FullName
-    Compress-Archive -LiteralPath (@($exe) + @($notices)) -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath (@($exe, $portable) + @($notices)) -DestinationPath $zip -Force
+    Copy-Item -LiteralPath $exe -Destination $update -Force
     [pscustomobject]@{
         path = $zip
         architecture = $Architecture
         version = $version
         sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
         size = (Get-Item -LiteralPath $zip).Length
+        updatePath = $update
+        updateSha256 = (Get-FileHash -LiteralPath $update -Algorithm SHA256).Hash.ToLowerInvariant()
+        updateSize = (Get-Item -LiteralPath $update).Length
     } | ConvertTo-Json
 }
 finally {

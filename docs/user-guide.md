@@ -32,6 +32,14 @@ Open the RustyFences menu from its icon in the Windows system tray.
 
 The layout is saved to `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use a separate test directory. When launched with `RUSTYFILES_CONFIG_DIR`, RustyFences uses the `rustyfences` subdirectory of that profile.
 
+## Automatic updates
+
+Extract the full standalone ZIP to a writable folder and keep `rustyfences-portable.json` beside `rustyfences.exe`. RustyFences checks the public GitHub release feed daily in the background and retries if the check fails. It downloads a newer stable release for the installed processor, verifies its size and SHA-256, and waits for you to close the app.
+
+Use **Exit RustyFences** in the tray menu after a download to finish installing the update. The new version starts the next time you open RustyFences, with your existing layout and settings. If another copy is running from the same folder, close it before reopening the app.
+
+To turn off checks and installation for the standalone copy, remove `rustyfences-portable.json` while the app is closed, or launch it with `RUSTYFENCES_DISABLE_UPDATES=1`. Copies installed through the RustyFiles add-on catalog receive updates through RustyFiles.
+
 ## Appearance
 
 Open **Settings…** from the tray or a fence and choose **Apply** to update all fences. The settings and context menus use RustyFiles' GPUI renderer, shared controls, and popup materials.

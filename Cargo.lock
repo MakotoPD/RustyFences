@@ -3565,6 +3565,7 @@ dependencies = [
  "rf-ui",
  "serde",
  "serde_json",
+ "sha2",
  "windows",
  "windows-core",
 ]

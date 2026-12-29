@@ -1,6 +1,7 @@
 use super::{
     App, Ole, frame_clock,
     system::{self, Look},
+    updates,
     window::{self, Command},
 };
 use rustyfences::layout::Layout;
@@ -193,16 +194,23 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     if unsafe { SetTimer(Some(control), 1, 24, None) } == 0 {
         return Err("The fence timer could not start.".into());
     }
+    let updater = updates::start();
     let mut msg = MSG::default();
     loop {
         // SAFETY: msg is a writable MSG. This pump runs on the thread that owns the windows.
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if status <= 0 {
-            return if status == 0 {
-                Ok(())
-            } else {
-                Err(windows::core::Error::from_thread().to_string())
-            };
+            if status < 0 {
+                return Err(windows::core::Error::from_thread().to_string());
+            }
+            let uninstalling = app.exit_pending;
+            drop(app);
+            if let Some(updater) = updater
+                && !uninstalling
+            {
+                updater.finish();
+            }
+            return Ok(());
         }
         // SAFETY: GetMessage supplied a valid message for this thread.
         unsafe {

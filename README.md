@@ -34,11 +34,13 @@ RustyFences lets you arrange files, shortcuts, and live folders in small desktop
 
 ## Get started
 
-1. Open a successful [Windows build](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml). Download the artifact for your Windows architecture and extract the package ZIP inside it.
+1. Download the ZIP for your Windows architecture from [GitHub Releases](https://github.com/MakotoPD/RustyFences/releases). For a development build, open a successful [Windows build](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml) and extract the package ZIP inside its artifact.
 2. Run **rustyfences.exe** and open its menu from the Windows system tray.
 3. Choose **Create fence** for a group, **Draw fence…** for a custom size, or **Create folder fence…** to browse a live folder.
 
 Drag a title to move its fence and the lower-right corner to resize it. Double-click a title to roll it up. Hover to peek inside, or click the expand arrow to leave it open. See the [user guide](docs/user-guide.md) for shortcuts, file operations, and settings.
+
+Standalone packages check GitHub for stable updates in the background. After a verified update downloads, close RustyFences from the tray to install it. Open RustyFences again to use the new version. RustyFiles manages updates for copies installed through its add-on catalog.
 
 ## RustyFiles integration
 
@@ -57,7 +59,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ~~~
 
-Run the packaging script to write an x64 ZIP to `dist` and print its SHA-256 and size. Pass `-Architecture arm64` on a system with the ARM64 Rust target and MSVC tools.
+Run the packaging script to write an x64 ZIP and its matching updater asset to `dist`, with SHA-256 and size for both files. Pass `-Architecture arm64` on a system with the ARM64 Rust target and MSVC tools.
 
 ~~~powershell
 .\package.ps1

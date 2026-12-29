@@ -44,12 +44,17 @@ jobs:
             (Split-Path -Leaf $package.path)
             "SHA-256 $($package.sha256)"
             "Size $($package.size) bytes"
+            (Split-Path -Leaf $package.updatePath)
+            "SHA-256 $($package.updateSha256)"
+            "Size $($package.updateSize) bytes"
           )
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
           name: rustyfences-${{ matrix.arch }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-update.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -71,4 +76,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          gh release create $env:GITHUB_REF_NAME "dist/rustyfences-$version-x64.zip" "dist/rustyfences-$version-arm64.zip" assets/rustyfences.png --verify-tag --generate-notes
+          $assets = @(
+            "dist/rustyfences-$version-x64.zip"
+            "dist/rustyfences-$version-arm64.zip"
+            "dist/rustyfences-$version-x64-update.exe"
+            "dist/rustyfences-$version-arm64-update.exe"
+            "assets/rustyfences.png"
+          )
+          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --generate-notes

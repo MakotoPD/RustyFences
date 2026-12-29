@@ -16,6 +16,10 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         #[cfg(windows)]
+        [flag, pid] if flag == "--apply-standalone-update" => {
+            return native::apply_update(pid);
+        }
+        #[cfg(windows)]
         [flag, path, size] if flag == "--pdf-thumbnail" => native::pdf_thumbnail(path, size),
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         [flag] if flag == "--version" || flag == "-V" => {

@@ -18,6 +18,7 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 raw-window-handle = "0.6"
 rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "4954e13e36f225ff53e177824320cee0c21837e3" }
 rf-ui = { git = "https://github.com/gelenmedya/rustyfiles", rev = "4954e13e36f225ff53e177824320cee0c21837e3" }
+sha2 = "0.11"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Data_Pdf",
@@ -27,6 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

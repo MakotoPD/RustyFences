@@ -21,6 +21,7 @@
 - Windows Hidden attributes are respected by every file view. The optional hidden-file view displays those entries at half opacity.
 - Portal drops support native copy and opt-in Shift-move with safe conflict renaming. Opt-in deletion uses the Shell's recycle verb.
 - Icon and thumbnail workers and decoded images have explicit queue and cache limits. [Windows measurements](integration/performance.md)
+- Standalone packages check stable GitHub releases in the background and install a verified x64 or ARM64 update after a clean exit. RustyFiles catalog installs use host-managed updates.
 
 ## Before submitting to the catalog
 
