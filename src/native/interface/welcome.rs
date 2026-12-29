@@ -1,7 +1,7 @@
 use super::{
     super::{locale::Locale, system::Look},
     settings::{SettingsEvent, button},
-    surface::{self, DesktopShade, Palette},
+    surface::{self, DesktopShade, Palette, WelcomeWallpaper},
 };
 use gpui::*;
 use rf_ui::{
@@ -14,6 +14,8 @@ use rustyfences::{
     organize::DESKTOP_GROUPS,
 };
 use std::{
+    cell::Cell,
+    rc::Rc,
     sync::{Arc, mpsc::Sender},
     time::Duration,
 };
@@ -90,7 +92,7 @@ struct Welcome {
     selection: Selection,
     step: Step,
     logo: Option<Arc<RenderImage>>,
-    wallpaper: Option<Arc<RenderImage>>,
+    wallpaper: Option<WelcomeWallpaper>,
     shade: Option<DesktopShade>,
     preview_revision: usize,
     focus: FocusHandle,
@@ -207,12 +209,16 @@ impl Welcome {
     }
 
     fn preview(&self, look: &Look, p: Palette, locale: Locale) -> AnyElement {
-        let fill = match look.material(self.selection.material) {
-            Material::LiquidGlass => p.window.opacity(0.58),
-            Material::Blur => p.window.opacity(0.78),
-            Material::Glass | Material::MicaAlt => p.window.opacity(0.91),
-            _ => Hsla { a: 1., ..p.window },
+        let material = look.material(self.selection.material);
+        let base = Hsla { a: 1., ..p.window };
+        let tint = match material {
+            Material::LiquidGlass => base.opacity(if look.dark() { 0.39 } else { 0.64 }),
+            Material::Blur => base.opacity(if look.dark() { 0.53 } else { 0.71 }),
+            Material::Glass => base.opacity(0.84),
+            Material::MicaAlt => base.blend(p.accent.opacity(0.21)).opacity(0.94),
+            _ => base,
         };
+        let preview_bounds = Rc::new(Cell::new(Bounds::default()));
         let tile = |glyph, name, fill: Option<Hsla>| {
             v_flex()
                 .flex_1()
@@ -238,7 +244,7 @@ impl Welcome {
         };
         let display = match (self.step, self.selection.start) {
             (Step::Desktop, Start::Keep | Start::Organize) => {
-                let fill = (self.selection.start == Start::Organize).then_some(fill);
+                let fill = (self.selection.start == Start::Organize).then_some(tint);
                 let items = |range: std::ops::Range<usize>| {
                     h_flex().gap_2().children(
                         range.map(|index| tile(SAMPLE_ICONS[index], DESKTOP_GROUPS[index], fill)),
@@ -252,14 +258,47 @@ impl Welcome {
             }
             (step, start) => {
                 let empty = step == Step::Desktop && start == Start::EmptyFence;
+                let wallpaper = self.wallpaper.as_ref().and_then(|wallpaper| {
+                    match material {
+                        Material::LiquidGlass => Some(&wallpaper.sharp),
+                        Material::Blur => Some(&wallpaper.frosted),
+                        Material::Glass | Material::MicaAlt => Some(&wallpaper.diffuse),
+                        _ => None,
+                    }
+                    .cloned()
+                });
+                let sample_bounds = preview_bounds.clone();
                 v_flex()
                     .w(px(332.))
                     .max_w_full()
                     .rounded(radius::MEDIUM)
                     .border_1()
                     .border_color(rgba(0xffffff45))
-                    .bg(fill)
+                    .relative()
                     .text_color(p.text)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                if let Some(wallpaper) = wallpaper {
+                                    let preview = sample_bounds.get();
+                                    // The glass sample magnifies the wallpaper slightly. The
+                                    // other backdrops keep it aligned with the surrounding scene.
+                                    let area = if material == Material::LiquidGlass {
+                                        preview.dilate(px(15.))
+                                    } else {
+                                        preview
+                                    };
+                                    paint_wallpaper(window, bounds, area, wallpaper);
+                                }
+                                window.paint_quad(fill(bounds, tint).corner_radii(radius::MEDIUM));
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
                     .child(
                         typography::BODY
                             .apply(h_flex())
@@ -294,14 +333,19 @@ impl Welcome {
             .overflow_hidden()
             .bg(rgb(0x244163))
             .when_some(self.wallpaper.as_ref(), |preview, wallpaper| {
+                let image = wallpaper.sharp.clone();
                 preview
                     .child(
-                        img(wallpaper.clone())
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
+                        canvas(
+                            move |bounds, _, _| preview_bounds.set(bounds),
+                            move |bounds, _, window, _| {
+                                paint_wallpaper(window, bounds, bounds, image)
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
                     )
                     .child(
                         div()
@@ -359,6 +403,23 @@ impl Welcome {
                 }))
             }))
     }
+}
+
+fn paint_wallpaper(
+    window: &mut Window,
+    clip: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    wallpaper: Arc<RenderImage>,
+) {
+    let image_bounds = ObjectFit::Cover.get_bounds(area, wallpaper.size(0));
+    let _ = window.paint_image(
+        clip,
+        image_bounds,
+        radius::MEDIUM.into(),
+        wallpaper,
+        0,
+        false,
+    );
 }
 
 impl Render for Welcome {

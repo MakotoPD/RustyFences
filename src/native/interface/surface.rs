@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, IWICBitmapSource, IWICImagingFactory, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::OleInitialize;
@@ -30,16 +30,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 pub fn app_icon() -> Option<Arc<RenderImage>> {
-    artwork(|factory| {
+    with_artwork_factory(|factory| {
         let icon = window::application_icon(128, 128).ok()?;
         // SAFETY: WIC copies the shared icon resource while it is valid. The app owns no HICON here.
         let bitmap = unsafe { factory.CreateBitmapFromHICON(icon) }.ok()?;
-        icons::wic_to_bgra(factory, bitmap.cast().ok()?, 128).ok()
+        render_image(icons::wic_to_bgra(factory, bitmap.cast().ok()?, 128).ok()?)
     })
 }
 
-pub fn welcome_wallpaper() -> Option<Arc<RenderImage>> {
-    artwork(|factory| {
+pub struct WelcomeWallpaper {
+    pub sharp: Arc<RenderImage>,
+    pub frosted: Arc<RenderImage>,
+    pub diffuse: Arc<RenderImage>,
+}
+
+pub fn welcome_wallpaper() -> Option<WelcomeWallpaper> {
+    with_artwork_factory(|factory| {
         let bytes = include_bytes!("../../../assets/showcase/wallpaper-preview.jpg");
         // SAFETY: The encoded image bytes live for the entire process. The stream and decoder
         // remain alive while WIC converts their first frame in the same COM apartment.
@@ -49,21 +55,33 @@ pub fn welcome_wallpaper() -> Option<Arc<RenderImage>> {
             let decoder = factory
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
                 .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            icons::wic_to_bgra(factory, frame.cast().ok()?, 1280).ok()
+            let frame: IWICBitmapSource = decoder.GetFrame(0).ok()?.cast().ok()?;
+            let raster =
+                |width| render_image(icons::wic_to_bgra(factory, frame.clone(), width).ok()?);
+            let sharp = raster(1280)?;
+            // These smaller versions soften the wallpaper when the sample fence draws them
+            // at the same scale as the rest of the preview.
+            let frosted = raster(88).unwrap_or_else(|| sharp.clone());
+            let diffuse = raster(24).unwrap_or_else(|| frosted.clone());
+            Some(WelcomeWallpaper {
+                sharp,
+                frosted,
+                diffuse,
+            })
         }
     })
 }
 
-fn artwork(
-    load: impl FnOnce(&IWICImagingFactory) -> Option<icons::Image>,
-) -> Option<Arc<RenderImage>> {
+fn with_artwork_factory<T>(load: impl FnOnce(&IWICImagingFactory) -> Option<T>) -> Option<T> {
     // SAFETY: Successful OLE initialization is balanced by this thread-local guard.
     // The WIC factory and its results stay on the calling thread during decoding.
     let _ole = unsafe { OleInitialize(None) }.ok().map(|()| Ole);
     let factory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let pixels = load(&factory)?;
+    load(&factory)
+}
+
+fn render_image(pixels: icons::Image) -> Option<Arc<RenderImage>> {
     let image =
         BgraImage::from_premultiplied_bgra(pixels.width, pixels.height, pixels.bgra).ok()?;
     Some(Arc::new(RenderImage::from_frames([ImageFrame {
