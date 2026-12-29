@@ -46,7 +46,7 @@ Standalone packages check GitHub for stable updates in the background. After a v
 
 The [desktop integration patch](integration/rustyfiles-create-fence.patch) adds **Create fence** to both RustyFiles desktop menus and passes the original click coordinates to the add-on. The patched host can also hide desktop tiles that belong to visible fences, and it connects RustyFences to DirectLook and HyperSearch.
 
-The tray menu works on a standard Windows desktop. With a compatible RustyFiles host, RustyFences follows the theme, accent, font, and language published in **look.json**. See the [integration guide](integration/README.md) for test profiles, installation, and catalog packaging.
+The tray menu works on a standard Windows desktop. An [optional desktop setting](docs/user-guide.md#hide-grouped-desktop-files) hides grouped files on standard Windows and RustyFiles desktops using the Windows Hidden attribute. With a compatible RustyFiles host, RustyFences follows the theme, accent, font, and language published in **look.json**. See the [integration guide](integration/README.md) for test profiles, installation, and catalog packaging.
 
 ## Build and test
 

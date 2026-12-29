@@ -1,4 +1,5 @@
 mod context_menu;
+mod desktop_files;
 mod desktop_icons;
 mod desktops;
 mod features;
@@ -358,6 +359,7 @@ struct App {
     desktop_rx: mpsc::Receiver<desktops::Desktops>,
     desktop_pending: bool,
     desktop_watch: bool,
+    desktop_files: desktop_files::DesktopFiles,
     desktop_icons: desktop_icons::DesktopIcons,
     daily_backup: bool,
     backup_date: Option<String>,
@@ -457,6 +459,7 @@ impl App {
             desktop_rx,
             desktop_pending: false,
             desktop_watch: false,
+            desktop_files: desktop_files::DesktopFiles::default(),
             desktop_icons,
             daily_backup: false,
             backup_date: None,
@@ -596,11 +599,15 @@ impl App {
         self.folders.get(source).is_some_and(|folder| {
             folder.scanned.is_some()
                 && folder.note.is_none()
-                && folder
-                    .entries
-                    .iter()
-                    .all(|entry| entry.hidden && !self.interaction.show_hidden_files)
+                && folder.entries.iter().all(|entry| {
+                    self.entry_is_hidden(matches!(source, Source::Files(_)), entry)
+                        && !self.interaction.show_hidden_files
+                })
         })
+    }
+
+    fn entry_is_hidden(&self, group: bool, entry: &organize::Entry) -> bool {
+        entry.hidden && !(group && self.desktop_files.exposes(&entry.path))
     }
 
     fn undo(&mut self) -> Result<(), String> {
@@ -892,6 +899,7 @@ impl App {
         let selected = tabs.iter().position(|tab| tab.id == active).unwrap_or(0);
         let scroll = self.scroll.get(active).map_or(0, Scroll::pixels);
         let source = self.source(zone);
+        let group = matches!(&source, Some(Source::Files(_)));
         let listing = source.as_ref().and_then(|source| self.folders.get(source));
         let portal = if let Some(Source::Folder(path)) = &source {
             let history = self.portals.get(active);
@@ -918,7 +926,9 @@ impl App {
                 folder
                     .entries
                     .iter()
-                    .filter(|entry| self.interaction.show_hidden_files || !entry.hidden)
+                    .filter(|entry| {
+                        self.interaction.show_hidden_files || !self.entry_is_hidden(group, entry)
+                    })
                     .map(|entry| entry.path.clone())
                     .collect(),
                 folder.note.clone(),
@@ -929,7 +939,7 @@ impl App {
         let hidden_files = listing
             .into_iter()
             .flat_map(|folder| &folder.entries)
-            .filter(|entry| entry.hidden)
+            .filter(|entry| self.entry_is_hidden(group, entry))
             .map(|entry| entry.path.clone())
             .collect();
         let query = self.filters.get(active).cloned().unwrap_or_default();

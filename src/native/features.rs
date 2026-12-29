@@ -109,16 +109,23 @@ impl App {
     }
 
     pub(super) fn peek(&mut self) -> Result<(), String> {
-        let paths = self
+        let app = &*self;
+        let paths = app
             .layout
             .zones
             .iter()
             .filter_map(|zone| {
-                self.source(zone)
-                    .and_then(|source| self.folders.get(&source))
+                let source = app.source(zone)?;
+                Some((
+                    matches!(&source, Source::Files(_)),
+                    app.folders.get(&source)?,
+                ))
             })
-            .flat_map(|folder| &folder.entries)
-            .filter(|entry| self.interaction.show_hidden_files || !entry.hidden)
+            .flat_map(|(group, folder)| {
+                folder.entries.iter().filter(move |entry| {
+                    app.interaction.show_hidden_files || !app.entry_is_hidden(group, entry)
+                })
+            })
             .map(|entry| &entry.path);
         let paths = organize::references(paths);
         let hidden = self.hidden;

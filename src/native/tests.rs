@@ -591,12 +591,40 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         fs::remove_file(publication).unwrap();
         fs::remove_file(hidden_file).unwrap();
 
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0;
+        app.desktop_files = desktop_files::DesktopFiles::for_test(
+            directory.clone(),
+            directory.join("desktop-file-visibility.json"),
+        );
+        let mut appearance = app.layout.appearance();
+        appearance.interaction.hide_grouped_desktop_files = true;
+        app.apply_appearance(appearance).unwrap();
+        assert_ne!(fs::metadata(&source).unwrap().file_attributes() & HIDDEN, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.tick().unwrap();
+            let scanned = app.folders.values().any(|folder| {
+                folder.entries.iter().any(|entry| entry.path == source && entry.hidden)
+            });
+            if scanned {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the group did not observe its file's Hidden attribute");
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let scene = window::scene(owner).unwrap();
+        assert!(scene.paths.contains(&source));
+        assert!(!scene.hidden_files.contains(&source));
+
         drop(app);
+        assert_eq!(fs::metadata(&source).unwrap().file_attributes() & HIDDEN, 0);
         window::destroy(cover, false);
         fs::remove_file(file).unwrap();
         fs::remove_file(source).unwrap();
         fs::remove_file(preview).unwrap();
         fs::remove_dir(nested).unwrap();
+        fs::remove_file(directory.join("desktop-file-visibility.lock")).unwrap();
         fs::remove_dir(directory).unwrap();
         interface::test_cascade();
     })

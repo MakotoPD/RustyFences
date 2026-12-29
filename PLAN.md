@@ -19,6 +19,7 @@
 - Group drops and saved layouts normalize local short paths and deduplicate existing local Windows objects by file ID. Reparse-point entries retain their own identity. Unavailable paths keep their spelling.
 - Portal and smart scans use debounced filesystem events and a bounded worker pool. A slower verification scan covers missed notifications, unavailable watches, and age-dependent filters.
 - Windows Hidden attributes are respected by every file view. The optional hidden-file view displays those entries at half opacity.
+- An opt-in mode hides grouped files from the personal desktop by setting the Windows Hidden attribute. Group fences show the files they hide, and a recovery journal lets the add-on restore visibility.
 - Portal drops support native copy and opt-in Shift-move with safe conflict renaming. Opt-in deletion uses the Shell's recycle verb.
 - Icon and thumbnail workers and decoded images have explicit queue and cache limits. [Windows measurements](integration/performance.md)
 - Standalone packages check stable GitHub releases in the background and install a verified x64 or ARM64 update after a clean exit. RustyFiles catalog installs use host-managed updates.
@@ -31,7 +32,7 @@
 
 ## Open decisions
 
-- RustyFiles can hide icons that belong to visible group fences through its desktop view. System-wide handling of desktop icons requires its own integration decision.
+- A host extension point for desktop icon visibility would allow path-based hiding in official RustyFiles builds.
 - Dragging between groups moves references. Dragging out of a fence to another application advertises copy or link.
 - System-wide indexing and Windows file-dialog integration require their own integration work.
 

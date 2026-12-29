@@ -35,7 +35,7 @@ pub(super) fn comparison(path: &Path) -> PathBuf {
     PathBuf::from(encoded.strip_prefix(r"\\?\").unwrap_or(&encoded))
 }
 
-fn local_disk(path: &Path) -> bool {
+pub(super) fn local_disk(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };

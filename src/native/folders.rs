@@ -451,7 +451,11 @@ impl App {
                     Ok(entries) => (entries, None),
                     Err(error) => (Vec::new(), Some(error)),
                 };
-                changed |= first || entries != folder.entries || note != folder.note;
+                let entries_changed = entries != folder.entries;
+                if matches!(result.source, Source::Files(_)) && entries_changed {
+                    self.desktop_files.invalidate();
+                }
+                changed |= first || entries_changed || note != folder.note;
                 folder.entries = entries;
                 folder.note = note;
                 invalidate = true;

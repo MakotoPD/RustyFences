@@ -78,6 +78,30 @@ impl DesktopIcons {
 
 impl App {
     pub(super) fn refresh_desktop_icons(&mut self) {
+        let use_attributes = self.interaction.hide_grouped_desktop_files;
+        let desktop_files = if use_attributes {
+            self.layout
+                .zones
+                .iter()
+                .filter_map(|zone| {
+                    let ZoneContent::Group { items } = &zone.content else {
+                        return None;
+                    };
+                    let owner = self
+                        .layout
+                        .stack(&zone.id)
+                        .map_or(zone.id.as_str(), |stack| stack.owner());
+                    self.is_visible(owner).then_some(items)
+                })
+                .flatten()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = self.desktop_files.update(use_attributes, desktop_files) {
+            eprintln!("RustyFences desktop file visibility: {error}");
+        }
         if !self.interaction.hide_grouped_desktop_icons {
             self.desktop_icons.clear();
             return;
@@ -100,7 +124,8 @@ impl App {
             })
             .flat_map(|folder| &folder.entries)
             .filter(|entry| {
-                entry.path.is_absolute() && (self.interaction.show_hidden_files || !entry.hidden)
+                entry.path.is_absolute()
+                    && (self.interaction.show_hidden_files || !self.entry_is_hidden(true, entry))
             })
             .map(|entry| entry.path.clone())
             .collect();

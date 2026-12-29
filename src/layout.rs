@@ -261,6 +261,7 @@ pub struct Interaction {
     pub file_tooltips: bool,
     pub show_hidden_files: bool,
     pub hide_grouped_desktop_icons: bool,
+    pub hide_grouped_desktop_files: bool,
 }
 
 impl Interaction {
@@ -286,6 +287,7 @@ impl Default for Interaction {
             file_tooltips: true,
             show_hidden_files: false,
             hide_grouped_desktop_icons: false,
+            hide_grouped_desktop_files: false,
         }
     }
 }

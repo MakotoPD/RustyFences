@@ -1,5 +1,7 @@
 use super::{
-    App, Ole, frame_clock,
+    App, Ole,
+    desktop_files::DesktopFiles,
+    frame_clock,
     system::{self, Look},
     updates,
     window::{self, Command},
@@ -102,7 +104,9 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
         let directory = system::config_directory()?;
         match directory.canonicalize() {
             Ok(directory) => directory.join("layout.json"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return DesktopFiles::for_profile(&directory.join("layout.json")).restore();
+            }
             Err(error) => return Err(format!("{}: {error}", directory.display())),
         }
     } else {
@@ -117,18 +121,24 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
     let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
     if matches!(command, Command::PrepareUninstall) {
-        return prepare_uninstall(PCWSTR(class.as_ptr()));
+        prepare_uninstall(PCWSTR(class.as_ptr()))?;
+        return DesktopFiles::for_profile(&path).restore();
     }
     if matches!(
         command,
         Command::ToggleHidden | Command::DesktopClick | Command::Hide | Command::Quit
     ) {
         // SAFETY: The profile-specific controller class is terminated and Win32 only looks it up.
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }
-            && !window::send(hwnd, command)
-            && !matches!(command, Command::DesktopClick)
-        {
-            return Err("The running instance did not accept the request.".into());
+        match unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+            Ok(hwnd) => {
+                if !window::send(hwnd, command) && !matches!(command, Command::DesktopClick) {
+                    return Err("The running instance did not accept the request.".into());
+                }
+            }
+            Err(_) if matches!(command, Command::Quit) => {
+                return DesktopFiles::for_profile(&path).restore();
+            }
+            Err(_) => {}
         }
         return Ok(());
     }
@@ -182,6 +192,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
+    app.desktop_files = DesktopFiles::for_profile(&app.path);
     app.desktop_watch = true;
     app.daily_backup = true;
     app.poll_desktops();

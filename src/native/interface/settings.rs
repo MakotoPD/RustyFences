@@ -81,6 +81,7 @@ enum Choice {
     FileTooltips,
     ShowHiddenFiles,
     HostDesktopIcons,
+    DesktopFileAttributes,
     SnapEdges,
     SnapFences,
     SnapCenter,
@@ -184,6 +185,10 @@ impl Page {
                 (
                     "Hide grouped RustyFiles desktop icons",
                     "hide desktop icons duplicated by fences",
+                ),
+                (
+                    "Hide grouped desktop files using Windows attributes",
+                    "hidden attribute standard desktop icons Explorer RustyFiles",
                 ),
             ],
             Self::Fences => &[
@@ -634,6 +639,9 @@ impl SettingsView {
             Choice::HostDesktopIcons => {
                 names(&ON_OFF, self.draft.interaction.hide_grouped_desktop_icons)
             }
+            Choice::DesktopFileAttributes => {
+                names(&ON_OFF, self.draft.interaction.hide_grouped_desktop_files)
+            }
             Choice::SnapEdges => names(&ON_OFF, self.draft.snapping.monitor_edges),
             Choice::SnapFences => names(&ON_OFF, self.draft.snapping.other_fences),
             Choice::SnapCenter => names(&ON_OFF, self.draft.snapping.center_lines),
@@ -738,6 +746,9 @@ impl SettingsView {
             Choice::ShowHiddenFiles => self.draft.interaction.show_hidden_files = index == 1,
             Choice::HostDesktopIcons => {
                 self.draft.interaction.hide_grouped_desktop_icons = index == 1
+            }
+            Choice::DesktopFileAttributes => {
+                self.draft.interaction.hide_grouped_desktop_files = index == 1
             }
             Choice::SnapEdges => self.draft.snapping.monitor_edges = index == 1,
             Choice::SnapFences => self.draft.snapping.other_fences = index == 1,
@@ -1340,6 +1351,11 @@ impl Render for SettingsView {
                     Choice::HostDesktopIcons,
                     I::Monitor,
                     "Hide grouped RustyFiles desktop icons",
+                ),
+                (
+                    Choice::DesktopFileAttributes,
+                    I::Monitor,
+                    "Hide grouped desktop files using Windows attributes",
                 ),
             ]
             .into_iter()

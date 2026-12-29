@@ -53,6 +53,14 @@ Open **Settings…** from the tray or a fence and choose **Apply** to update all
 - RustyFences reads the host language from `look.json` or from the launcher's `--lang` argument. Polish is available for menus and the main settings controls. Remaining strings and other languages fall back to English.
 - Open **Fence options…** to adjust a fence or tab. The **Fences** settings page controls view, sorting, icon size and spacing, maximum grid columns, file names and alignment, title alignment, font and text size, color, and title icon. Each Details column can be resized or hidden. **Fit height automatically** adjusts the open height to the contents. **Hide when empty** hides a fence when all its tabs are empty. Use **Edit multiple fences** to apply a setting to selected fences or all fences.
 
+## Hide grouped desktop files
+
+On a standard Windows desktop or an unmodified RustyFiles desktop, enable **Hide grouped desktop files using Windows attributes** in **Settings → Interaction**. RustyFences sets the **Hidden** attribute on regular files and shortcuts that are directly on your personal desktop and referenced by a visible group. The files stay in their original locations and appear normally within group fences.
+
+Remove the reference, hide the last fence containing it, turn the option off, or exit RustyFences to restore the file's visibility. After a forced exit, reopening RustyFences reconciles the recorded changes. Running `rustyfences.exe --quit` with the same profile also restores visibility when the app is already closed.
+
+The option applies to files RustyFences hides itself. Existing hidden files follow **Show hidden files** in the add-on. RustyFiles or Explorer can still show a desktop file if its own setting to show hidden files is enabled. The patched RustyFiles host also offers icon-only hiding through **Hide grouped RustyFiles desktop icons**.
+
 ## Create fence in the RustyFiles desktop menu
 
 The RustyFiles patch adds **Create fence** to both desktop background menus when the add-on is installed. It creates a fence at the click position and forwards blank desktop double-clicks to the running add-on. [Desktop patch](../integration/rustyfiles-create-fence.patch) · [Test profile setup](../integration/README.md)
