@@ -17,11 +17,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Controls::{Dialogs::*, MARGINS};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog,
-    IFileDialog, IFileOpenDialog, IFileOperation, IFileSaveDialog, IShellItem, IShellLinkW,
-    SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
-    SLGP_RAWPATH, ShellExecuteExW, ShellExecuteW, ShellLink,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
+    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellLinkW,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH, ShellExecuteExW,
+    ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface, PCWSTR, w};
@@ -126,40 +125,6 @@ fn work_area(monitor: HMONITOR) -> Bounds {
         } else {
             virtual_screen()
         }
-    }
-}
-
-pub fn copy_paths(paths: &[PathBuf], destination: &Path) -> Result<(), String> {
-    let copy = || -> windows::core::Result<bool> {
-        let item = |path: &Path| -> windows::core::Result<IShellItem> {
-            let name = wide(path);
-            // SAFETY: The caller initialized COM. Windows reads the live terminated path.
-            unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }
-        };
-        let destination = item(destination)?;
-        // SAFETY: This COM apartment owns the operation and the live shell item interfaces.
-        // CopyItem queues each request before the operation executes the copies.
-        unsafe {
-            let operation: IFileOperation =
-                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-            operation.SetOperationFlags(FOF_RENAMEONCOLLISION | FOFX_ADDUNDORECORD)?;
-            for path in paths {
-                operation.CopyItem(&item(path)?, &destination, PCWSTR::null(), None)?;
-            }
-            operation.PerformOperations()?;
-            Ok(!operation.GetAnyOperationsAborted()?.as_bool())
-        }
-    };
-    match copy() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!(
-            "Windows did not finish copying every item into {}.",
-            destination.display()
-        )),
-        Err(error) => Err(format!(
-            "Could not copy items into {}. {error}",
-            destination.display()
-        )),
     }
 }
 

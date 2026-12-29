@@ -1,3 +1,4 @@
+use super::file_operations::Operation;
 use super::selection::Modifiers;
 use super::system::{cursor, wide};
 use super::view::{self, DropMode, Scene};
@@ -10,11 +11,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ScreenToClient};
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
+};
+use windows::Win32::System::DataExchange::{COPYDATASTRUCT, RegisterClipboardFormatW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{
+    MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -69,7 +75,12 @@ pub enum Event {
     FinishName(HWND, bool),
     Drop(HWND, Option<String>, Vec<PathBuf>),
     MoveDrop(String, String, Vec<PathBuf>),
-    CopyDrop(String, Vec<PathBuf>),
+    PortalDrop {
+        id: String,
+        folder: PathBuf,
+        items: Vec<PathBuf>,
+        operation: Operation,
+    },
     Refresh,
     GlassPaintFailed(HWND),
 }
@@ -85,6 +96,7 @@ pub enum Key {
     Forward,
     Up,
     Rename,
+    RecycleSelection,
     Escape,
     SelectAll,
     CopySelection,
@@ -105,6 +117,7 @@ thread_local! {
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     static GUIDE_PAINT: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
     static DRAG_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+    static INTERNAL_DRAG: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn scene(hwnd: HWND) -> Option<Rc<Scene>> {
@@ -421,6 +434,7 @@ unsafe extern "system" fn surface_proc(
                 (VK_APPS, _, _) => Some(Key::ContextForSelection),
                 (VK_F10, false, _) if held(VK_SHIFT) => Some(Key::ContextForSelection),
                 (VK_F2, false, false) => Some(Key::Rename),
+                (VK_DELETE, false, false) if !held(VK_SHIFT) => Some(Key::RecycleSelection),
                 (VK_F6, false, false) => Some(Key::NextFence(held(VK_SHIFT))),
                 (VK_TAB, true, _) => Some(Key::Cycle(held(VK_SHIFT))),
                 (VK_LEFT, _, true) => Some(Key::Back),
@@ -791,21 +805,34 @@ struct FenceDrop {
 }
 
 impl FenceDrop_Impl {
-    fn set_effect(&self, effect: *mut DROPEFFECT, mode: Option<DropMode>) -> bool {
-        if effect.is_null() {
-            return false;
-        }
-        // SAFETY: IDropTarget supplies a valid in/out effect pointer for this callback.
-        unsafe {
-            let available = *effect;
-            *effect = match mode.filter(|_| self.supported.get()) {
-                Some(DropMode::Reference) if available.0 & DROPEFFECT_LINK.0 != 0 => {
-                    DROPEFFECT_LINK
+    fn feedback(
+        &self,
+        mode: Option<&DropMode>,
+        keys: MODIFIERKEYS_FLAGS,
+        available: DROPEFFECT,
+    ) -> DROPEFFECT {
+        let offers = |effect: DROPEFFECT| available.0 & effect.0 != 0;
+        match mode.filter(|_| self.supported.get()) {
+            Some(DropMode::Reference) if offers(DROPEFFECT_LINK) => DROPEFFECT_LINK,
+            Some(DropMode::Portal { allow_move, .. }) if keys.contains(MK_SHIFT) => {
+                if *allow_move && offers(DROPEFFECT_MOVE) {
+                    DROPEFFECT_MOVE
+                } else if *allow_move && INTERNAL_DRAG.get() && offers(DROPEFFECT_COPY) {
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
                 }
-                Some(_) => DROPEFFECT(available.0 & DROPEFFECT_COPY.0),
-                None => DROPEFFECT_NONE,
-            };
-            *effect != DROPEFFECT_NONE
+            }
+            Some(_) if offers(DROPEFFECT_COPY) => DROPEFFECT_COPY,
+            _ => DROPEFFECT_NONE,
+        }
+    }
+
+    fn update_feedback(&self, point: &POINTL, keys: MODIFIERKEYS_FLAGS, effect: *mut DROPEFFECT) {
+        // SAFETY: The IDropTarget caller supplies its writable in/out pointer for this callback.
+        if let Some(effect) = unsafe { effect.as_mut() } {
+            let tab = self.tab(point);
+            *effect = self.feedback(tab.as_ref().map(|(_, mode)| mode), keys, *effect);
         }
     }
 
@@ -819,7 +846,7 @@ impl FenceDrop_Impl {
         );
         scene(self.hwnd)?
             .drop_tab(view::client(self.hwnd), point.x, point.y)
-            .map(|(tab, mode)| (tab.to_owned(), mode))
+            .map(|(tab, mode)| (tab.to_owned(), mode.clone()))
     }
 }
 
@@ -827,7 +854,7 @@ impl IDropTarget_Impl for FenceDrop_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
@@ -836,17 +863,17 @@ impl IDropTarget_Impl for FenceDrop_Impl {
             data.as_ref()
                 .is_some_and(|data| unsafe { data.QueryGetData(&format()).is_ok() }),
         );
-        self.set_effect(effect, self.tab(point).map(|(_, mode)| mode));
+        self.update_feedback(point, keys, effect);
         Ok(())
     }
 
     fn DragOver(
         &self,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.set_effect(effect, self.tab(point).map(|(_, mode)| mode));
+        self.update_feedback(point, keys, effect);
         Ok(())
     }
 
@@ -862,35 +889,95 @@ impl IDropTarget_Impl for FenceDrop_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        // SAFETY: OLE supplies a writable pointer for this Drop call. Clear it before
+        // reading source data, which can fail or trigger callbacks.
+        let Some(effect) = (unsafe { effect.as_mut() }) else {
+            self.supported.set(false);
+            return Ok(());
+        };
         let tab = self.tab(point);
-        let accepted = self.set_effect(effect, tab.as_ref().map(|(_, mode)| *mode));
+        let feedback = self.feedback(tab.as_ref().map(|(_, mode)| mode), keys, *effect);
+        *effect = DROPEFFECT_NONE;
         self.supported.set(false);
-        if !accepted {
+        if feedback == DROPEFFECT_NONE {
             return Ok(());
         }
-        let paths = file_paths(
-            data.as_ref()
-                .ok_or(windows::core::Error::from_hresult(E_POINTER))?,
-        )?;
-        if paths.is_empty() {
-            self.set_effect(effect, None);
-        } else {
+        let data = data
+            .as_ref()
+            .ok_or(windows::core::Error::from_hresult(E_POINTER))?;
+        let paths = file_paths(data)?;
+        if !paths.is_empty() {
             let origin = if keys.contains(MK_CONTROL) {
                 None
             } else {
                 DRAG_ORIGIN.with_borrow(Clone::clone)
             };
             match (origin, tab) {
-                (_, Some((target, DropMode::Copy))) => queue(Event::CopyDrop(target, paths)),
+                (_, Some((id, DropMode::Portal { folder, .. }))) => {
+                    let operation = if keys.contains(MK_SHIFT) {
+                        // The portal owns the move. Never ask the source to delete its original.
+                        acknowledge_target_move(data);
+                        Operation::Move
+                    } else {
+                        *effect = DROPEFFECT_COPY;
+                        Operation::Copy
+                    };
+                    queue(Event::PortalDrop {
+                        id,
+                        folder,
+                        items: paths,
+                        operation,
+                    });
+                }
                 (Some(source), Some((target, DropMode::Reference))) if source != target => {
+                    *effect = feedback;
                     queue(Event::MoveDrop(source, target, paths))
                 }
                 (Some(_), _) => {}
-                (_, tab) => queue(Event::Drop(self.hwnd, tab.map(|(target, _)| target), paths)),
+                (_, tab) => {
+                    *effect = feedback;
+                    queue(Event::Drop(self.hwnd, tab.map(|(target, _)| target), paths));
+                }
             }
             wake(self.hwnd);
         }
         Ok(())
+    }
+}
+
+fn acknowledge_target_move(data: &IDataObject) {
+    // SAFETY: The clipboard format name is static. A locked HGLOBAL provides a writable DWORD.
+    // SetData with fRelease=false leaves ownership here, including when the source rejects it.
+    unsafe {
+        let Ok(cf_format) = u16::try_from(RegisterClipboardFormatW(w!("Performed DropEffect")))
+        else {
+            return;
+        };
+        if cf_format == 0 {
+            return;
+        }
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>()) else {
+            return;
+        };
+        let mut medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            ..Default::default()
+        };
+        medium.u.hGlobal = memory;
+        let value = GlobalLock(memory).cast::<u32>();
+        if !value.is_null() {
+            value.write(DROPEFFECT_NONE.0);
+            let _ = GlobalUnlock(memory);
+            let _ = data.SetData(
+                &FORMATETC {
+                    cfFormat: cf_format,
+                    ..format()
+                },
+                &medium,
+                false,
+            );
+        }
+        ReleaseStgMedium(&mut medium);
     }
 }
 
@@ -987,6 +1074,7 @@ pub fn drag_files(data: &IDataObject, origin: Option<String>) -> windows::core::
     let source: IDropSource = FileDrag.into();
     let mut effect = DROPEFFECT_NONE;
     DRAG_ORIGIN.set(origin);
+    INTERNAL_DRAG.set(true);
     // SAFETY: Called after a pointer press on the OLE-initialized UI thread. The interfaces and
     // writable result remain live throughout this synchronous copy-or-link operation.
     let result = unsafe {
@@ -998,5 +1086,6 @@ pub fn drag_files(data: &IDataObject, origin: Option<String>) -> windows::core::
         )
     };
     DRAG_ORIGIN.set(None);
+    INTERNAL_DRAG.set(false);
     result.ok()
 }

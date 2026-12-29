@@ -29,10 +29,10 @@ pub struct Tab {
     pub drop_mode: Option<DropMode>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DropMode {
     Reference,
-    Copy,
+    Portal { folder: PathBuf, allow_move: bool },
 }
 
 #[derive(Clone)]
@@ -610,7 +610,7 @@ impl Scene {
             .saturating_add(px(10, self.dpi))
     }
 
-    pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<(&str, DropMode)> {
+    pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<(&str, &DropMode)> {
         if self.compact.is_some() {
             return None;
         }
@@ -619,7 +619,7 @@ impl Scene {
             _ => self.active,
         };
         let tab = self.tabs.get(index)?;
-        tab.drop_mode.map(|mode| (tab.id.as_str(), mode))
+        tab.drop_mode.as_ref().map(|mode| (tab.id.as_str(), mode))
     }
 }
 

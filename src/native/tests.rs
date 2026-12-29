@@ -439,15 +439,20 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(scene.tabs[scene.active].drop_mode, None);
         app.action(group, Action::PortalCopyDrop).unwrap();
         let scene = window::scene(group).unwrap();
-        assert_eq!(scene.tabs[scene.active].drop_mode, Some(DropMode::Copy));
+        assert_eq!(scene.tabs[scene.active].drop_mode, Some(DropMode::Portal {
+            folder: nested.clone(), allow_move: false,
+        }));
         let existing = nested.join(source.file_name().unwrap());
         fs::write(&existing, "keep this file").unwrap();
         let before: HashSet<_> = fs::read_dir(&nested).unwrap()
             .map(|entry| entry.unwrap().path()).collect();
-        app.handle(Event::CopyDrop(portal.clone(), vec![source.clone()])).unwrap();
-        let (destination, result) = app.portal_copy_rx.recv_timeout(Duration::from_secs(8)).unwrap();
-        assert_eq!(destination, nested);
-        result.unwrap();
+        app.handle(Event::PortalDrop {
+            id: portal.clone(), folder: nested.clone(), items: vec![source.clone()],
+            operation: file_operations::Operation::Copy,
+        }).unwrap();
+        let outcome = app.portal_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(outcome.folder, nested);
+        outcome.result.unwrap();
         assert_eq!(fs::read_to_string(&existing).unwrap(), "keep this file");
         assert_eq!(fs::read_to_string(&source).unwrap(), "a file in the test profile");
         let copied = fs::read_dir(&nested).unwrap().map(|entry| entry.unwrap().path())
@@ -455,6 +460,36 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert_eq!(fs::read_to_string(&copied).unwrap(), fs::read_to_string(&source).unwrap());
         fs::remove_file(existing).unwrap();
         fs::remove_file(copied).unwrap();
+        let moving = source.with_file_name("move fixture.txt");
+        fs::write(&moving, "move source").unwrap();
+        let conflict = nested.join(moving.file_name().unwrap());
+        fs::write(&conflict, "preserve destination").unwrap();
+        app.action(group, Action::PortalMoveDrop).unwrap();
+        app.handle(Event::PortalDrop {
+            id: portal.clone(), folder: nested.clone(), items: vec![moving.clone()],
+            operation: file_operations::Operation::Move,
+        }).unwrap();
+        app.portal_rx.recv_timeout(Duration::from_secs(8)).unwrap().result.unwrap();
+        assert!(!moving.exists());
+        assert_eq!(fs::read_to_string(&conflict).unwrap(), "preserve destination");
+        let moved = fs::read_dir(&nested).unwrap().filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| fs::read_to_string(path).as_deref().is_ok_and(|text| text == "move source"))
+            .expect("Windows should move the source under an unoccupied name");
+        fs::remove_file(moved).unwrap();
+        app.action(group, Action::PortalRecycle).unwrap();
+        app.action(group, Action::RecycleItems(vec![source.clone(), conflict.clone()])).unwrap();
+        match app.portal_rx.recv_timeout(Duration::from_secs(8)).unwrap().result {
+            Ok(()) => assert!(!conflict.exists()),
+            Err(error) => {
+                eprintln!("Windows could not recycle the fixture: {error}");
+                assert_eq!(fs::read_to_string(&conflict).unwrap(), "preserve destination");
+                fs::remove_file(conflict).unwrap();
+            }
+        }
+        assert!(source.is_file(), "a portal must never recycle items from outside its folder");
+        app.undo().unwrap();
+        app.undo().unwrap();
         app.undo().unwrap();
         app.undo().unwrap();
         assert!(app.layout.stack(&empty_id).is_none());

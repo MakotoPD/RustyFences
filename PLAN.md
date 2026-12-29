@@ -4,7 +4,7 @@
 
 - Windows desktop fences with saved positions and appearance. At a monitor edge, a fence collapses to its title bar and expands on hover.
 - Tab stacks that preserve each fence's contents, icon, and color. The add-on's appearance settings apply one material and title-bar opacity to all fences.
-- Manual groups of references and read-only folder portals. Dropping an item onto a group adds a reference to the layout.
+- Manual groups of references and folder portals with opt-in file operations. Dropping an item onto a group adds a reference to the layout.
 - A RustyFiles desktop menu command that creates a fence at the click position. The **Draw fence** tray command creates a fence from a rectangle drawn with the left mouse button.
 - A separate add-on process, a layout stored in the user's profile, and an x64 ZIP package. [RustyFiles add-on documentation](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md)
 
@@ -19,7 +19,7 @@
 - Group drops and saved layouts normalize local short paths and deduplicate existing local Windows objects by file ID. Reparse-point entries retain their own identity. Unavailable paths keep their spelling.
 - Portal and smart scans use debounced filesystem events and a bounded worker pool. A slower verification scan covers missed notifications, unavailable watches, and age-dependent filters.
 - Windows Hidden attributes are respected by every file view. The optional hidden-file view displays those entries at half opacity.
-- Portal copy is available. Shift-move and recycle-only deletion follow the approved policy once their native workflows are verified.
+- Portal drops support native copy and opt-in Shift-move with safe conflict renaming. Opt-in deletion uses the Shell's recycle verb.
 
 ## Before submitting to the catalog
 
@@ -30,7 +30,7 @@
 ## Open decisions
 
 - RustyFiles can hide icons that belong to visible group fences through its desktop view. System-wide handling of desktop icons requires its own integration decision.
-- Dragging between groups moves references. Agree on file operations for dragging onto the desktop or into a folder portal, including conflict handling.
+- Dragging between groups moves references. Dragging out of a fence to another application advertises copy or link.
 - System-wide indexing and Windows file-dialog integration require their own integration work.
 
 ## Code
@@ -59,7 +59,7 @@ The comparison follows `docs/FEATURES.md` at revision `7301651` of the upstream 
 | --- | --- | --- |
 | Desktop and fences | Desktop menu creation, opt-in icon ownership in the patched RustyFiles desktop view, draw-to-create, assisted desktop or folder organization, snap, alignment guides, optional overlap prevention for single fences, temporary push under hover previews, lock, fit, adjustable roll and hover behavior, quick hide, virtual desktops, Peek, auto-height, auto-hide, group selection and movement, and swapping layouts between connected displays | Automatic first-run onboarding, desktop marquee during normal desktop use, collision handling for group movement, and desktop and virtual desktop transition options |
 | Views and appearance | Grid, List and Details, date grouping, folders-first sorting, adjustable and individually hideable Details columns, thumbnails and labels, title icons, tint, shared material and opacity, scrollbars, per-fence typography and alignment, icon spacing, and maximum grid columns | Extra palettes, resize reflow animations, and per-state appearance options |
-| Tabs and folders | Stack, detach, reorder, keyboard cycling, optional hover switching, reference drops on tabs, optional native copy drops on folder fences or tabs, folder navigation, opening a folder in another tab, and type-to-filter | Tab rail positions and portal file operations beyond copies |
+| Tabs and folders | Stack, detach, reorder, keyboard cycling, optional hover switching, reference drops on tabs, optional native copy and Shift-move drops, recycle-only deletion, folder navigation, opening a folder in another tab, and type-to-filter | Tab rail positions |
 | Item handling | File selection and marquee, keyboard navigation and focus between fences, file tooltips, clipboard, drag copies and links, batch reference moves and removals, properties, containing folders, Windows classic file menu, file and folder renames with undo/redo, and Space to preview through Seer or QuickLook | Shell actions integrated into the themed menus, file-operation and undo coverage beyond rename, and navigation within open external previews |
 | Rules, search and smart fences | Reference routing, rule editor and priority, name, wildcard, file type, size, age and shortcut target predicates, editable smart searches and result limits, filter and Peek search | Everything and pinyin indexing and system dialog navigation |
 | Settings, profiles and CLI | Appearance, Liquid Glass, snapping and interaction settings, searchable settings, batch fence appearance and behavior, JSON import/export, snapshots, automatic backups, display swaps and manual display profiles, CLI visibility controls, and JSON inspection | Complete command and schema coverage, migration, automatic profile switching with stable monitor identities, plus RustyFiles catalog options for startup and update behavior |

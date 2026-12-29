@@ -138,6 +138,10 @@ pub struct Style {
     pub grid_columns: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub portal_copy_drop: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub portal_move_drop: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub portal_recycle: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details_width: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]

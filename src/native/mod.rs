@@ -1,6 +1,7 @@
 mod desktop_icons;
 mod desktops;
 mod features;
+mod file_operations;
 mod folders;
 mod frame_clock;
 mod glass;
@@ -37,7 +38,7 @@ use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, atomic::AtomicBool, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use system::{Look, cursor, dpi, px};
 use view::{DropMode, HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
@@ -414,8 +415,6 @@ struct Drawing {
     select: bool,
 }
 
-type PortalCopyResult = (PathBuf, Result<(), String>);
-
 #[derive(Clone, Copy)]
 enum Navigate {
     Back,
@@ -466,6 +465,9 @@ enum Action {
     OrganizeFolder,
     EditSmart,
     PortalCopyDrop,
+    PortalMoveDrop,
+    PortalRecycle,
+    RecycleItems(Vec<PathBuf>),
     ToggleEmptyFences,
     Undo,
     Redo,
@@ -557,8 +559,9 @@ struct App {
     next_id: u64,
     folders: HashMap<Source, folders::Folder>,
     folder_engine: folders::FolderEngine,
-    portal_copy_tx: mpsc::Sender<PortalCopyResult>,
-    portal_copy_rx: mpsc::Receiver<PortalCopyResult>,
+    portal_tx: mpsc::Sender<file_operations::Outcome>,
+    portal_rx: mpsc::Receiver<file_operations::Outcome>,
+    portal_busy: Arc<AtomicBool>,
     desktop_suggestions: Option<organizer_ui::PendingSuggestions>,
 }
 
@@ -594,7 +597,7 @@ impl App {
         host_look: Look,
         look_file: system::LookFile,
     ) -> Self {
-        let (portal_copy_tx, portal_copy_rx) = mpsc::channel();
+        let (portal_tx, portal_rx) = mpsc::channel();
         let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
         let appearance = layout.appearance();
@@ -654,8 +657,9 @@ impl App {
             next_id: 1,
             folders: HashMap::new(),
             folder_engine: folders::FolderEngine::default(),
-            portal_copy_tx,
-            portal_copy_rx,
+            portal_tx,
+            portal_rx,
+            portal_busy: Arc::new(AtomicBool::new(false)),
             desktop_suggestions: None,
         }
     }
@@ -1053,7 +1057,13 @@ impl App {
                 drop_mode: match &zone.content {
                     ZoneContent::Group { .. } => Some(DropMode::Reference),
                     ZoneContent::Folder { .. } if zone.style.portal_copy_drop => {
-                        Some(DropMode::Copy)
+                        match self.source(zone) {
+                            Some(Source::Folder(folder)) => Some(DropMode::Portal {
+                                folder,
+                                allow_move: zone.style.portal_move_drop,
+                            }),
+                            _ => None,
+                        }
                     }
                     _ => None,
                 },
@@ -1842,7 +1852,14 @@ impl App {
                     self.action(hwnd, Action::MoveReferences { paths, target })?;
                 }
             }
-            Event::CopyDrop(target, paths) => self.copy_into_portal(&target, paths),
+            Event::PortalDrop {
+                id,
+                folder,
+                items,
+                operation,
+            } => {
+                self.portal_operation(&id, folder, items, operation)?;
+            }
             Event::Key(hwnd, key) => {
                 self.tooltip.reset();
                 self.key(hwnd, key)?;
@@ -2048,7 +2065,7 @@ impl App {
                 let p = window::local(panel.hwnd, point);
                 let scene = window::scene(panel.hwnd)?;
                 let (id, mode) = scene.drop_tab(view::client(panel.hwnd), p.x, p.y)?;
-                if mode != DropMode::Reference {
+                if !matches!(mode, DropMode::Reference) {
                     return None;
                 }
                 (id != drag.id).then(|| id.to_owned())
@@ -2502,6 +2519,13 @@ impl App {
                 Mark::Open,
                 Action::ShellMenu(paths.clone()),
             ));
+            if scene.portal.is_some() && style.portal_recycle {
+                rows.push(Row::item(
+                    "Move to Recycle Bin",
+                    Mark::Remove,
+                    Action::RecycleItems(paths.clone()),
+                ));
+            }
             if !scene.folder {
                 rows.push(Row::item(
                     if paths.len() > 1 {
@@ -2550,6 +2574,20 @@ impl App {
                 Mark::Stack,
                 style.portal_copy_drop,
                 Action::PortalCopyDrop,
+            ));
+            if style.portal_copy_drop {
+                rows.push(Row::choice(
+                    "Allow Shift-drag to move files",
+                    Mark::Stack,
+                    style.portal_move_drop,
+                    Action::PortalMoveDrop,
+                ));
+            }
+            rows.push(Row::choice(
+                "Enable Move to Recycle Bin",
+                Mark::Remove,
+                style.portal_recycle,
+                Action::PortalRecycle,
             ));
             if portal.back {
                 rows.push(Row::item(
@@ -2881,6 +2919,20 @@ impl App {
             Action::ItemProperties(path) => return system::file_properties(hwnd, &path),
             Action::ShellMenu(paths) => return shell_menu::open(hwnd, cursor(), &paths),
             Action::RenameItem(path) => return self.rename_item(path),
+            Action::RecycleItems(items) => {
+                if let Some(scene) = window::scene(hwnd)
+                    && let Some(portal) = &scene.portal
+                {
+                    let id = &scene.tabs[scene.active].id;
+                    return self.portal_operation(
+                        id,
+                        portal.path.clone(),
+                        items,
+                        file_operations::Operation::Recycle,
+                    );
+                }
+                return Ok(());
+            }
             Action::OpenFolderTab(path) => return self.open_folder_tab(hwnd, path),
             Action::SwapDisplays(first, second) => return self.swap_displays(first, second),
             Action::SaveDisplayProfile => return self.display_profile(hwnd, true),
@@ -3010,6 +3062,11 @@ impl App {
                 return Ok(());
             }
             Action::Quit => {
+                if self.portal_busy.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(
+                        "Finish or cancel the Windows file operation before exiting.".into(),
+                    );
+                }
                 if self.dirty {
                     self.save()?;
                 }
@@ -3252,6 +3309,12 @@ impl App {
                 Action::PortalCopyDrop if matches!(zone.content, ZoneContent::Folder { .. }) => {
                     zone.style.portal_copy_drop = !zone.style.portal_copy_drop;
                 }
+                Action::PortalMoveDrop if matches!(zone.content, ZoneContent::Folder { .. }) => {
+                    zone.style.portal_move_drop = !zone.style.portal_move_drop;
+                }
+                Action::PortalRecycle if matches!(zone.content, ZoneContent::Folder { .. }) => {
+                    zone.style.portal_recycle = !zone.style.portal_recycle;
+                }
                 Action::Folder => {
                     if let Some(path) = system::pick_folder(hwnd) {
                         zone.content = ZoneContent::Folder { path };
@@ -3376,12 +3439,12 @@ impl App {
         }
         let mut refresh = icons::collect() | self.tick_scripts(now);
         self.finish_organization()?;
-        while let Ok((path, result)) = self.portal_copy_rx.try_recv() {
-            if let Some(folder) = self.folders.get_mut(&Source::Folder(path)) {
+        while let Ok(outcome) = self.portal_rx.try_recv() {
+            if let Some(folder) = self.folders.get_mut(&Source::Folder(outcome.folder)) {
                 folder.invalidate();
             }
             self.refresh_folders();
-            if let Err(error) = result {
+            if let Err(error) = outcome.result {
                 report(Some(self.control), &error);
             }
         }

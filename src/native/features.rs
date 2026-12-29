@@ -298,6 +298,12 @@ impl App {
                 Ok(())
             }
             window::Key::PasteReferences => self.action(hwnd, Action::PasteReferences),
+            window::Key::RecycleSelection => {
+                if let Some(scene) = window::scene(hwnd).filter(|scene| scene.compact.is_none()) {
+                    return self.action(hwnd, Action::RecycleItems(scene.selected_paths()));
+                }
+                Ok(())
+            }
             window::Key::Escape => {
                 if self.drawing.is_some()
                     || self.drag.is_some()
@@ -933,41 +939,6 @@ impl App {
         self.layout.select(&id);
         self.reconcile()?;
         self.save()
-    }
-
-    pub(super) fn copy_into_portal(&self, id: &str, paths: Vec<PathBuf>) {
-        let Some(zone) = self
-            .layout
-            .zone(id)
-            .filter(|zone| zone.style.portal_copy_drop)
-        else {
-            return;
-        };
-        let Some(Source::Folder(path)) = self.source(zone) else {
-            return;
-        };
-        let mut unique = HashSet::new();
-        let paths: Vec<_> = paths
-            .into_iter()
-            .filter(|item| item.is_absolute() && unique.insert(item.clone()))
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        let tx = self.portal_copy_tx.clone();
-        std::thread::spawn(move || {
-            // SAFETY: The fresh worker owns this STA. Ole keeps it alive for all Shell calls.
-            let result = match unsafe { OleInitialize(None) } {
-                Ok(()) => {
-                    let _ole = Ole;
-                    system::copy_paths(&paths, &path)
-                }
-                Err(error) => Err(format!(
-                    "Could not initialize the Windows copy operation. {error}"
-                )),
-            };
-            let _ = tx.send((path, result));
-        });
     }
 
     pub(super) fn display_menu() -> Option<Row<Action>> {
