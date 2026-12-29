@@ -84,6 +84,7 @@ pub struct Scene {
     pub query: String,
     pub details: Vec<FileDetails>,
     pub hidden_files: HashSet<PathBuf>,
+    pub directories: HashSet<PathBuf>,
     pub sections: Vec<ItemSection>,
     pub locked: bool,
     pub fence_selected: bool,
@@ -1421,6 +1422,8 @@ pub fn paint_fence(
         }
         for (index, tile) in grid.visible(viewport, top) {
             let path = &scene.paths[index];
+            let directory = scene.directories.contains(path);
+            let preview = !directory && icons::thumbnail(path);
             let hidden = scene.hidden_files.contains(path);
             let opacity = if hidden { 128 } else { 255 };
             let file_label = if !hidden {
@@ -1475,7 +1478,6 @@ pub fn paint_fence(
                 );
             }
             if scene.style.item_view == ItemView::Grid {
-                let preview = icons::thumbnail(path);
                 let logical_edge = match (scene.look.compact_items, preview) {
                     (true, false) => 32,
                     (false, false) => 38,
@@ -1490,7 +1492,7 @@ pub fn paint_fence(
                     .clamp(24, 96);
                 let size = p(logical_edge).min(tile.width);
                 let icon = at(x + (tile.width - size) / 2, p(5), size, size);
-                images.add_with_opacity(icon, path, preview, opacity);
+                images.add_item(icon, path, preview, directory, opacity);
                 let name = at(
                     x + p(3),
                     size + p(7),
@@ -1518,10 +1520,11 @@ pub fn paint_fence(
                         },
                     );
                 }
-                images.add_with_opacity(
+                images.add_item(
                     at(x + p(6), (row_height - p(18)) / 2, p(18), p(18)),
                     path,
-                    icons::thumbnail(path),
+                    preview,
+                    directory,
                     opacity,
                 );
                 if scene.show_names {

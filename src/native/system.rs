@@ -249,8 +249,22 @@ pub fn color(rgb: [u8; 3]) -> COLORREF {
     COLORREF(u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]))
 }
 
+pub const COLOR_PRESETS: [([u8; 3], &str); 8] = [
+    ([105, 118, 135], "Slate"),
+    ([198, 76, 80], "Red"),
+    ([223, 123, 51], "Orange"),
+    ([207, 165, 53], "Yellow"),
+    ([69, 150, 88], "Green"),
+    ([47, 151, 148], "Teal"),
+    ([55, 116, 210], "Blue"),
+    ([142, 100, 203], "Purple"),
+];
+
 pub fn pick_color(hwnd: HWND, initial: [u8; 3]) -> Option<[u8; 3]> {
-    let mut custom = [COLORREF(0); 16];
+    let mut custom = [color(initial); 16];
+    for (entry, (rgb, _)) in custom.iter_mut().zip(COLOR_PRESETS) {
+        *entry = color(rgb);
+    }
     let mut options = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: hwnd,

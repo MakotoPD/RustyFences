@@ -264,6 +264,7 @@ enum Action {
     AutoIcon,
     NoIcon,
     Color,
+    PresetColor([u8; 3]),
     ResetColor,
     View(ItemView),
     Names(Option<bool>),
@@ -381,6 +382,8 @@ struct App {
     folder_engine: folders::FolderEngine,
     portal_tx: mpsc::Sender<file_operations::Outcome>,
     portal_rx: mpsc::Receiver<file_operations::Outcome>,
+    settings_tx: mpsc::Sender<interface::SettingsEvent>,
+    settings_rx: mpsc::Receiver<interface::SettingsEvent>,
     portal_busy: Arc<AtomicBool>,
     exit_pending: bool,
     desktop_suggestions: Option<organizer_ui::PendingSuggestions>,
@@ -420,6 +423,7 @@ impl App {
         look_file: system::LookFile,
     ) -> Self {
         let (portal_tx, portal_rx) = mpsc::channel();
+        let (settings_tx, settings_rx) = mpsc::channel();
         let (desktop_tx, desktop_rx) = mpsc::channel();
         let now = Instant::now();
         let appearance = layout.appearance();
@@ -482,6 +486,8 @@ impl App {
             folder_engine: folders::FolderEngine::default(),
             portal_tx,
             portal_rx,
+            settings_tx,
+            settings_rx,
             portal_busy: Arc::new(AtomicBool::new(false)),
             exit_pending: false,
             desktop_suggestions: None,
@@ -958,6 +964,12 @@ impl App {
             .filter(|entry| self.entry_is_hidden(group, entry))
             .map(|entry| entry.path.clone())
             .collect();
+        let directories = listing
+            .into_iter()
+            .flat_map(|folder| &folder.entries)
+            .filter(|entry| entry.folder)
+            .map(|entry| entry.path.clone())
+            .collect();
         let query = self.filters.get(active).cloned().unwrap_or_default();
         if !query.is_empty() {
             paths.retain(|path| {
@@ -1127,6 +1139,7 @@ impl App {
             query,
             details,
             hidden_files,
+            directories,
             sections,
             locked: self.layout.zone(&panel.id).is_some_and(|zone| zone.locked),
             fence_selected: self.selected_fences.contains(&panel.id),
@@ -2451,31 +2464,17 @@ impl App {
                         style: zone.style,
                         title_icon: zone.title_icon.clone(),
                         font: zone.font.clone(),
+                        portal: matches!(&zone.content, ZoneContent::Folder { .. }),
                     })
                     .collect();
-                if let Some(settings) = interface::settings(
+                return interface::settings(
                     self.layout.appearance(),
                     &self.host_look,
                     self.look_file.available(),
                     fences,
                     current,
-                ) {
-                    for fence in settings.fences {
-                        if let Some(zone) = self.layout.zone_mut(&fence.id) {
-                            if zone.style.item_view != fence.style.item_view
-                                || zone.style.group_by_date != fence.style.group_by_date
-                            {
-                                self.scroll.remove(&fence.id);
-                            }
-                            zone.style = fence.style;
-                            zone.title_icon = fence.title_icon;
-                            zone.font = fence.font;
-                        }
-                    }
-                    self.refresh_folders();
-                    self.apply_appearance(settings.appearance)?;
-                }
-                return Ok(());
+                    self.settings_tx.clone(),
+                );
             }
             Action::Quit => {
                 if self.portal_busy.load(std::sync::atomic::Ordering::Acquire) {
@@ -2714,6 +2713,7 @@ impl App {
                         zone.style.color = Some(color);
                     }
                 }
+                Action::PresetColor(color) => zone.style.color = Some(color),
                 Action::ResetColor => zone.style.color = None,
                 Action::View(view) => {
                     if zone.style.item_view != view {
@@ -2782,6 +2782,51 @@ impl App {
         self.save()
     }
 
+    fn apply_settings(&mut self, settings: interface::SettingsResult) -> Result<(), String> {
+        let appearance = settings.merge_appearance(self.layout.appearance());
+        for (base, draft) in settings.fences {
+            if let Some(zone) = self.layout.zone_mut(&draft.id) {
+                let old = zone.style;
+                let is_portal = matches!(&zone.content, ZoneContent::Folder { .. });
+                draft.merge(
+                    &base,
+                    &mut zone.style,
+                    &mut zone.title_icon,
+                    &mut zone.font,
+                    is_portal,
+                );
+                if old.item_view != zone.style.item_view
+                    || old.group_by_date != zone.style.group_by_date
+                {
+                    self.scroll.remove(&draft.id);
+                }
+            }
+        }
+        self.apply_appearance(appearance)
+    }
+
+    fn settings_events(&mut self) -> Result<(), String> {
+        while let Ok(event) = self.settings_rx.try_recv() {
+            match event {
+                interface::SettingsEvent::Apply(settings) => self.apply_settings(*settings)?,
+                interface::SettingsEvent::Tool(tool) => {
+                    use interface::SettingsTool::*;
+                    let action = match tool {
+                        Rules => Action::ManageRules,
+                        SaveSnapshot => Action::SaveSnapshot,
+                        RestoreSnapshot => Action::RestoreSnapshot,
+                        SaveDisplays => Action::SaveDisplayProfile,
+                        RestoreDisplays => Action::RestoreDisplayProfile,
+                        Import => Action::Import,
+                        Export => Action::Export,
+                    };
+                    self.action(self.control, action)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn refresh_look(&mut self) {
         self.interaction = self
             .layout
@@ -2831,6 +2876,7 @@ impl App {
             }
             return Ok(());
         }
+        self.settings_events()?;
         if now.duration_since(self.last_desktop) >= Duration::from_millis(330)
             && self.drag.is_none()
         {
@@ -2896,7 +2942,7 @@ impl App {
         let under = unsafe { WindowFromPoint(point) };
         self.tick_tab_hover(now, point, under)?;
         let scrolling = self.tick_panels(now, time, point, under, refresh);
-        if (loaded_icons || changed_icons) && !refresh {
+        if loaded_icons || changed_icons {
             for panel in self
                 .panels
                 .iter()

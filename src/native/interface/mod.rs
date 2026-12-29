@@ -6,7 +6,7 @@ mod surface;
 pub(super) use find::Field;
 #[cfg(test)]
 pub(crate) use menu::test_cascade;
-pub(super) use settings::{FenceOptions, SettingsResult};
+pub(super) use settings::{FenceOptions, SettingsEvent, SettingsResult, SettingsTool};
 
 use super::system::Look;
 use gpui::{App, QuitMode};
@@ -41,7 +41,7 @@ enum Request {
         available: bool,
         fences: Vec<FenceOptions>,
         current: Option<String>,
-        reply: mpsc::Sender<SettingsResult>,
+        reply: mpsc::Sender<SettingsEvent>,
     },
 }
 
@@ -238,13 +238,17 @@ pub fn settings(
     available: bool,
     fences: Vec<FenceOptions>,
     current: Option<String>,
-) -> Option<SettingsResult> {
-    request(|reply| Request::Settings {
+    reply: mpsc::Sender<SettingsEvent>,
+) -> Result<(), String> {
+    let request = Request::Settings {
         appearance,
         host: host.clone(),
         available,
         fences,
         current,
         reply,
-    })
+    };
+    sender()
+        .and_then(|sender| sender.try_send(request).ok())
+        .ok_or_else(|| "Could not open RustyFences Settings.".into())
 }

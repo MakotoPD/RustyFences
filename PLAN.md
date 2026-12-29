@@ -22,6 +22,7 @@
 - An opt-in mode hides grouped files from the personal desktop by setting the Windows Hidden attribute. Group fences show the files they hide, and a recovery journal lets the add-on restore visibility.
 - Portal drops support native copy and opt-in Shift-move with safe conflict renaming. Opt-in deletion uses the Shell's recycle verb.
 - Icon and thumbnail workers and decoded images have explicit queue and cache limits. [Windows measurements](integration/performance.md)
+- The settings window applies edits while fences remain interactive. Desktop, portal, and layout controls are reachable from its search, and accent and fence colors have preset swatches.
 - Standalone packages check stable GitHub releases in the background and install a verified x64 or ARM64 update after a clean exit. RustyFiles catalog installs use host-managed updates.
 
 ## Before submitting to the catalog

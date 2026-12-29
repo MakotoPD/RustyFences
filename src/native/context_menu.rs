@@ -259,10 +259,22 @@ impl App {
             Row::group(
                 "Color",
                 Mark::Color,
-                vec![
-                    Row::item("Choose color…", Mark::Color, Action::Color),
-                    Row::item("Use RustyFiles accent", Mark::Reset, Action::ResetColor),
-                ],
+                system::COLOR_PRESETS
+                    .into_iter()
+                    .map(|(color, name)| {
+                        Row::choice(
+                            name,
+                            Mark::Color,
+                            style.color == Some(color),
+                            Action::PresetColor(color),
+                        )
+                    })
+                    .chain([
+                        Row::Separator,
+                        Row::item("Choose color…", Mark::Color, Action::Color),
+                        Row::item("Use RustyFiles accent", Mark::Reset, Action::ResetColor),
+                    ])
+                    .collect(),
             ),
             Row::group(
                 "View",

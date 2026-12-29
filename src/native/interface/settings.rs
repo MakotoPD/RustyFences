@@ -65,6 +65,9 @@ enum Choice {
     FenceTargets,
     FenceAutoHeight,
     FenceHideEmpty,
+    PortalCopy,
+    PortalMove,
+    PortalRecycle,
     FenceTextSize,
     FenceTitleAlign,
     FenceLabelAlign,
@@ -88,8 +91,6 @@ enum Choice {
     SnapCells,
     SnapAllowOverlap,
     SnapGuides,
-    SnapDistance,
-    SnapGap,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,16 +106,20 @@ enum Page {
     Glass,
     Snapping,
     Interaction,
+    Desktop,
     Fences,
+    Layouts,
 }
 
 impl Page {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Glass,
         Self::Snapping,
         Self::Interaction,
+        Self::Desktop,
         Self::Fences,
+        Self::Layouts,
     ];
 
     fn title(self) -> &'static str {
@@ -123,7 +128,9 @@ impl Page {
             Self::Glass => "Liquid Glass",
             Self::Snapping => "Snapping",
             Self::Interaction => "Interaction",
+            Self::Desktop => "Desktop",
             Self::Fences => "Fences",
+            Self::Layouts => "Layouts and backups",
         }
     }
 
@@ -166,10 +173,6 @@ impl Page {
                 ("Drag a rectangle to select files", "marquee multiselect"),
                 ("Show scrollbars", "thumb mouse wheel trackpad"),
                 ("Preview rolled-up fences on hover", "peek dock expand"),
-                (
-                    "Hide fences with a desktop double-click",
-                    "quick hide desktop",
-                ),
                 ("Type to filter files", "search by typing"),
                 ("Switch tabs on hover", "mouse tab preview"),
                 ("Roll animation speed", "opening closing duration"),
@@ -178,6 +181,12 @@ impl Page {
                 ("Double-click titles to roll up", "toggle collapse"),
                 ("Push fences below a preview", "open roll overlap"),
                 ("Show file tooltips", "hover full file name path"),
+            ],
+            Self::Desktop => &[
+                (
+                    "Hide fences with a desktop double-click",
+                    "quick hide desktop",
+                ),
                 (
                     "Show hidden files",
                     "file attributes half opacity hidden folders",
@@ -215,14 +224,37 @@ impl Page {
                 ("Fence font", "typeface"),
                 ("Fence color", "accent tint"),
                 ("Title icon", "picture image"),
+                (
+                    "Copy dropped files into this folder",
+                    "portal drag drop copy",
+                ),
+                ("Allow Shift-drag to move files", "portal move files"),
+                ("Enable Move to Recycle Bin", "portal deletion trash"),
+            ],
+            Self::Layouts => &[
+                ("Manage sorting rules…", "organize automation"),
+                ("Save snapshot…", "backup layout"),
+                ("Restore snapshot…", "undo recover layout"),
+                ("Save display profile…", "monitor configuration"),
+                ("Restore display profile…", "monitor configuration recover"),
+                ("Export configuration…", "settings backup json"),
+                ("Import configuration…", "settings restore json"),
             ],
         }
     }
 }
 
+const LAYOUT_TOOLS: [SettingsTool; 7] = [
+    SettingsTool::Rules,
+    SettingsTool::SaveSnapshot,
+    SettingsTool::RestoreSnapshot,
+    SettingsTool::SaveDisplays,
+    SettingsTool::RestoreDisplays,
+    SettingsTool::Export,
+    SettingsTool::Import,
+];
+
 const ON_OFF: [(bool, &str); 2] = [(false, "Off"), (true, "On")];
-const SNAP_DISTANCES: [(u32, &str); 4] = [(8, "8 px"), (12, "12 px"), (18, "18 px"), (28, "28 px")];
-const SNAP_GAPS: [(u32, &str); 4] = [(0, "0 px"), (4, "4 px"), (8, "8 px"), (16, "16 px")];
 const FENCE_VIEWS: [(ItemView, &str); 3] = [
     (ItemView::Grid, "Icons"),
     (ItemView::List, "List"),
@@ -302,18 +334,95 @@ const COLUMN_WIDTHS: [(u16, &str); 5] = [
     (160, "160 px"),
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FenceOptions {
     pub id: String,
     pub title: String,
     pub style: Style,
     pub title_icon: Option<PathBuf>,
     pub font: Option<String>,
+    pub portal: bool,
 }
 
 pub struct SettingsResult {
+    pub previous_appearance: Appearance,
     pub appearance: Appearance,
-    pub fences: Vec<FenceOptions>,
+    pub fences: Vec<(FenceOptions, FenceOptions)>,
+}
+
+pub enum SettingsEvent {
+    Apply(Box<SettingsResult>),
+    Tool(SettingsTool),
+}
+
+#[derive(Clone, Copy)]
+pub enum SettingsTool {
+    Rules,
+    SaveSnapshot,
+    RestoreSnapshot,
+    SaveDisplays,
+    RestoreDisplays,
+    Import,
+    Export,
+}
+
+macro_rules! changed {
+    ($base:expr, $draft:expr, $live:expr; $($field:ident),+ $(,)?) => {
+        $(merge_field(&$base.$field, &$draft.$field, &mut $live.$field);)+
+    };
+}
+
+fn merge_field<T: PartialEq + Clone>(base: &T, draft: &T, live: &mut T) {
+    if base != draft {
+        live.clone_from(draft);
+    }
+}
+
+impl SettingsResult {
+    pub fn merge_appearance(&self, mut live: Appearance) -> Appearance {
+        merge_appearance(&self.previous_appearance, &self.appearance, &mut live);
+        live
+    }
+}
+
+fn merge_appearance(base: &Appearance, draft: &Appearance, live: &mut Appearance) {
+    changed!(base, draft, live; material, title_opacity, theme, accent, font, text_percent, glass,
+        compact_menus, compact_items, animations, hide_file_names, desktop_double_click);
+    changed!(base.snapping, draft.snapping, live.snapping; monitor_edges, other_fences,
+        center_lines, resize_cells, allow_overlap, guide_lines, distance, gap);
+    changed!(base.interaction, draft.interaction, live.interaction; single_click_files,
+        marquee_selection, always_show_scrollbars, hover_peek, type_to_filter, switch_tabs_on_hover,
+        roll_duration, hover_open_delay, hover_close_delay, double_click_roll, push_expanded,
+        file_tooltips, show_hidden_files, hide_grouped_desktop_icons, hide_grouped_desktop_files);
+}
+
+impl FenceOptions {
+    pub fn merge(
+        &self,
+        base: &Self,
+        style: &mut Style,
+        icon: &mut Option<PathBuf>,
+        font: &mut Option<String>,
+        portal: bool,
+    ) {
+        changed!(base.style, self.style, style; auto_title_icon, color, item_view, show_names,
+            icon_size, reverse, folders_first, auto_height, hide_empty, text_percent, title_align,
+            label_align, icon_gap, grid_columns, details_width, details_columns);
+        if (base.style.sort, base.style.group_by_date)
+            != (self.style.sort, self.style.group_by_date)
+        {
+            (style.sort, style.group_by_date) = (self.style.sort, self.style.group_by_date);
+        }
+        if portal {
+            changed!(base.style, self.style, style; portal_copy_drop, portal_move_drop, portal_recycle);
+        }
+        if base.title_icon != self.title_icon {
+            icon.clone_from(&self.title_icon);
+        }
+        if base.font != self.font {
+            font.clone_from(&self.font);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -325,7 +434,12 @@ enum Slider {
     Refraction,
     Saturation,
     Surface,
+    SnapDistance,
+    SnapGap,
 }
+
+struct SettingsWindow(WindowHandle<SettingsView>);
+impl Global for SettingsWindow {}
 
 pub fn show(
     app: &mut App,
@@ -334,8 +448,25 @@ pub fn show(
     available: bool,
     fences: Vec<FenceOptions>,
     current: Option<String>,
-    reply: Sender<SettingsResult>,
+    reply: Sender<SettingsEvent>,
 ) {
+    if let Some(handle) = app.try_global::<SettingsWindow>().map(|window| window.0)
+        && handle
+            .update(app, |view, window, cx| {
+                view.rebase(
+                    &draft,
+                    (&host, available),
+                    &fences,
+                    current.as_deref(),
+                    window,
+                    cx,
+                );
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        return;
+    }
     let selected = current
         .as_ref()
         .and_then(|id| fences.iter().position(|fence| &fence.id == id));
@@ -354,7 +485,7 @@ pub fn show(
         window_background: fallback,
         ..title_bar::window_options()
     };
-    let _ = app.open_window_sync(options, move |window, cx| {
+    let shown = app.open_window_sync(options, move |window, cx| {
         let hwnd = surface::hwnd(window);
         window.set_window_title(locale.text("RustyFences Settings"));
         surface::style(hwnd, look.dark(), false);
@@ -362,31 +493,7 @@ pub fn show(
             .then(|| surface::Glass::start(hwnd, look.dark()))
             .flatten();
         cx.new(|cx| {
-            let watch = glass.is_some().then(|| {
-                cx.spawn_in(window, async move |view, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(50))
-                            .await;
-                        if !view
-                            .update_in(cx, |this: &mut SettingsView, window, cx| {
-                                let Some(glass) = this.glass.as_mut() else {
-                                    return false;
-                                };
-                                let before = glass.ready();
-                                let next = glass.poll(window, fallback);
-                                if before != glass.ready() {
-                                    cx.notify();
-                                }
-                                next && !glass.ready()
-                            })
-                            .unwrap_or(false)
-                        {
-                            break;
-                        }
-                    }
-                })
-            });
+            let watch = glass.is_some().then(|| watch_glass(window, cx));
             let focus = cx.focus_handle();
             focus.focus(window, cx);
             let search =
@@ -408,6 +515,7 @@ pub fn show(
             );
             SettingsView {
                 host,
+                original_appearance: draft.clone(),
                 draft,
                 available,
                 reply,
@@ -416,6 +524,7 @@ pub fn show(
                 } else {
                     Page::Appearance
                 },
+                original_fences: fences.clone(),
                 fences,
                 selected: selected.unwrap_or(0),
                 targets: BTreeSet::new(),
@@ -430,13 +539,44 @@ pub fn show(
             }
         })
     });
+    if let Ok(handle) = shown {
+        app.set_global(SettingsWindow(handle));
+    }
+}
+
+fn watch_glass(window: &mut Window, cx: &mut Context<SettingsView>) -> Task<()> {
+    cx.spawn_in(window, async move |view, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            if !view
+                .update_in(cx, |view, window, cx| {
+                    let Some(glass) = view.glass.as_mut() else {
+                        return false;
+                    };
+                    let before = glass.ready();
+                    let next = glass.poll(window, view.fallback);
+                    if before != glass.ready() {
+                        cx.notify();
+                    }
+                    next && !glass.ready()
+                })
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+    })
 }
 
 struct SettingsView {
     host: Look,
+    original_appearance: Appearance,
     draft: Appearance,
     available: bool,
-    reply: Sender<SettingsResult>,
+    reply: Sender<SettingsEvent>,
+    original_fences: Vec<FenceOptions>,
     fences: Vec<FenceOptions>,
     selected: usize,
     targets: BTreeSet<usize>,
@@ -452,6 +592,64 @@ struct SettingsView {
 }
 
 impl SettingsView {
+    fn rebase(
+        &mut self,
+        appearance: &Appearance,
+        profile: (&Look, bool),
+        fences: &[FenceOptions],
+        target: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .fences
+            .get(self.selected)
+            .map(|fence| fence.id.as_str());
+        let selected = target
+            .or(current)
+            .and_then(|id| fences.iter().position(|fence| fence.id == id));
+        let targets = fences
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fence)| {
+                self.targets
+                    .iter()
+                    .any(|&old| self.fences[old].id == fence.id)
+                    .then_some(index)
+            })
+            .collect();
+        let mut next = fences.to_vec();
+        for fence in &mut next {
+            if let Some(index) = self.fences.iter().position(|old| old.id == fence.id) {
+                self.fences[index].merge(
+                    &self.original_fences[index],
+                    &mut fence.style,
+                    &mut fence.title_icon,
+                    &mut fence.font,
+                    fence.portal,
+                );
+            }
+        }
+        let mut rebased = appearance.clone();
+        merge_appearance(&self.original_appearance, &self.draft, &mut rebased);
+        self.original_appearance.clone_from(appearance);
+        self.draft = rebased;
+        self.host.clone_from(profile.0);
+        self.available = profile.1;
+        self.original_fences = fences.to_vec();
+        self.fences = next;
+        self.selected = selected.unwrap_or(0);
+        self.targets = targets;
+        if target.is_some() && selected.is_some() {
+            self.page = Page::Fences;
+            self.expanded = None;
+            self.scroll.set_offset(Point::default());
+        } else if self.fences.is_empty() && self.page == Page::Fences {
+            self.page = Page::Appearance;
+        }
+        self.update_look(window, cx);
+    }
+
     fn edit_fences(&mut self, mut edit: impl FnMut(&mut FenceOptions)) {
         if self.targets.is_empty() {
             edit(&mut self.fences[self.selected]);
@@ -467,8 +665,14 @@ impl SettingsView {
         surface::apply_controls(cx, &look);
         surface::style(surface::hwnd(w), look.dark(), false);
         self.fallback = surface::window_background(&look, self.draft.material);
-        if self.glass.is_none() {
+        if look.material(self.draft.material) != Material::LiquidGlass {
+            self._watch = None;
+            self.glass = None;
             w.set_background_appearance(self.fallback);
+        } else if self.glass.is_none() {
+            w.set_background_appearance(self.fallback);
+            self.glass = surface::Glass::start(surface::hwnd(w), look.dark());
+            self._watch = self.glass.is_some().then(|| watch_glass(w, cx));
         }
         cx.notify();
     }
@@ -476,6 +680,7 @@ impl SettingsView {
     fn matches(&self, cx: &App) -> impl Iterator<Item = (Page, usize, &'static str)> + use<> {
         let query = self.search.read(cx).value();
         let has_fences = !self.fences.is_empty();
+        let has_portal = self.fences.iter().any(|fence| fence.portal);
         let locale = self.host.locale();
         Page::ALL
             .into_iter()
@@ -486,6 +691,12 @@ impl SettingsView {
                     .iter()
                     .enumerate()
                     .filter_map(move |(i, (name, terms))| {
+                        if page == Page::Fences
+                            && i >= Page::Fences.entries().len() - 3
+                            && !has_portal
+                        {
+                            return None;
+                        }
                         let label = locale.text(name);
                         name_matches(
                             &format!(
@@ -508,21 +719,106 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.page = page;
+        if page == Page::Fences
+            && index >= Page::Fences.entries().len() - 3
+            && !self.fences[self.selected].portal
+            && let Some(index) = self.fences.iter().position(|fence| fence.portal)
+        {
+            self.selected = index;
+        }
         self.expanded = None;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.focus.focus(window, cx);
         self.scroll.set_offset(Point::default());
-        self.scroll.scroll_to_item(index + 3);
+        self.scroll
+            .scroll_to_item(index + if page == Page::Layouts { 2 } else { 3 });
         cx.notify();
     }
 
-    fn apply(&self, window: &mut Window) {
-        let _ = self.reply.send(SettingsResult {
-            appearance: self.draft.clone(),
-            fences: self.fences.clone(),
-        });
-        window.remove_window();
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.original_appearance == self.draft && self.original_fences == self.fences {
+            return;
+        }
+        let sent = self
+            .reply
+            .send(SettingsEvent::Apply(Box::new(SettingsResult {
+                previous_appearance: self.original_appearance.clone(),
+                appearance: self.draft.clone(),
+                fences: self
+                    .original_fences
+                    .iter()
+                    .cloned()
+                    .zip(self.fences.iter().cloned())
+                    .collect(),
+            })));
+        if sent.is_ok() {
+            self.original_appearance.clone_from(&self.draft);
+            self.original_fences.clone_from(&self.fences);
+            cx.notify();
+        }
+    }
+
+    fn swatches(
+        &self,
+        fence: bool,
+        p: surface::Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let current = if fence {
+            self.fences[self.selected].style.color
+        } else {
+            self.draft.accent
+        };
+        let locale = self.host.locale();
+        h_flex()
+            .gap_1()
+            .children(system::COLOR_PRESETS.into_iter().enumerate().map(
+                move |(index, (rgb, name))| {
+                    let selected = current == Some(rgb);
+                    let [r, g, b] = rgb;
+                    let color = gpui::rgb(u32::from_be_bytes([0, r, g, b]));
+                    let name = locale.text(name);
+                    h_flex()
+                        .id((
+                            if fence {
+                                "fence-color-preset"
+                            } else {
+                                "accent-preset"
+                            },
+                            index,
+                        ))
+                        .role(Role::Button)
+                        .aria_label(name)
+                        .tooltip(move |_, cx| rf_ui::tooltip::text(name, cx))
+                        .size(px(25.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::SMALL)
+                        .border(BORDER)
+                        .border_color(if selected { p.text } else { p.border })
+                        .bg(color)
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(p.text))
+                        .children(selected.then(|| {
+                            let ink = if u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 1400 {
+                                gpui::black()
+                            } else {
+                                gpui::white()
+                            };
+                            Icon::new(I::Check).size(icon::SM).text_color(ink)
+                        }))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if fence {
+                                view.edit_fences(|fence| fence.style.color = Some(rgb));
+                                cx.notify();
+                            } else {
+                                view.draft.accent = Some(rgb);
+                                view.update_look(window, cx);
+                            }
+                        }))
+                },
+            ))
     }
 
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -602,6 +898,11 @@ impl SettingsView {
             }
             Choice::FenceAutoHeight => names(&ON_OFF, self.fences[self.selected].style.auto_height),
             Choice::FenceHideEmpty => names(&ON_OFF, self.fences[self.selected].style.hide_empty),
+            Choice::PortalCopy => names(&ON_OFF, self.fences[self.selected].style.portal_copy_drop),
+            Choice::PortalMove => names(&ON_OFF, self.fences[self.selected].style.portal_move_drop),
+            Choice::PortalRecycle => {
+                names(&ON_OFF, self.fences[self.selected].style.portal_recycle)
+            }
             Choice::FenceTextSize => {
                 names(&FENCE_TEXT, self.fences[self.selected].style.text_percent)
             }
@@ -648,8 +949,6 @@ impl SettingsView {
             Choice::SnapCells => names(&ON_OFF, self.draft.snapping.resize_cells),
             Choice::SnapAllowOverlap => names(&ON_OFF, self.draft.snapping.allow_overlap),
             Choice::SnapGuides => names(&ON_OFF, self.draft.snapping.guide_lines),
-            Choice::SnapDistance => names(&SNAP_DISTANCES, self.draft.snapping.distance),
-            Choice::SnapGap => names(&SNAP_GAPS, self.draft.snapping.gap),
         }
     }
 
@@ -709,6 +1008,18 @@ impl SettingsView {
                 self.edit_fences(|fence| fence.style.auto_height = index == 1)
             }
             Choice::FenceHideEmpty => self.edit_fences(|fence| fence.style.hide_empty = index == 1),
+            Choice::PortalCopy | Choice::PortalMove | Choice::PortalRecycle => {
+                self.edit_fences(|fence| {
+                    if fence.portal {
+                        match which {
+                            Choice::PortalCopy => fence.style.portal_copy_drop = index == 1,
+                            Choice::PortalMove => fence.style.portal_move_drop = index == 1,
+                            Choice::PortalRecycle => fence.style.portal_recycle = index == 1,
+                            _ => unreachable!(),
+                        }
+                    }
+                })
+            }
             Choice::FenceTextSize => {
                 self.edit_fences(|fence| fence.style.text_percent = FENCE_TEXT[index].0)
             }
@@ -756,8 +1067,6 @@ impl SettingsView {
             Choice::SnapCells => self.draft.snapping.resize_cells = index == 1,
             Choice::SnapAllowOverlap => self.draft.snapping.allow_overlap = index == 1,
             Choice::SnapGuides => self.draft.snapping.guide_lines = index == 1,
-            Choice::SnapDistance => self.draft.snapping.distance = SNAP_DISTANCES[index].0,
-            Choice::SnapGap => self.draft.snapping.gap = SNAP_GAPS[index].0,
         }
         self.expanded = None;
         self.update_look(window, cx);
@@ -832,6 +1141,10 @@ impl SettingsView {
         let value = match item {
             Slider::Opacity => self.draft.title_opacity,
             Slider::Text => return (look.text_percent, 80, 175),
+            Slider::SnapDistance => {
+                return (self.draft.snapping.distance.clamp(1, 48) as u16, 1, 48);
+            }
+            Slider::SnapGap => return (self.draft.snapping.gap.min(32) as u16, 0, 32),
             Slider::Frost => g.frost,
             Slider::Tint => g.tint,
             Slider::Refraction => g.refraction,
@@ -846,6 +1159,8 @@ impl SettingsView {
         match item {
             Slider::Opacity => self.draft.title_opacity = value as u8,
             Slider::Text => self.draft.text_percent = Some(value),
+            Slider::SnapDistance => self.draft.snapping.distance = u32::from(value),
+            Slider::SnapGap => self.draft.snapping.gap = u32::from(value),
             _ => {
                 let g = self.draft.glass.get_or_insert(old);
                 let field = match item {
@@ -940,13 +1255,13 @@ impl SettingsView {
         h_flex()
             .gap_3()
             .child(track)
-            .child(
-                div()
-                    .w(px(40.))
-                    .text_right()
-                    .text_color(p.muted)
-                    .child(format!("{value}%")),
-            )
+            .child(div().w(px(40.)).text_right().text_color(p.muted).child(
+                if matches!(item, Slider::SnapDistance | Slider::SnapGap) {
+                    format!("{value} px")
+                } else {
+                    format!("{value}%")
+                },
+            ))
             .into_any_element()
     }
 
@@ -1079,7 +1394,9 @@ impl Render for SettingsView {
                     (Page::Glass, I::Sparkles, "Liquid Glass"),
                     (Page::Snapping, I::LayoutGrid, "Snapping"),
                     (Page::Interaction, I::Settings, "Interaction"),
+                    (Page::Desktop, I::Monitor, "Desktop"),
                     (Page::Fences, I::Layers, "Fences"),
+                    (Page::Layouts, I::Archive, "Layouts and backups"),
                 ]
                 .into_iter()
                 .filter(|(page, _, _)| *page != Page::Fences || !self.fences.is_empty())
@@ -1111,7 +1428,11 @@ impl Render for SettingsView {
         let status = if self.page == Page::Fences {
             "Appearance and organization of the selected fence or tab"
         } else if self.page == Page::Interaction {
-            "File selection, scrolling, and desktop gestures"
+            "File selection, scrolling, and hover behavior"
+        } else if self.page == Page::Desktop {
+            "Desktop gestures and visibility of grouped files"
+        } else if self.page == Page::Layouts {
+            "Sorting rules, snapshots, display profiles, and configuration files"
         } else if self.page == Page::Snapping {
             "Hold Alt while dragging to bypass snapping"
         } else if self.page == Page::Glass {
@@ -1129,7 +1450,12 @@ impl Render for SettingsView {
             button("reset-fence", "Reset fence appearance", p, false).on_click(cx.listener(
                 |view, _, _, cx| {
                     view.edit_fences(|fence| {
-                        fence.style = Style::default();
+                        fence.style = Style {
+                            portal_copy_drop: fence.style.portal_copy_drop,
+                            portal_move_drop: fence.style.portal_move_drop,
+                            portal_recycle: fence.style.portal_recycle,
+                            ..Style::default()
+                        };
                         fence.title_icon = None;
                         fence.font = None;
                     });
@@ -1140,8 +1466,24 @@ impl Render for SettingsView {
         } else if self.page == Page::Interaction {
             button("reset-interaction", "Reset interaction", p, false).on_click(cx.listener(
                 |view, _, _, cx| {
-                    view.draft.interaction = Default::default();
+                    let old = view.draft.interaction;
+                    view.draft.interaction = rustyfences::layout::Interaction {
+                        show_hidden_files: old.show_hidden_files,
+                        hide_grouped_desktop_icons: old.hide_grouped_desktop_icons,
+                        hide_grouped_desktop_files: old.hide_grouped_desktop_files,
+                        ..Default::default()
+                    };
+                    view.expanded = None;
+                    cx.notify();
+                },
+            ))
+        } else if self.page == Page::Desktop {
+            button("reset-desktop", tr("Reset desktop options"), p, false).on_click(cx.listener(
+                |view, _, _, cx| {
                     view.draft.desktop_double_click = true;
+                    view.draft.interaction.show_hidden_files = false;
+                    view.draft.interaction.hide_grouped_desktop_icons = false;
+                    view.draft.interaction.hide_grouped_desktop_files = false;
                     view.expanded = None;
                     cx.notify();
                 },
@@ -1246,7 +1588,7 @@ impl Render for SettingsView {
                 )
                 .into_any_element(),
             );
-            let color = button("fence-color", "Choose color…", p, false).on_click(cx.listener(
+            let color = button("fence-color", tr("Choose color…"), p, false).on_click(cx.listener(
                 |view, _, w, cx| {
                     let fence = &view.fences[view.selected];
                     let current = fence
@@ -1261,7 +1603,7 @@ impl Render for SettingsView {
                     }
                 },
             ));
-            let clear_color = button("fence-color-reset", "Use accent", p, false).on_click(
+            let clear_color = button("fence-color-reset", tr("Use accent"), p, false).on_click(
                 cx.listener(|view, _, _, cx| {
                     view.edit_fences(|fence| fence.style.color = None);
                     cx.notify();
@@ -1271,11 +1613,12 @@ impl Render for SettingsView {
                 card(
                     p,
                     I::Paintbrush,
-                    "Fence color",
-                    h_flex()
+                    tr("Fence color"),
+                    v_flex()
+                        .items_end()
                         .gap_2()
-                        .child(color)
-                        .child(clear_color)
+                        .child(self.swatches(true, p, cx))
+                        .child(h_flex().gap_2().child(color).child(clear_color))
                         .into_any_element(),
                 )
                 .into_any_element(),
@@ -1310,6 +1653,31 @@ impl Render for SettingsView {
                 )
                 .into_any_element(),
             );
+            if self.fences[self.selected].portal {
+                cards.extend(
+                    [
+                        (
+                            Choice::PortalCopy,
+                            I::Folder,
+                            "Copy dropped files into this folder",
+                        ),
+                        (
+                            Choice::PortalMove,
+                            I::Folder,
+                            "Allow Shift-drag to move files",
+                        ),
+                        (
+                            Choice::PortalRecycle,
+                            I::Trash,
+                            "Enable Move to Recycle Bin",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(setting, glyph, label)| {
+                        self.setting_choice(setting, glyph, label, p, cx)
+                    }),
+                );
+            }
             cards
         } else if self.page == Page::Interaction {
             [
@@ -1324,11 +1692,6 @@ impl Render for SettingsView {
                     Choice::HoverPeek,
                     I::Layers,
                     "Preview rolled-up fences on hover",
-                ),
-                (
-                    Choice::QuickHide,
-                    I::Monitor,
-                    "Hide fences with a desktop double-click",
                 ),
                 (Choice::TypeToFilter, I::FileText, "Type to filter files"),
                 (Choice::TabHover, I::Layers, "Switch tabs on hover"),
@@ -1346,6 +1709,17 @@ impl Render for SettingsView {
                     "Push fences below a preview",
                 ),
                 (Choice::FileTooltips, I::FileText, "Show file tooltips"),
+            ]
+            .into_iter()
+            .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
+            .collect()
+        } else if self.page == Page::Desktop {
+            [
+                (
+                    Choice::QuickHide,
+                    I::Monitor,
+                    "Hide fences with a desktop double-click",
+                ),
                 (Choice::ShowHiddenFiles, I::FileText, "Show hidden files"),
                 (
                     Choice::HostDesktopIcons,
@@ -1361,6 +1735,30 @@ impl Render for SettingsView {
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
             .collect()
+        } else if self.page == Page::Layouts {
+            self.page
+                .entries()
+                .iter()
+                .zip(LAYOUT_TOOLS)
+                .enumerate()
+                .map(|(index, ((label, _), tool))| {
+                    card(
+                        p,
+                        if matches!(tool, SettingsTool::Rules) {
+                            I::ArrowDownUp
+                        } else {
+                            I::Archive
+                        },
+                        tr(label),
+                        button(("layout-tool", index), tr("Open"), p, false)
+                            .on_click(cx.listener(move |view, _, _, _| {
+                                let _ = view.reply.send(SettingsEvent::Tool(tool));
+                            }))
+                            .into_any_element(),
+                    )
+                    .into_any_element()
+                })
+                .collect()
         } else if self.page == Page::Snapping {
             [
                 (Choice::SnapEdges, I::Monitor, "Monitor edges"),
@@ -1376,36 +1774,52 @@ impl Render for SettingsView {
                     I::Layers,
                     "Allow fences to overlap",
                 ),
-                (Choice::SnapDistance, I::Monitor, "Snap distance"),
-                (Choice::SnapGuides, I::LayoutGrid, "Show alignment guides"),
-                (Choice::SnapGap, I::Layers, "Gap between fences"),
             ]
             .into_iter()
             .map(|(setting, glyph, label)| self.setting_choice(setting, glyph, label, p, cx))
+            .chain([
+                card(
+                    p,
+                    I::Monitor,
+                    tr("Snap distance"),
+                    self.slider(Slider::SnapDistance, &look, p, cx),
+                )
+                .into_any_element(),
+                self.setting_choice(
+                    Choice::SnapGuides,
+                    I::LayoutGrid,
+                    "Show alignment guides",
+                    p,
+                    cx,
+                ),
+                card(
+                    p,
+                    I::Layers,
+                    tr("Gap between fences"),
+                    self.slider(Slider::SnapGap, &look, p, cx),
+                )
+                .into_any_element(),
+            ])
             .collect()
         } else if self.page == Page::Glass {
             self.glass_cards(&look, p, cx)
         } else {
-            let accent = button(
-                "accent",
-                (if self.draft.accent.is_some() {
-                    "Custom color"
-                } else {
-                    "Choose color…"
-                })
-                .to_owned(),
-                p,
-                false,
-            )
-            .on_click(cx.listener(|view, _, w, cx| {
-                let look = view.host.resolved(&view.draft);
-                if let Some(value) =
-                    system::pick_color(HWND(surface::hwnd(w) as *mut _), look.accent())
-                {
-                    view.draft.accent = Some(value);
-                    view.update_look(w, cx);
-                }
-            }));
+            let accent = button("accent", tr("Choose color…"), p, false).on_click(cx.listener(
+                |view, _, w, cx| {
+                    let look = view.host.resolved(&view.draft);
+                    if let Some(value) =
+                        system::pick_color(HWND(surface::hwnd(w) as *mut _), look.accent())
+                    {
+                        view.draft.accent = Some(value);
+                        view.update_look(w, cx);
+                    }
+                },
+            ));
+            let reset_accent = button("accent-reset", tr("Use RustyFiles accent"), p, false)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.draft.accent = None;
+                    view.update_look(window, cx);
+                }));
             let font_picker = button(
                 "font",
                 self.draft
@@ -1426,8 +1840,18 @@ impl Render for SettingsView {
             vec![
                 self.setting_choice(Choice::Theme, I::Palette, "Theme", p, cx),
                 self.setting_choice(Choice::Material, I::Layers, "Window material", p, cx),
-                card(p, I::Paintbrush, "Accent color", accent.into_any_element())
-                    .into_any_element(),
+                card(
+                    p,
+                    I::Paintbrush,
+                    tr("Accent color"),
+                    v_flex()
+                        .items_end()
+                        .gap_2()
+                        .child(self.swatches(false, p, cx))
+                        .child(h_flex().gap_2().child(accent).child(reset_accent))
+                        .into_any_element(),
+                )
+                .into_any_element(),
                 card(p, I::Type, "Interface font", font_picker.into_any_element())
                     .into_any_element(),
                 card(
@@ -1498,7 +1922,9 @@ impl Render for SettingsView {
                                 .text_color(p.muted)
                                 .child(tr(status)),
                         )
-                        .child(h_flex().py_2().child(reset))
+                        .when(self.page != Page::Layouts, |panel| {
+                            panel.child(h_flex().py_2().child(reset))
+                        })
                         .children(cards)
                 });
         let actions = h_flex()
@@ -1508,10 +1934,10 @@ impl Render for SettingsView {
             .gap_2()
             .border_t(BORDER)
             .border_color(p.divider)
-            .child(button("cancel", tr("Cancel"), p, false).on_click(|_, w, _| w.remove_window()))
+            .child(button("close", tr("Close"), p, false).on_click(|_, w, _| w.remove_window()))
             .child(
                 button("apply", tr("Apply"), p, true)
-                    .on_click(cx.listener(|view, _, w, _| view.apply(w))),
+                    .on_click(cx.listener(|view, _, _, cx| view.apply(cx))),
             );
         v_flex()
             .id("rustyfences-settings")
@@ -1536,7 +1962,7 @@ impl Render for SettingsView {
                         cx.stop_propagation();
                     }
                     "escape" => window.remove_window(),
-                    "enter" if event.keystroke.modifiers.control => view.apply(window),
+                    "enter" if event.keystroke.modifiers.control => view.apply(cx),
                     _ => {}
                 }
             }))
@@ -1556,5 +1982,52 @@ impl Render for SettingsView {
                     .child(panel.h_full()),
             )
             .child(actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Appearance, FenceOptions, ItemView, PathBuf, SettingsResult, Style, system};
+
+    #[test]
+    fn applying_a_settings_draft_preserves_live_fence_edits() {
+        let base = FenceOptions {
+            id: "folder".into(),
+            title: "Work".into(),
+            style: Style::default(),
+            title_icon: None,
+            font: None,
+            portal: true,
+        };
+        let mut draft = base.clone();
+        draft.style.color = Some(system::COLOR_PRESETS[2].0);
+        draft.style.portal_copy_drop = true;
+        let mut live = Style {
+            item_view: ItemView::Details,
+            reverse: true,
+            ..Style::default()
+        };
+        let mut icon = Some(PathBuf::from("new-icon.png"));
+        let mut font = None;
+        draft.merge(&base, &mut live, &mut icon, &mut font, true);
+        assert_eq!(live.color, draft.style.color);
+        assert!(live.portal_copy_drop);
+        assert_eq!(live.item_view, ItemView::Details);
+        assert!(live.reverse);
+        assert_eq!(icon, Some(PathBuf::from("new-icon.png")));
+
+        let base = Appearance::default();
+        let mut draft = base.clone();
+        draft.accent = Some(system::COLOR_PRESETS[0].0);
+        let mut current = base.clone();
+        current.snapping.gap = 8;
+        let applied = SettingsResult {
+            previous_appearance: base,
+            appearance: draft,
+            fences: vec![],
+        }
+        .merge_appearance(current);
+        assert_eq!(applied.accent, Some(system::COLOR_PRESETS[0].0));
+        assert_eq!(applied.snapping.gap, 8);
     }
 }

@@ -11,9 +11,12 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GENERIC_READ, SIZE};
 use windows::Win32::Graphics::{Gdi::*, Imaging::*};
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::UI::Shell::*;
@@ -39,17 +42,21 @@ struct Cache {
     entries: HashMap<Key, Entry>,
     bytes: usize,
     sequence: u64,
+    next_retry: Option<Instant>,
 }
 
 struct Entry {
     job: Option<u64>,
     last_used: u64,
     image: Option<Rc<Image>>,
+    attempts: u8,
+    retry_at: Option<Instant>,
 }
 
 const QUEUE_LIMIT: usize = 64;
 const CACHE_LIMIT: usize = 2048;
 const IMAGE_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_ATTEMPTS: u8 = 3;
 
 impl Cache {
     fn new() -> Self {
@@ -78,6 +85,7 @@ impl Cache {
             entries: HashMap::new(),
             bytes: 0,
             sequence: 0,
+            next_retry: None,
         }
     }
 
@@ -101,6 +109,44 @@ impl Cache {
             }
         }
     }
+
+    fn finish(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for (id, key, result) in self.results.try_iter() {
+            if let Some(entry) = self
+                .entries
+                .get_mut(&key)
+                .filter(|entry| entry.job == Some(id))
+            {
+                entry.job = None;
+                self.bytes += result.as_ref().map_or(0, |image| image.bgra.len());
+                entry.image = result.map(Rc::new);
+                if entry.image.is_none() && entry.attempts < MAX_ATTEMPTS {
+                    let delay = if entry.attempts == 1 { 1 } else { 4 };
+                    let retry = now + Duration::from_secs(delay);
+                    entry.retry_at = Some(retry);
+                    self.next_retry = Some(self.next_retry.map_or(retry, |next| next.min(retry)));
+                }
+                changed = true;
+            }
+        }
+        if self.next_retry.is_some_and(|retry| retry <= now) {
+            self.next_retry = None;
+            for entry in self.entries.values_mut() {
+                if let Some(retry) = entry.retry_at {
+                    if retry <= now {
+                        entry.retry_at = None;
+                        changed = true;
+                    } else {
+                        self.next_retry =
+                            Some(self.next_retry.map_or(retry, |next| next.min(retry)));
+                    }
+                }
+            }
+        }
+        self.trim();
+        changed
+    }
 }
 
 thread_local! {
@@ -109,24 +155,9 @@ thread_local! {
 
 pub fn collect() -> bool {
     CACHE.with_borrow_mut(|cache| {
-        let Some(cache) = cache else {
-            return false;
-        };
-        let mut changed = false;
-        for (id, key, result) in cache.results.try_iter() {
-            changed = true;
-            if let Some(entry) = cache
-                .entries
-                .get_mut(&key)
-                .filter(|entry| entry.job == Some(id))
-            {
-                entry.job = None;
-                cache.bytes += result.as_ref().map_or(0, |image| image.bgra.len());
-                entry.image = result.map(Rc::new);
-            }
-        }
-        cache.trim();
-        changed
+        cache
+            .as_mut()
+            .is_some_and(|cache| cache.finish(Instant::now()))
     })
 }
 
@@ -173,6 +204,15 @@ fn image(path: &Path, size: u32, picture: bool) -> Option<Rc<Image>> {
         let sequence = cache.sequence;
         if let Some(entry) = cache.entries.get_mut(&key) {
             entry.last_used = sequence;
+            if entry.image.is_none()
+                && entry.job.is_none()
+                && entry.retry_at.is_none()
+                && entry.attempts < MAX_ATTEMPTS
+                && cache.jobs.try_send((sequence, key)).is_ok()
+            {
+                entry.job = Some(sequence);
+                entry.attempts += 1;
+            }
             return entry.image.clone();
         }
         if cache.jobs.try_send((sequence, key.clone())).is_ok() {
@@ -182,6 +222,8 @@ fn image(path: &Path, size: u32, picture: bool) -> Option<Rc<Image>> {
                     job: Some(sequence),
                     last_used: sequence,
                     image: None,
+                    attempts: 1,
+                    retry_at: None,
                 },
             );
         }
@@ -225,8 +267,10 @@ fn shell_image(path: &Path, size: u32, icon_only: bool) -> windows::core::Result
         };
         use std::os::windows::fs::MetadataExt;
         const NOT_HERE: u32 = 0x0044_1000;
-        let is_local = std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.file_attributes() & NOT_HERE == 0);
+        let metadata = std::fs::metadata(path).ok();
+        let is_local = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.file_attributes() & NOT_HERE == 0);
         let item = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
             PCWSTR(name.as_ptr()),
             None,
@@ -282,6 +326,25 @@ fn shell_image(path: &Path, size: u32, icon_only: bool) -> windows::core::Result
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON,
+        );
+        if ok != 0
+            && !info.hIcon.is_invalid()
+            && let Ok(image) = icon_to_image(&factory, info.hIcon, size)
+        {
+            return Ok(image);
+        }
+        let attributes = if metadata.is_some_and(|metadata| metadata.is_dir()) {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        let mut info = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            attributes,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_USEFILEATTRIBUTES,
         );
         if ok == 0 || info.hIcon.is_invalid() {
             return Err(windows::core::Error::from_thread());
@@ -428,6 +491,12 @@ pub(super) fn wic_to_bgra(
         let mut bgra = vec![0; (stride * height) as usize];
         converter.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
         premultiply_if_straight(&mut bgra);
+        if !bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Empty shell image",
+            ));
+        }
         Ok(Image {
             width,
             height,
@@ -468,6 +537,50 @@ struct PaintImage {
     opacity: u8,
 }
 
+fn placeholder(size: u32, folder: bool) -> Rc<Image> {
+    thread_local! {
+        static IMAGES: RefCell<HashMap<(u32, bool), Rc<Image>>> = RefCell::new(HashMap::new());
+    }
+    let size = size.clamp(1, 384);
+    IMAGES.with_borrow_mut(|images| {
+        if let Some(image) = images.get(&(size, folder)) {
+            return image.clone();
+        }
+        if images.len() >= 32 {
+            images.clear();
+        }
+        let mut bgra = Vec::with_capacity((size * size * 4) as usize);
+        let scale = size as f32 / 24.;
+        let shape = |x: f32, y: f32, bounds: [f32; 4]| {
+            let [left, top, right, bottom] = bounds;
+            let dx = x - x.clamp(left + 1.4, right - 1.4);
+            let dy = y - y.clamp(top + 1.4, bottom - 1.4);
+            ((1.4 - dx.hypot(dy)) * scale + 0.5).clamp(0., 1.)
+        };
+        for y in 0..size {
+            for x in 0..size {
+                let (x, y) = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+                let (rgb, coverage) = if folder {
+                    let body = shape(x, y, [2., 7., 22., 20.]);
+                    let tab = shape(x, y, [2., 5., 12., 12.]);
+                    ([210., 176., 99.], body.max(tab))
+                } else {
+                    ([174., 187., 207.], shape(x, y, [5., 2.5, 19., 21.5]))
+                };
+                let [r, g, b] = rgb.map(|channel| (channel * coverage).round() as u8);
+                bgra.extend_from_slice(&[b, g, r, (255. * coverage).round() as u8]);
+            }
+        }
+        let icon = Rc::new(Image {
+            width: size,
+            height: size,
+            bgra,
+        });
+        images.insert((size, folder), icon.clone());
+        icon
+    })
+}
+
 impl Layer {
     pub fn clip_to(&mut self, bounds: Bounds) {
         self.clip = Some(bounds);
@@ -479,33 +592,52 @@ impl Layer {
 
     pub fn add_with_opacity(&mut self, area: Bounds, path: &Path, picture: bool, opacity: u8) {
         if let Some(image) = image(path, area.width.min(area.height), picture) {
-            let x = area.x + (area.width - image.width) as i32 / 2;
-            let y = area.y + (area.height - image.height) as i32 / 2;
-            let mut bounds = Bounds {
-                x,
-                y,
-                width: image.width,
-                height: image.height,
-            };
-            if let Some(clip) = self.clip {
-                let right = bounds.right().min(clip.right());
-                let bottom = bounds.bottom().min(clip.bottom());
-                bounds.x = x.max(clip.x);
-                bounds.y = y.max(clip.y);
-                if bounds.x >= right || bounds.y >= bottom {
-                    return;
-                }
-                bounds.width = (right - bounds.x) as u32;
-                bounds.height = (bottom - bounds.y) as u32;
-            }
-            self.images.push(PaintImage {
-                image,
-                bounds,
-                source_x: bounds.x - x,
-                source_y: bounds.y - y,
-                opacity,
-            });
+            self.push(area, image, opacity);
         }
+    }
+
+    pub fn add_item(
+        &mut self,
+        area: Bounds,
+        path: &Path,
+        picture: bool,
+        folder: bool,
+        opacity: u8,
+    ) {
+        let size = area.width.min(area.height);
+        if size > 0 {
+            let image = image(path, size, picture).unwrap_or_else(|| placeholder(size, folder));
+            self.push(area, image, opacity);
+        }
+    }
+
+    fn push(&mut self, area: Bounds, image: Rc<Image>, opacity: u8) {
+        let x = area.x + (area.width - image.width) as i32 / 2;
+        let y = area.y + (area.height - image.height) as i32 / 2;
+        let mut bounds = Bounds {
+            x,
+            y,
+            width: image.width,
+            height: image.height,
+        };
+        if let Some(clip) = self.clip {
+            let right = bounds.right().min(clip.right());
+            let bottom = bounds.bottom().min(clip.bottom());
+            bounds.x = x.max(clip.x);
+            bounds.y = y.max(clip.y);
+            if bounds.x >= right || bounds.y >= bottom {
+                return;
+            }
+            bounds.width = (right - bounds.x) as u32;
+            bounds.height = (bottom - bounds.y) as u32;
+        }
+        self.images.push(PaintImage {
+            image,
+            bounds,
+            source_x: bounds.x - x,
+            source_y: bounds.y - y,
+            opacity,
+        });
     }
 
     pub fn blend(self, canvas: &mut [u32], width: usize, height: usize) {
@@ -642,6 +774,8 @@ mod tests {
                     job: None,
                     last_used: number as u64,
                     image: Some(bitmap.clone()),
+                    attempts: 1,
+                    retry_at: None,
                 },
             );
         }
@@ -651,6 +785,8 @@ mod tests {
                 job: Some(1),
                 last_used: 0,
                 image: None,
+                attempts: 1,
+                retry_at: None,
             },
         );
         cache.trim();
@@ -702,6 +838,61 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[3] > 0 && pixel[2] > pixel[0])
         );
+    }
+
+    #[test]
+    fn a_missing_icon_has_a_placeholder_and_transient_failures_are_retried() {
+        let path = PathBuf::from("C:\\missing-rustyfences-test-folder");
+        let mut layer = Layer::default();
+        let area = Bounds {
+            x: 0,
+            y: 0,
+            width: 24,
+            height: 24,
+        };
+        layer.add_item(area, &path, false, true, 255);
+        assert_eq!(layer.images.len(), 1);
+        assert!(
+            layer.images[0]
+                .image
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0)
+        );
+
+        let (jobs, _) = async_channel::bounded(1);
+        let (complete, results) = mpsc::channel();
+        let key = Key {
+            path,
+            size: 24,
+            picture: false,
+        };
+        let mut cache = Cache {
+            jobs,
+            results,
+            bytes: 0,
+            sequence: 1,
+            next_retry: None,
+            entries: HashMap::from([(
+                key.clone(),
+                Entry {
+                    job: Some(1),
+                    last_used: 1,
+                    image: None,
+                    attempts: 1,
+                    retry_at: None,
+                },
+            )]),
+        };
+        let now = Instant::now();
+        complete.send((1, key.clone(), None)).unwrap();
+        assert!(cache.finish(now));
+        assert!(cache.entries[&key].retry_at.is_some());
+        assert!(!cache.finish(now + Duration::from_millis(500)));
+        assert!(cache.finish(now + Duration::from_secs(1)));
+        assert!(cache.entries[&key].retry_at.is_none());
     }
 
     #[test]
