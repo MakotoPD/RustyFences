@@ -22,6 +22,7 @@ windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Data_Pdf",
     "Foundation",
+    "Win32_Globalization",
     "Storage_Streams",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

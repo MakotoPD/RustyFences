@@ -48,6 +48,7 @@ Open **Settings…** from the tray or a fence and choose **Apply** to update all
 - Choose Liquid Glass, Acrylic, Mica, Mica Alt, or Solid. The **Liquid Glass** page adjusts frost, tint, refraction, saturation, and surface strength or follows the RustyFiles values. Liquid Glass uses HyperGlass with an Acrylic fallback for fences. The title appears while the backdrop is prepared.
 - Press Ctrl+F in Settings to find a control. **Interaction** sets the file-opening gesture, marquee selection, scrollbar visibility, file tooltips, hover previews and their delays, hover tab switching, roll animation speed, and double-click behavior. **Push fences below a preview** temporarily clears room below a fence as its hover preview opens.
 - RustyFences omits hidden files by default. Turn on **Show hidden files** in **Interaction** to include them with dimmed icons and labels. The setting affects group fences, folder portals and smart searches.
+- RustyFences reads the host language from `look.json` or from the launcher's `--lang` argument. Polish is available for menus and the main settings controls. Remaining strings and other languages fall back to English.
 - Open **Fence options…** to adjust a fence or tab. The **Fences** settings page controls view, sorting, icon size and spacing, maximum grid columns, file names and alignment, title alignment, font and text size, color, and title icon. Each Details column can be resized or hidden. **Fit height automatically** adjusts the open height to the contents. **Hide when empty** hides a fence when all its tabs are empty. Use **Edit multiple fences** to apply a setting to selected fences or all fences.
 
 ## Create fence in the RustyFiles desktop menu
@@ -64,10 +65,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked -- check-config examples/layout.json
 .\package.ps1
+.\package.ps1 -Architecture arm64
 ```
 
-`check-config` validates the layout, tab references, and nonempty paths. The Win32 test runs on a separate, hidden Windows desktop. The packaging script writes a ZIP to `dist` and prints its SHA-256 and size.
+`check-config` validates the layout, tab references, and nonempty paths. The Win32 test runs on a separate, hidden Windows desktop. The packaging script writes a ZIP to `dist` and prints its SHA-256 and size. Building for ARM64 requires the Rust target and the ARM64 MSVC tools.
 
 Run `rustyfences.exe config show` or `rustyfences.exe fence list` to print the current profile as JSON, or pass a layout path to inspect another profile. Use `--show-fences`, `--hide-fences`, `--select-fences`, or `--quit` to control the running add-on.
+
+RustyFiles uses `--uninstall` to close the running add-on for the current profile before removing its program files. RustyFences returns hidden desktop tiles to the host and preserves layouts and user files.
 
 The icon is embedded in `rustyfences.exe` and displayed in the Windows system tray. Tagged releases also include the original PNG as a separate asset for the RustyFiles add-on catalog. [Original icon](assets/rustyfences.png)

@@ -46,21 +46,47 @@ impl Mark {
 }
 
 pub enum Row<T> {
-    Item(String, Mark, bool, T),
-    Group(String, Mark, Vec<Self>),
+    Item(Label, Mark, bool, T),
+    Group(Label, Mark, Vec<Self>),
     Separator,
 }
 
 impl<T> Row<T> {
-    pub fn item(label: impl Into<String>, icon: Mark, action: T) -> Self {
+    pub fn item(label: impl Into<Label>, icon: Mark, action: T) -> Self {
         Self::choice(label, icon, false, action)
     }
 
-    pub fn choice(label: impl Into<String>, icon: Mark, checked: bool, action: T) -> Self {
+    pub fn choice(label: impl Into<Label>, icon: Mark, checked: bool, action: T) -> Self {
         Self::Item(label.into(), icon, checked, action)
     }
 
-    pub fn group(label: impl Into<String>, icon: Mark, rows: Vec<Self>) -> Self {
+    pub fn group(label: impl Into<Label>, icon: Mark, rows: Vec<Self>) -> Self {
         Self::Group(label.into(), icon, rows)
+    }
+}
+
+pub enum Label {
+    Interface(&'static str),
+    Literal(String),
+}
+
+impl From<&'static str> for Label {
+    fn from(value: &'static str) -> Self {
+        Self::Interface(value)
+    }
+}
+
+impl From<String> for Label {
+    fn from(value: String) -> Self {
+        Self::Literal(value)
+    }
+}
+
+impl Label {
+    pub(super) fn localize(self, locale: super::locale::Locale) -> String {
+        match self {
+            Self::Interface(label) => locale.text(label).to_owned(),
+            Self::Literal(label) => label,
+        }
     }
 }

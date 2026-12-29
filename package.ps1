@@ -1,24 +1,34 @@
 [CmdletBinding()]
-param()
+param(
+    [ValidateSet('x64', 'arm64')]
+    [string]$Architecture = 'x64'
+)
 
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    cargo build --locked --release --target x86_64-pc-windows-msvc
+    $target = switch ($Architecture) {
+        'x64' { 'x86_64-pc-windows-msvc' }
+        'arm64' { 'aarch64-pc-windows-msvc' }
+    }
+    cargo build --locked --release --target $target
     if ($LASTEXITCODE -ne 0) { throw 'RustyFences build failed.' }
 
-    $manifest = Get-Content -LiteralPath Cargo.toml -Raw
-    $version = [regex]::Match($manifest, '(?m)^version = "(\d+\.\d+\.\d+)"').Groups[1].Value
-    if (!$version) { throw 'Cargo.toml does not contain a package version.' }
+    $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the Cargo package metadata.' }
+    $version = ($metadata.packages | Where-Object name -eq 'rustyfences').version
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A plain RustyFences package version is required.' }
 
     $directory = New-Item -ItemType Directory -Path dist -Force
-    $zip = Join-Path $directory.FullName "rustyfences-$version-x64.zip"
-    $exe = Join-Path $PSScriptRoot 'target\x86_64-pc-windows-msvc\release\rustyfences.exe'
+    $zip = Join-Path $directory.FullName "rustyfences-$version-$Architecture.zip"
+    $exe = Join-Path $metadata.target_directory "$target\release\rustyfences.exe"
     $notices = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'integration') -File -Filter '*.txt' |
         ForEach-Object FullName
     Compress-Archive -LiteralPath (@($exe) + @($notices)) -DestinationPath $zip -Force
     [pscustomobject]@{
         path = $zip
+        architecture = $Architecture
+        version = $version
         sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
         size = (Get-Item -LiteralPath $zip).Length
     } | ConvertTo-Json

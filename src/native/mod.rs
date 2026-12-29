@@ -7,6 +7,7 @@ mod frame_clock;
 mod glass;
 mod icons;
 mod interface;
+mod locale;
 mod menu;
 mod organizer_ui;
 mod paths;
@@ -45,7 +46,9 @@ use view::{DropMode, HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
 use window::{Command, Event};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, ReleaseMutex, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -96,7 +99,7 @@ pub fn report(owner: Option<HWND>, error: &str) {
 fn args(args: &[OsString]) -> Result<(Command, Look), String> {
     let mut command = Command::Open;
     let mut look = Look::default();
-    let mut args = args.iter();
+    let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--create-fence") => {
@@ -121,15 +124,24 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
             Some("--show-fences") => command = Command::Show,
             Some("--select-fences") => command = Command::SelectFences,
             Some("--quit") => command = Command::Quit,
+            Some("--uninstall") => command = Command::PrepareUninstall,
             Some("--theme") => {
-                if let Some(theme) = args.next().and_then(|arg| arg.to_str())
+                if let Some(theme) = args.peek().and_then(|arg| arg.to_str())
                     && matches!(theme, "light" | "dark" | "black")
                 {
                     look.theme = theme.into();
+                    args.next();
+                } else if args.peek().is_some_and(|arg| *arg == "system") {
+                    args.next();
                 }
             }
             Some("--lang") => {
-                args.next();
+                if let Some(language) = args.peek().and_then(|arg| arg.to_str())
+                    && !language.starts_with('-')
+                {
+                    look.language = language.into();
+                    args.next();
+                }
             }
             _ => {}
         }
@@ -139,7 +151,16 @@ fn args(args: &[OsString]) -> Result<(Command, Look), String> {
 
 pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let (command, mut look) = args(args_os)?;
-    let path = system::config_path()?;
+    let path = if matches!(command, Command::PrepareUninstall) {
+        let directory = system::config_directory()?;
+        match directory.canonicalize() {
+            Ok(directory) => directory.join("layout.json"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{}: {error}", directory.display())),
+        }
+    } else {
+        system::config_path()?
+    };
     let mut identity = DefaultHasher::new();
     path.as_os_str()
         .to_string_lossy()
@@ -148,6 +169,9 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     let identity = identity.finish();
     let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
     let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
+    if matches!(command, Command::PrepareUninstall) {
+        return prepare_uninstall(PCWSTR(class.as_ptr()));
+    }
     if matches!(
         command,
         Command::ToggleHidden | Command::DesktopClick | Command::Hide | Command::Quit
@@ -204,7 +228,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
         OleInitialize(None).map_err(|error| error.to_string())?;
     }
     let _ole = Ole;
-    let mut look_file = system::LookFile::new();
+    let mut look_file = system::LookFile::new().with_language(look.language.clone());
     if let Some(new) = look_file.refresh() {
         look = new;
     }
@@ -244,6 +268,35 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
                 report(Some(control), &error);
             }
         }
+    }
+}
+
+fn prepare_uninstall(class: PCWSTR) -> Result<(), String> {
+    // SAFETY: class is a live terminated name. Windows writes the PID into our local buffer.
+    let (hwnd, pid) = unsafe {
+        let Ok(hwnd) = FindWindowW(class, PCWSTR::null()) else {
+            return Ok(());
+        };
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
+            return Ok(());
+        }
+        (hwnd, pid)
+    };
+    // SAFETY: Request only synchronization access to the profile's controller process.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        .map_err(|error| error.to_string())?;
+    let sent = window::send(hwnd, Command::PrepareUninstall);
+    // SAFETY: This temporary owned handle stays live until the wait finishes and is closed once.
+    let result = unsafe {
+        let waited = WaitForSingleObject(process, if sent { 100_000 } else { 0 });
+        let _ = CloseHandle(process);
+        waited
+    };
+    if result == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err("RustyFences could not finish shutting down before removal.".into())
     }
 }
 
@@ -562,6 +615,7 @@ struct App {
     portal_tx: mpsc::Sender<file_operations::Outcome>,
     portal_rx: mpsc::Receiver<file_operations::Outcome>,
     portal_busy: Arc<AtomicBool>,
+    exit_pending: bool,
     desktop_suggestions: Option<organizer_ui::PendingSuggestions>,
 }
 
@@ -660,6 +714,7 @@ impl App {
             portal_tx,
             portal_rx,
             portal_busy: Arc::new(AtomicBool::new(false)),
+            exit_pending: false,
             desktop_suggestions: None,
         }
     }
@@ -1369,6 +1424,10 @@ impl App {
             }
             Command::SelectFences => self.start_drawing(true),
             Command::Quit => self.action(self.control, Action::Quit),
+            Command::PrepareUninstall => {
+                self.exit_pending = true;
+                Ok(())
+            }
         }
     }
 
@@ -3445,8 +3504,15 @@ impl App {
             }
             self.refresh_folders();
             if let Err(error) = outcome.result {
-                report(Some(self.control), &error);
+                if self.exit_pending {
+                    eprintln!("RustyFences: {error}");
+                } else {
+                    report(Some(self.control), &error);
+                }
             }
+        }
+        if self.exit_pending && !self.portal_busy.load(std::sync::atomic::Ordering::Acquire) {
+            return self.action(self.control, Action::Quit);
         }
         if now.duration_since(self.last_refresh) >= Duration::from_secs(2) {
             self.last_refresh = now;

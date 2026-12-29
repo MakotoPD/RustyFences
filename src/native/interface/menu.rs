@@ -1,5 +1,6 @@
 use super::{
     super::{
+        locale::Locale,
         menu::{Mark, Row},
         system::{self, Look},
     },
@@ -34,17 +35,23 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub fn collect<T>(rows: Vec<Row<T>>, actions: &mut Vec<Option<T>>) -> Vec<Self> {
+    pub fn collect<T>(
+        rows: Vec<Row<T>>,
+        actions: &mut Vec<Option<T>>,
+        locale: Locale,
+    ) -> Vec<Self> {
         rows.into_iter()
             .map(|row| match row {
                 Row::Item(label, mark, checked, action) => {
                     let id = actions.len();
                     actions.push(Some(action));
-                    Self::Action(label, mark, checked, id)
+                    Self::Action(label.localize(locale), mark, checked, id)
                 }
-                Row::Group(label, mark, rows) => {
-                    Self::Group(label, mark, Self::collect(rows, actions).into())
-                }
+                Row::Group(label, mark, rows) => Self::Group(
+                    label.localize(locale),
+                    mark,
+                    Self::collect(rows, actions, locale).into(),
+                ),
                 Row::Separator => Self::Separator,
             })
             .collect()

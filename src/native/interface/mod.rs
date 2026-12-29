@@ -152,6 +152,12 @@ fn request_modal<T>(
     let (reply, result) = mpsc::channel();
     sender()?.send_blocking(make(reply)).ok()?;
     loop {
+        if super::window::UNINSTALL_REQUESTED.get() {
+            if let Some(cancel) = cancel_menu {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
         match result.recv_timeout(Duration::from_millis(8)) {
             Ok(value) => return Some(value),
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
@@ -203,7 +209,7 @@ pub fn menu<T>(
     glass: bool,
 ) -> Option<T> {
     let mut actions = Vec::new();
-    let rows = menu::Entry::collect(rows, &mut actions);
+    let rows = menu::Entry::collect(rows, &mut actions, look.locale());
     let cancel = Arc::new(AtomicBool::new(false));
     // SAFETY: The caller owns this window. These calls request focus and record the actual
     // foreground, which can remain on the invoking window during the popup's lifetime.

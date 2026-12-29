@@ -548,20 +548,26 @@ pub fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), Strin
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
-    let dir = std::env::var_os("RUSTYFENCES_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("RUSTYFILES_CONFIG_DIR")
-                .map(|dir| PathBuf::from(dir).join("rustyfences"))
-        })
-        .or_else(|| std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("rustyfences")))
-        .ok_or("No settings directory is available.")?;
+    let dir = config_directory()?;
     // Resolve aliases before using the path as part of the instance name.
     fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let dir = dir
         .canonicalize()
         .map_err(|error| format!("{}: {error}", dir.display()))?;
     Ok(dir.join("layout.json"))
+}
+
+pub fn config_directory() -> Result<PathBuf, String> {
+    std::env::var_os("RUSTYFENCES_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RUSTYFILES_CONFIG_DIR")
+                .filter(|path| !path.is_empty())
+                .map(|dir| PathBuf::from(dir).join("rustyfences"))
+        })
+        .or_else(|| std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("rustyfences")))
+        .ok_or_else(|| "No settings directory is available.".into())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -584,6 +590,7 @@ pub struct Palette {
 #[serde(default)]
 pub struct Look {
     pub theme: String,
+    pub language: String,
     material: String,
     pub menu_material: String,
     pub font: String,
@@ -600,6 +607,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            language: String::new(),
             material: "solid".into(),
             menu_material: "automatic".into(),
             font: "Segoe UI".into(),
@@ -654,6 +662,10 @@ pub struct ChromeColors {
 }
 
 impl Look {
+    pub(super) fn locale(&self) -> super::locale::Locale {
+        super::locale::Locale::select(&self.language)
+    }
+
     pub fn resolved(&self, appearance: &Appearance) -> Self {
         let mut look = self.clone();
         if appearance.theme != Theme::Host {
@@ -827,6 +839,7 @@ impl Look {
 pub struct LookFile {
     path: Option<PathBuf>,
     stamp: Option<SystemTime>,
+    fallback_language: String,
 }
 
 impl LookFile {
@@ -855,7 +868,16 @@ impl LookFile {
                         .join("look.json")
                 })
             });
-        Self { path, stamp: None }
+        Self {
+            path,
+            stamp: None,
+            fallback_language: String::new(),
+        }
+    }
+
+    pub fn with_language(mut self, language: String) -> Self {
+        self.fallback_language = language;
+        self
     }
 
     pub fn available(&self) -> bool {
@@ -874,7 +896,11 @@ impl LookFile {
         if self.stamp == Some(stamp) {
             return None;
         }
-        let look = serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()?;
+        let mut look: Look =
+            serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()?;
+        if look.language.is_empty() {
+            look.language.clone_from(&self.fallback_language);
+        }
         self.stamp = Some(stamp);
         Some(look)
     }

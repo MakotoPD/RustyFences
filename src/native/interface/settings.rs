@@ -40,13 +40,6 @@ const MOTION: [(Option<bool>, &str); 3] = [
     (Some(false), "Off"),
 ];
 const NAMES: [(bool, &str); 2] = [(false, "Show"), (true, "Hide")];
-const LABELS: title_bar::Labels = title_bar::Labels {
-    close: "Close",
-    minimize: "Minimize",
-    maximize: "Maximize",
-    restore: "Restore",
-};
-
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Theme,
@@ -342,6 +335,7 @@ pub fn show(
         .as_ref()
         .and_then(|id| fences.iter().position(|fence| &fence.id == id));
     let look = host.resolved(&draft);
+    let locale = look.locale();
     surface::apply_controls(app, &look);
     let fallback = surface::window_background(&look, draft.material);
     let options = WindowOptions {
@@ -357,7 +351,7 @@ pub fn show(
     };
     let _ = app.open_window_sync(options, move |window, cx| {
         let hwnd = surface::hwnd(window);
-        window.set_window_title("RustyFences Settings");
+        window.set_window_title(locale.text("RustyFences Settings"));
         surface::style(hwnd, look.dark(), false);
         let glass = (look.material(draft.material) == Material::LiquidGlass)
             .then(|| surface::Glass::start(hwnd, look.dark()))
@@ -390,7 +384,8 @@ pub fn show(
             });
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
+            let search =
+                cx.new(|cx| InputState::new(window, cx).placeholder(locale.text("Find a setting")));
             let search_events = cx.subscribe_in(
                 &search,
                 window,
@@ -476,6 +471,7 @@ impl SettingsView {
     fn matches(&self, cx: &App) -> impl Iterator<Item = (Page, usize, &'static str)> + use<> {
         let query = self.search.read(cx).value();
         let has_fences = !self.fences.is_empty();
+        let locale = self.host.locale();
         Page::ALL
             .into_iter()
             .filter(move |page| *page != Page::Fences || has_fences)
@@ -485,8 +481,16 @@ impl SettingsView {
                     .iter()
                     .enumerate()
                     .filter_map(move |(i, (name, terms))| {
-                        name_matches(&format!("{} {name} {terms}", page.title()), &query)
-                            .then_some((page, i, *name))
+                        let label = locale.text(name);
+                        name_matches(
+                            &format!(
+                                "{} {} {label} {name} {terms}",
+                                locale.text(page.title()),
+                                page.title()
+                            ),
+                            &query,
+                        )
+                        .then_some((page, i, label))
                     })
             })
     }
@@ -756,7 +760,16 @@ impl SettingsView {
         p: surface::Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let values = self.values(which);
+        let locale = self.host.locale();
+        let mut values = self.values(which);
+        if which != Choice::Fence {
+            for (label, _) in &mut values {
+                let localized = locale.text(label);
+                if localized != label {
+                    *label = localized.to_owned();
+                }
+            }
+        }
         let selected = values
             .iter()
             .find(|(_, selected)| *selected)
@@ -774,7 +787,7 @@ impl SettingsView {
                 };
                 cx.notify();
             }));
-        let row = card(p, glyph, title, trigger.into_any_element());
+        let row = card(p, glyph, locale.text(title), trigger.into_any_element());
         if self.expanded != Some(which) {
             return row.into_any_element();
         }
@@ -1008,6 +1021,8 @@ fn card(p: surface::Palette, glyph: I, title: &'static str, control: AnyElement)
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = self.host.resolved(&self.draft);
+        let locale = look.locale();
+        let tr = |text: &'static str| locale.text(text);
         window.set_rem_size(px(16. * f32::from(look.text_percent) / 100.));
         let p = surface::Palette::from(&look);
         let glass_ready = self.glass.as_ref().is_some_and(surface::Glass::ready);
@@ -1023,13 +1038,22 @@ impl Render for SettingsView {
                 hover: p.hover,
                 pressed: p.pressed,
             },
-            labels: LABELS,
+            labels: title_bar::Labels {
+                close: tr("Close"),
+                minimize: tr("Minimize"),
+                maximize: tr("Maximize"),
+                restore: tr("Restore"),
+            },
             height: tokens::caption::HEIGHT,
             content: h_flex()
                 .items_center()
                 .gap_2()
                 .child(Icon::new(I::Settings).size(icon::SM))
-                .child(typography::BODY.apply(div()).child("RustyFences Settings"))
+                .child(
+                    typography::BODY
+                        .apply(div())
+                        .child(tr("RustyFences Settings")),
+                )
                 .into_any_element(),
         };
         let nav = v_flex()
@@ -1064,7 +1088,7 @@ impl Render for SettingsView {
                         })
                         .hover(|style| style.bg(p.hover))
                         .child(Icon::new(glyph).size(icon::MD))
-                        .child(typography::BODY.apply(div()).child(label))
+                        .child(typography::BODY.apply(div()).child(tr(label)))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.page = page;
                             view.expanded = None;
@@ -1421,22 +1445,23 @@ impl Render for SettingsView {
                 .p_4()
                 .gap_2()
                 .child(typography::TITLE.apply(div()).child(if searching {
-                    "Search results"
+                    tr("Search results")
                 } else {
-                    self.page.title()
+                    tr(self.page.title())
                 }))
                 .when(searching, |panel| {
                     let results: Vec<_> = self.matches(cx).collect();
                     panel
                         .children(
-                            (results.is_empty())
-                                .then(|| div().text_color(p.muted).child("No matching settings")),
+                            (results.is_empty()).then(|| {
+                                div().text_color(p.muted).child(tr("No matching settings"))
+                            }),
                         )
                         .children(results.into_iter().enumerate().map(
                             |(i, (page, index, name))| {
                                 button(
                                     ("setting-result", i),
-                                    format!("{name} · {}", page.title()),
+                                    format!("{name} · {}", tr(page.title())),
                                     p,
                                     false,
                                 )
@@ -1455,7 +1480,7 @@ impl Render for SettingsView {
                             typography::BODY
                                 .apply(div())
                                 .text_color(p.muted)
-                                .child(status),
+                                .child(tr(status)),
                         )
                         .child(h_flex().py_2().child(reset))
                         .children(cards)
@@ -1467,9 +1492,9 @@ impl Render for SettingsView {
             .gap_2()
             .border_t(BORDER)
             .border_color(p.divider)
-            .child(button("cancel", "Cancel", p, false).on_click(|_, w, _| w.remove_window()))
+            .child(button("cancel", tr("Cancel"), p, false).on_click(|_, w, _| w.remove_window()))
             .child(
-                button("apply", "Apply", p, true)
+                button("apply", tr("Apply"), p, true)
                     .on_click(cx.listener(|view, _, w, _| view.apply(w))),
             );
         v_flex()
@@ -1504,7 +1529,7 @@ impl Render for SettingsView {
                 div()
                     .px_4()
                     .pt_3()
-                    .child(Input::new(&self.search, |_, _, _, _| {}).clear_button("Clear")),
+                    .child(Input::new(&self.search, |_, _, _, _| {}).clear_button(tr("Clear"))),
             )
             .child(
                 h_flex()

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 #[cfg(windows)]
 mod native;
 
-const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y> | --draw-fence | --select-fences | --settings | --peek]\n       rustyfences [--show-fences | --hide-fences | --toggle-fences | --undo | --redo | --quit]\n       rustyfences check-config <layout.json>\n       rustyfences config show [layout.json]\n       rustyfences fence list [layout.json]";
+const USAGE: &str = "Usage: rustyfences [--create-fence <x> <y> | --draw-fence | --select-fences | --settings | --peek]\n       rustyfences [--show-fences | --hide-fences | --toggle-fences | --undo | --redo | --quit | --uninstall]\n       rustyfences check-config <layout.json>\n       rustyfences config show [layout.json]\n       rustyfences fence list [layout.json]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -55,7 +55,11 @@ fn main() -> ExitCode {
         _ => {
             #[cfg(windows)]
             if let Err(error) = native::run(&args) {
-                native::report(None, &error);
+                if args.iter().any(|arg| arg == "--uninstall") {
+                    eprintln!("{error}");
+                } else {
+                    native::report(None, &error);
+                }
                 return ExitCode::FAILURE;
             }
             #[cfg(not(windows))]

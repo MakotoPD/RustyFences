@@ -51,6 +51,7 @@ pub enum Command {
     Show,
     SelectFences,
     Quit,
+    PrepareUninstall,
 }
 
 pub enum Event {
@@ -118,6 +119,7 @@ thread_local! {
     static GUIDE_PAINT: RefCell<HashMap<isize, [u8; 3]>> = RefCell::new(HashMap::new());
     static DRAG_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
     static INTERNAL_DRAG: Cell<bool> = const { Cell::new(false) };
+    pub(super) static UNINSTALL_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn scene(hwnd: HWND) -> Option<Rc<Scene>> {
@@ -254,6 +256,7 @@ pub fn send(hwnd: HWND, command: Command) -> bool {
         Command::Show => [10, 0, 0],
         Command::SelectFences => [11, 0, 0],
         Command::Quit => [12, 0, 0],
+        Command::PrepareUninstall => [13, 0, 0],
     };
     let data = COPYDATASTRUCT {
         dwData: IPC,
@@ -309,6 +312,10 @@ unsafe extern "system" fn control_proc(
                 10 => Command::Show,
                 11 => Command::SelectFences,
                 12 => Command::Quit,
+                13 => {
+                    UNINSTALL_REQUESTED.set(true);
+                    Command::PrepareUninstall
+                }
                 _ => return LRESULT(0),
             };
             queue(Event::Command(command));
