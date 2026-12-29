@@ -1,7 +1,7 @@
 use super::{
     super::{locale::Locale, system::Look},
     glass_preview::GlassPreview,
-    settings::{SettingsEvent, button},
+    settings::{SettingsEvent, SettingsTool, button},
     surface::{self, DesktopShade, Palette, WelcomeWallpaper},
 };
 use gpui::*;
@@ -98,19 +98,28 @@ struct Welcome {
     shade: Option<DesktopShade>,
     preview_revision: usize,
     focus: FocusHandle,
-    reply: Option<Sender<SettingsEvent>>,
+    launch: Option<Launch>,
+}
+
+#[derive(Clone)]
+pub(super) enum Launch {
+    FirstRun(Sender<SettingsEvent>),
+    Replay(Sender<SettingsEvent>),
+}
+
+impl Launch {
+    fn finish(self, selection: Option<Selection>) {
+        if let Self::FirstRun(reply) = self {
+            let _ = reply.send(SettingsEvent::Welcome(selection));
+        }
+    }
 }
 
 struct WelcomeWindow(WindowHandle<Welcome>);
 
 impl Global for WelcomeWindow {}
 
-pub(super) fn show(
-    app: &mut App,
-    host: Look,
-    appearance: Appearance,
-    reply: Option<Sender<SettingsEvent>>,
-) {
+pub(super) fn show(app: &mut App, host: Look, appearance: Appearance, launch: Launch) {
     if let Some(handle) = app.try_global::<WelcomeWindow>().map(|window| window.0)
         && handle
             .update(app, |_, window, _| window.activate_window())
@@ -119,9 +128,7 @@ pub(super) fn show(
         return;
     }
     let Some(display) = app.primary_display() else {
-        if let Some(reply) = reply {
-            let _ = reply.send(SettingsEvent::Welcome(None));
-        }
+        launch.finish(None);
         return;
     };
     let screen = display.visible_bounds().size;
@@ -130,7 +137,7 @@ pub(super) fn show(
         size(screen.width.min(px(680.)), screen.height.min(px(424.))),
         app,
     );
-    let failed = reply.clone();
+    let failed = launch.clone();
     let opened = app.open_window_sync(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -165,25 +172,21 @@ pub(super) fn show(
                     shade,
                     preview_revision: 0,
                     focus,
-                    reply,
+                    launch: Some(launch),
                 }
             })
         },
     );
     match opened {
         Ok(handle) => app.set_global(WelcomeWindow(handle)),
-        Err(_) => {
-            if let Some(reply) = failed {
-                let _ = reply.send(SettingsEvent::Welcome(None));
-            }
-        }
+        Err(_) => failed.finish(None),
     }
 }
 
 impl Drop for Welcome {
     fn drop(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(SettingsEvent::Welcome(None));
+        if let Some(launch) = self.launch.take() {
+            launch.finish(None);
         }
     }
 }
@@ -200,10 +203,17 @@ impl Welcome {
     }
 
     fn finish(&mut self, window: &mut Window) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(SettingsEvent::Welcome(Some(self.selection)));
+        if let Some(launch) = self.launch.take() {
+            launch.finish(Some(self.selection));
         }
         self.close(window);
+    }
+
+    fn review_desktop_groups(&mut self, window: &mut Window) {
+        if let Some(Launch::Replay(reply)) = self.launch.take() {
+            self.close(window);
+            let _ = reply.send(SettingsEvent::Tool(SettingsTool::OrganizeDesktop));
+        }
     }
 
     fn close(&mut self, window: &mut Window) {
@@ -461,7 +471,9 @@ impl Render for Welcome {
             material: self.selection.material,
             ..self.appearance.clone()
         });
-        let preview_only = self.reply.is_none();
+        let preview_only = matches!(self.launch, Some(Launch::Replay(_)));
+        let review_files =
+            preview_only && self.step == Step::Desktop && self.selection.start == Start::Organize;
         let p = Palette::from(&look);
         let locale = look.locale();
         let tr = |label: &'static str| locale.text(label);
@@ -536,6 +548,7 @@ impl Render for Welcome {
             let hint = match self.step {
                 Step::Theme => "Choose the colors used by your fences.",
                 Step::Material => "Choose how much of the wallpaper shows through.",
+                Step::Desktop if preview_only => "This preview uses sample files.",
                 Step::Desktop => "Groups keep files in their original locations.",
                 Step::Welcome => unreachable!(),
             };
@@ -620,6 +633,20 @@ impl Render for Welcome {
                                 )
                                 .tab_index(0)
                                 .on_click(cx.listener(|view, _, window, _| view.close(window)))
+                            }))
+                            .children(review_files.then(|| {
+                                button(
+                                    "welcome-organize-desktop",
+                                    tr("Organize desktop files"),
+                                    p,
+                                    false,
+                                )
+                                .tab_index(0)
+                                .on_click(cx.listener(
+                                    |view, _, window, _| {
+                                        view.review_desktop_groups(window);
+                                    },
+                                ))
                             }))
                             .child(
                                 h_flex()

@@ -2,6 +2,7 @@ use super::*;
 use interface::Field;
 use organize::{EntryKind, MAX_RESULTS, SuggestedGroup, default_result_limit};
 use windows::Win32::System::Ole::OleInitialize;
+use windows::core::PCWSTR;
 
 pub(super) struct PendingSuggestions {
     point: POINT,
@@ -178,22 +179,30 @@ impl App {
         };
         let pending = self.desktop_suggestions.take().expect("pending organizer");
         let suggestions = self.group_suggestions(entries?);
-        if pending.automatic {
-            return if suggestions.is_empty() {
-                Ok(())
-            } else {
-                self.apply_suggestions(suggestions, pending.point)
-            };
-        }
+        let locale = self.look.locale();
         if suggestions.is_empty() {
-            return Err("There are no ungrouped files in this folder.".into());
+            let message = system::wide(locale.text("No ungrouped files were found."));
+            // SAFETY: The controller belongs to this thread and the terminated
+            // message stays alive while Windows displays it.
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(self.control),
+                    PCWSTR(message.as_ptr()),
+                    w!("RustyFences"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return Ok(());
+        }
+        if pending.automatic {
+            return self.apply_suggestions(suggestions, pending.point);
         }
         let count = suggestions
             .iter()
             .map(|group| group.items.len())
             .sum::<usize>();
         let mut rows = vec![Row::item(
-            format!("Create all fences · {count} items"),
+            format!("{} · {count}", locale.text("Create all fences")),
             Mark::Add,
             None,
         )];
@@ -201,8 +210,8 @@ impl App {
             Row::item(
                 format!(
                     "{} {} · {}",
-                    self.look.locale().text("Create"),
-                    self.look.locale().text(group.title),
+                    locale.text("Create"),
+                    locale.text(group.title),
                     group.items.len()
                 ),
                 Mark::Add,

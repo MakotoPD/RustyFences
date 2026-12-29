@@ -200,6 +200,9 @@ mod tests {
             "Run introduction",
             "Your settings and fences stay as they are.",
             "Group files automatically",
+            "Create all fences",
+            "This preview uses sample files.",
+            "No ungrouped files were found.",
         ];
         let expected = Locale::select("pl-PL").0.unwrap();
         let expected =

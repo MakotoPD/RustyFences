@@ -2835,6 +2835,7 @@ impl App {
                         RestoreDisplays => Action::RestoreDisplayProfile,
                         Import => Action::Import,
                         Export => Action::Export,
+                        OrganizeDesktop => Action::OrganizeDesktop,
                     };
                     self.action(self.control, action)?;
                 }

@@ -386,6 +386,7 @@ pub enum SettingsTool {
     RestoreDisplays,
     Import,
     Export,
+    OrganizeDesktop,
 }
 
 macro_rules! changed {
@@ -1880,8 +1881,9 @@ impl Render for SettingsView {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let host = view.host.clone();
                                 let appearance = view.original_appearance.clone();
+                                let launch = super::welcome::Launch::Replay(view.reply.clone());
                                 cx.defer(move |app| {
-                                    super::welcome::show(app, host, appearance, None)
+                                    super::welcome::show(app, host, appearance, launch)
                                 });
                             })),
                     )
