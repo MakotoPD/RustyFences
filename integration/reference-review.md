@@ -1,0 +1,16 @@
+# Architecture references
+
+| Project and revision | What we inspected | Application to RustyFences |
+| --- | --- | --- |
+| [RustyFiles](https://github.com/gelenmedya/rustyfiles/tree/4954e13e36f225ff53e177824320cee0c21837e3) | `addon_look.rs`, `addons_page.rs`, desktop tile projection, DirectLook IPC and HyperSearch launcher | Follow the shared appearance, filter owned icons at the desktop view, and open the host's preview and search surfaces. |
+| [RustyGroups](https://github.com/k1rkman/rustygroups/tree/1ad54fa) | `src/desktop.rs`, `src/zorder.rs`, `src/transfer.rs`, launcher and look input | Keep the organizer in a separate process and preserve the host's layout when showing or hiding fences. |
+| [PecoFence](https://github.com/DayuanJiang/PecoFence/tree/7301651) | Folder views, selection, docking, roll behavior, popup handling, icon extraction, and settings | The feature checklist in [PLAN.md](../PLAN.md) tracks the corresponding workflows. See the bundled Apache notice for reused icon and preview code. |
+| [DuckDock](https://github.com/xBenKu/duckdock/tree/3c35fa3) | `src/icons.rs` and the separation between panel, model, and drop handling | Cache icon work independently from the layout. RustyFences uses an in-memory cache for thumbnails. |
+| [DeskFence](https://github.com/ZeppelinTsai/deskfence/tree/9fac20f) | `deskfence.py` desktop recognition, `WM_DROPFILES`, and periodic desktop maintenance | Use the host to identify desktop gestures and use OLE for negotiated drops. ReadDirectoryChangesW notifications drive folder refresh. |
+| [Paddock](https://github.com/HappyDane/Paddock/tree/5286d01) | `DesktopDrawController.cs` and `ScreenHelper.cs` | Keep drawing transient and cancellable. Dispatch original screen coordinates and coalesce visual changes while dragging. |
+| [Padx](https://github.com/serkanyardim/padx/tree/d6abaa1) | `Helpers/Lang.cs`, alternate control styling, and its UI watchdog service | Load an embedded language catalog and retain English for missing strings. Keep user-supplied names unchanged. |
+| [Advanced DeskBox](https://github.com/01-xzl/Advanced_DeskBox/tree/7b60ce6) | `recycle_bin.rs` and its companion ABI notes | Use the Shell's Recycle Bin and keep COM work off the UI thread. RustyFences uses a recycle-specific interface with an error when that action is unavailable. |
+| [Seelen UI](https://github.com/eythaann/Seelen-UI/tree/63c14f8) | `libs/positioning/src/windows/shell_view.rs` and positioning modules | Keep window lifetimes and restoration ownership explicit. RustyFences filters icons in its host's view and does not cloak other applications' windows. |
+| [WinRust](https://github.com/HuhDept/WinRust/tree/33af69f) | `ReShell/src/watchdog.rs` and shell window identification | Ensure a stale controller cannot keep desktop tiles hidden after the add-on exits. |
+
+RustyGroups, DuckDock, DeskFence, Paddock, and Padx use MIT at the inspected revisions. PecoFence uses Apache-2.0. Advanced DeskBox uses GPL-3.0 and Seelen UI uses AGPL-3.0. WinRust provides MIT and Apache-2.0 root license files. The RustyFiles patch and previously adapted PecoFence code retain their notices under `integration/`. The remaining projects were reviewed for architecture and behavior.

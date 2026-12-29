@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Shell::{
-    BHID_Transfer, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD, FOLDERID_RecycleBinFolder,
-    FileOperation, IFileOperation, ILFree, IShellItem, ITransferSource, SHCreateItemFromIDList,
-    SHCreateItemFromParsingName, SHGetKnownFolderIDList, TSF_NORMAL,
+    BHID_Transfer, FOF_NO_CONNECTED_ELEMENTS, FOF_RENAMEONCOLLISION, FOFX_ADDUNDORECORD,
+    FOFX_PRESERVEFILEEXTENSIONS, FOLDERID_RecycleBinFolder, FileOperation, IFileOperation, ILFree,
+    IShellItem, ITransferSource, SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHGetKnownFolderIDList, TSF_NORMAL,
 };
 use windows::core::PCWSTR;
 
@@ -156,7 +157,12 @@ pub(super) fn transfer(
         unsafe {
             let native: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-            native.SetOperationFlags(FOF_RENAMEONCOLLISION | FOFX_ADDUNDORECORD)?;
+            native.SetOperationFlags(
+                FOF_RENAMEONCOLLISION
+                    | FOF_NO_CONNECTED_ELEMENTS
+                    | FOFX_ADDUNDORECORD
+                    | FOFX_PRESERVEFILEEXTENSIONS,
+            )?;
             for path in sources {
                 let source = shell_item(path)?;
                 match operation {

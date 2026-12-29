@@ -4,7 +4,7 @@ The patch targets RustyFiles revision `4954e13e36f225ff53e177824320cee0c21837e3`
 
 ## Catalog package
 
-The Windows workflow tests x64 and ARM64. A manual workflow run attaches test ZIPs as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
+The Windows workflow tests x64 and ARM64. A push to main or a manual run attaches test ZIPs as artifacts. A version-tag push publishes the packages and icon after both jobs pass. Each ZIP contains `rustyfences.exe` at its root.
 
 Generate a catalog manifest from the release ZIPs so the checksums and byte sizes come from the actual files.
 
@@ -48,6 +48,8 @@ cargo +1.100.1 run --locked -p rf-app --bin rustyfiles -- --desktop-preview
 Right-click an empty area of the scratch desktop preview, choose **Create fence**, and check that the fence appears above the preview at the initial right-click position. To repeat the check with the classic menu, set `always_classic = true` in the `[menu]` section of the test profile's `settings.toml` and restart the preview. The command should be absent in a profile without the add-on's `installed.json`. The tray menu and `--draw-fence` also work with the public RustyFiles release.
 
 With the add-on running, double-click an empty area in the scratch desktop to hide the fences and double-click again to show them. Check that double-clicking a desktop item still opens it and that **Stay visible when fences are hidden** exempts the selected fence. Turn off **Hide fences with a desktop double-click** in the add-on's settings to disable the gesture.
+
+The patched launcher passes an absolute `RUSTYFILES_EXE` to RustyFences. Press Space on a file to toggle DirectLook. Open **HyperSearch…** from the tray to use the host's file index. The add-on's own Peek search continues to search loaded fence items. For an isolated preview test, set `RUSTYFILES_LOOK_INSTANCE` to a unique value before launching the host.
 
 Open **Settings…** in RustyFences, choose **Use RustyFiles appearance**, and apply the change. Change the theme, accent, text size, or material in the scratch RustyFiles profile, then check the fence and reopen its context menu. The patched build also publishes the popup material and the default densities and animation preference.
 

@@ -5,7 +5,7 @@
 use super::system::wide;
 use rustyfences::layout::Bounds;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -34,15 +34,27 @@ struct Key {
 }
 
 struct Cache {
-    jobs: async_channel::Sender<Key>,
-    results: Receiver<(Key, Option<Image>)>,
-    entries: HashMap<Key, Option<Rc<Image>>>,
+    jobs: async_channel::Sender<(u64, Key)>,
+    results: Receiver<(u64, Key, Option<Image>)>,
+    entries: HashMap<Key, Entry>,
+    bytes: usize,
+    sequence: u64,
 }
+
+struct Entry {
+    job: Option<u64>,
+    last_used: u64,
+    image: Option<Rc<Image>>,
+}
+
+const QUEUE_LIMIT: usize = 64;
+const CACHE_LIMIT: usize = 2048;
+const IMAGE_BUDGET: usize = 32 * 1024 * 1024;
 
 impl Cache {
     fn new() -> Self {
-        let (jobs, work) = async_channel::unbounded::<Key>();
-        let (complete, results) = mpsc::channel();
+        let (jobs, work) = async_channel::bounded::<(u64, Key)>(QUEUE_LIMIT);
+        let (complete, results) = mpsc::sync_channel(QUEUE_LIMIT);
         for _ in 0..2 {
             let (work, complete) = (work.clone(), complete.clone());
             std::thread::spawn(move || {
@@ -50,9 +62,9 @@ impl Cache {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                     return;
                 }
-                while let Ok(key) = work.recv_blocking() {
+                while let Ok((id, key)) = work.recv_blocking() {
                     let image = shell_image(&key.path, key.size, !key.picture).ok();
-                    if complete.send((key, image)).is_err() {
+                    if complete.send((id, key, image)).is_err() {
                         break;
                     }
                 }
@@ -64,6 +76,29 @@ impl Cache {
             jobs,
             results,
             entries: HashMap::new(),
+            bytes: 0,
+            sequence: 0,
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.entries.len() < CACHE_LIMIT && self.bytes <= IMAGE_BUDGET {
+            return;
+        }
+        let mut oldest: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.job.is_none())
+            .map(|(key, entry)| (entry.last_used, key.clone()))
+            .collect();
+        oldest.sort_unstable_by_key(|(access, _)| *access);
+        for (_, key) in oldest {
+            if self.entries.len() <= CACHE_LIMIT * 7 / 8 && self.bytes <= IMAGE_BUDGET * 7 / 8 {
+                break;
+            }
+            if let Some(image) = self.entries.remove(&key).and_then(|entry| entry.image) {
+                self.bytes -= image.bgra.len();
+            }
         }
     }
 }
@@ -78,13 +113,44 @@ pub fn collect() -> bool {
             return false;
         };
         let mut changed = false;
-        for (key, result) in cache.results.try_iter() {
-            if let Some(entry) = cache.entries.get_mut(&key) {
-                changed |= result.is_some();
-                *entry = result.map(Rc::new);
+        for (id, key, result) in cache.results.try_iter() {
+            changed = true;
+            if let Some(entry) = cache
+                .entries
+                .get_mut(&key)
+                .filter(|entry| entry.job == Some(id))
+            {
+                entry.job = None;
+                cache.bytes += result.as_ref().map_or(0, |image| image.bgra.len());
+                entry.image = result.map(Rc::new);
             }
         }
+        cache.trim();
         changed
+    })
+}
+
+pub fn invalidate(paths: &[PathBuf]) -> bool {
+    CACHE.with_borrow_mut(|cache| {
+        let Some(cache) = cache.as_mut() else {
+            return false;
+        };
+        let paths: HashSet<_> = paths
+            .iter()
+            .map(|path| super::paths::comparison(path))
+            .collect();
+        let size = cache.entries.len();
+        cache.entries.retain(|key, entry| {
+            if paths.contains(&super::paths::comparison(&key.path)) {
+                if let Some(image) = &entry.image {
+                    cache.bytes -= image.bgra.len();
+                }
+                false
+            } else {
+                true
+            }
+        });
+        cache.entries.len() != size
     })
 }
 
@@ -103,17 +169,23 @@ fn image(path: &Path, size: u32, picture: bool) -> Option<Rc<Image>> {
             size,
             picture,
         };
-        if cache.entries.len() >= 2048 && !cache.entries.contains_key(&key) {
-            cache.entries.clear();
+        cache.sequence += 1;
+        let sequence = cache.sequence;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.last_used = sequence;
+            return entry.image.clone();
         }
-        cache
-            .entries
-            .entry(key.clone())
-            .or_insert_with(|| {
-                let _ = cache.jobs.try_send(key);
-                None
-            })
-            .clone()
+        if cache.jobs.try_send((sequence, key.clone())).is_ok() {
+            cache.entries.insert(
+                key,
+                Entry {
+                    job: Some(sequence),
+                    last_used: sequence,
+                    image: None,
+                },
+            );
+        }
+        None
     })
 }
 
@@ -547,6 +619,46 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_cache_evicts_old_entries_without_dropping_pending_work() {
+        let mut cache = Cache::new();
+        let key = |number| Key {
+            path: PathBuf::from(format!("fixture-{number}.png")),
+            size: 96,
+            picture: true,
+        };
+        let bitmap = Rc::new(Image {
+            width: 96,
+            height: 96,
+            bgra: vec![0; 96 * 96 * 4],
+        });
+        let count = IMAGE_BUDGET / bitmap.bgra.len() + 1;
+        for number in 0..count {
+            cache.bytes += bitmap.bgra.len();
+            cache.entries.insert(
+                key(number),
+                Entry {
+                    job: None,
+                    last_used: number as u64,
+                    image: Some(bitmap.clone()),
+                },
+            );
+        }
+        cache.entries.insert(
+            key(count),
+            Entry {
+                job: Some(1),
+                last_used: 0,
+                image: None,
+            },
+        );
+        cache.trim();
+        assert!(cache.bytes <= IMAGE_BUDGET);
+        assert!(!cache.entries.contains_key(&key(0)));
+        assert!(cache.entries.contains_key(&key(count - 1)));
+        assert_eq!(cache.entries[&key(count)].job, Some(1));
+    }
 
     #[test]
     fn shell_returns_an_original_icon_with_transparent_pixels() {

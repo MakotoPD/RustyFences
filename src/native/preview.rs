@@ -19,7 +19,7 @@ pub(super) fn toggle(path: PathBuf) {
         let (sender, receiver) = mpsc::sync_channel::<PathBuf>(1);
         std::thread::spawn(move || {
             for path in receiver {
-                if !seer(&path) {
+                if !super::host::preview(&path) && !seer(&path) {
                     quicklook(&path);
                 }
             }

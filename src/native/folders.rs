@@ -98,13 +98,20 @@ impl FolderEngine {
                 if std::thread::Builder::new()
                     .name(format!("RustyFences folder scan {index}"))
                     .spawn(move || {
-                        // SAFETY: Each worker initializes and releases its own STA for shell links.
-                        let ole = unsafe { OleInitialize(None) }.ok().map(|()| Ole);
+                        let mut ole = None;
                         while let Ok(job) = jobs.recv_blocking() {
                             if jobs.is_closed() {
                                 break;
                             }
-                            let result = if job.shortcuts && ole.is_some() {
+                            // SAFETY: Only shortcut jobs need an STA. The guard stays on the
+                            // worker that initializes it for the duration of all its COM calls.
+                            let shortcut_support = job.shortcuts
+                                && ole
+                                    .get_or_insert_with(|| {
+                                        unsafe { OleInitialize(None) }.ok().map(|()| Ole)
+                                    })
+                                    .is_some();
+                            let result = if shortcut_support {
                                 organize::scan_with_shortcuts(&job.source, system::shortcut_target)
                             } else {
                                 organize::scan(&job.source)
@@ -388,8 +395,9 @@ impl App {
         }
     }
 
-    pub(super) fn collect_folders(&mut self, now: Instant) -> bool {
+    pub(super) fn collect_folders(&mut self, now: Instant) -> (bool, bool) {
         let mut invalidate = false;
+        let mut changed_icons = false;
         if let Some(monitor) = &self.folder_engine.monitor {
             while let Ok(event) = monitor.rx.try_recv() {
                 match event {
@@ -416,6 +424,7 @@ impl App {
                         invalidate = true;
                     }
                     DirectoryEvent::Paths(paths) => {
+                        changed_icons |= super::icons::invalidate(&paths);
                         for (source, folder) in &mut self.folders {
                             if paths.iter().any(|path| matching_path(source, path)) {
                                 folder.invalidate();
@@ -455,6 +464,6 @@ impl App {
         if invalidate || changed {
             self.refresh_folders();
         }
-        changed
+        (changed, changed_icons)
     }
 }

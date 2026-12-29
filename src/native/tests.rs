@@ -1,9 +1,11 @@
 use super::*;
 use std::fs;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW,
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, SetThreadDesktop,
 };
+use windows::core::PCWSTR;
 
 fn wait_for_items(app: &mut App, hwnd: HWND, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(3);

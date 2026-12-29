@@ -1,3 +1,4 @@
+mod context_menu;
 mod desktop_icons;
 mod desktops;
 mod features;
@@ -5,8 +6,10 @@ mod file_operations;
 mod folders;
 mod frame_clock;
 mod glass;
+mod host;
 mod icons;
 mod interface;
+mod launcher;
 mod locale;
 mod menu;
 mod organizer_ui;
@@ -35,8 +38,6 @@ use rustyfences::placement::{Edge, ItemSection, Scroll};
 use selection::{Modifiers, Release, Selection};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
@@ -45,17 +46,12 @@ use system::{Look, cursor, dpi, px};
 use view::{DropMode, HEADER, Hit, Portal, Scene, ScrollFrame, Tab, Widget};
 use window::{Command, Event};
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, ReleaseMutex, WaitForSingleObject,
-};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
+use windows::Win32::System::Ole::OleUninitialize;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
+pub use launcher::{current_config, report, run};
 pub use pdf_thumbnail::run as pdf_thumbnail;
 
 const MIN_WIDTH: u32 = 210;
@@ -69,240 +65,6 @@ impl Drop for Ole {
             OleUninitialize();
         }
     }
-}
-
-struct Instance(HANDLE);
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: This thread owns the mutex and handle until the guard is dropped.
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-pub fn report(owner: Option<HWND>, error: &str) {
-    eprintln!("RustyFences: {error}");
-    let text = system::wide(error);
-    // SAFETY: The input strings stay null-terminated and live through the modal call.
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(text.as_ptr()),
-            w!("RustyFences"),
-            MB_OK | MB_ICONERROR,
-        );
-    }
-}
-
-fn args(args: &[OsString]) -> Result<(Command, Look), String> {
-    let mut command = Command::Open;
-    let mut look = Look::default();
-    let mut args = args.iter().peekable();
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--create-fence") => {
-                let mut coordinate = || {
-                    args.next()
-                        .and_then(|arg| arg.to_str()?.parse().ok())
-                        .ok_or("--create-fence requires two screen coordinates.")
-                };
-                command = Command::Create(POINT {
-                    x: coordinate()?,
-                    y: coordinate()?,
-                });
-            }
-            Some("--draw-fence") => command = Command::Draw,
-            Some("--settings") => command = Command::Settings,
-            Some("--peek") => command = Command::Peek,
-            Some("--toggle-fences") => command = Command::ToggleHidden,
-            Some("--desktop-double-click") => command = Command::DesktopClick,
-            Some("--undo") => command = Command::Undo,
-            Some("--redo") => command = Command::Redo,
-            Some("--hide-fences") => command = Command::Hide,
-            Some("--show-fences") => command = Command::Show,
-            Some("--select-fences") => command = Command::SelectFences,
-            Some("--quit") => command = Command::Quit,
-            Some("--uninstall") => command = Command::PrepareUninstall,
-            Some("--theme") => {
-                if let Some(theme) = args.peek().and_then(|arg| arg.to_str())
-                    && matches!(theme, "light" | "dark" | "black")
-                {
-                    look.theme = theme.into();
-                    args.next();
-                } else if args.peek().is_some_and(|arg| *arg == "system") {
-                    args.next();
-                }
-            }
-            Some("--lang") => {
-                if let Some(language) = args.peek().and_then(|arg| arg.to_str())
-                    && !language.starts_with('-')
-                {
-                    look.language = language.into();
-                    args.next();
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok((command, look))
-}
-
-pub fn run(args_os: &[OsString]) -> Result<(), String> {
-    let (command, mut look) = args(args_os)?;
-    let path = if matches!(command, Command::PrepareUninstall) {
-        let directory = system::config_directory()?;
-        match directory.canonicalize() {
-            Ok(directory) => directory.join("layout.json"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(format!("{}: {error}", directory.display())),
-        }
-    } else {
-        system::config_path()?
-    };
-    let mut identity = DefaultHasher::new();
-    path.as_os_str()
-        .to_string_lossy()
-        .to_lowercase()
-        .hash(&mut identity);
-    let identity = identity.finish();
-    let name = system::wide(format!("Local\\RustyFences.{identity:016x}"));
-    let class = system::wide(format!("RustyFences.Controller.{identity:016x}"));
-    if matches!(command, Command::PrepareUninstall) {
-        return prepare_uninstall(PCWSTR(class.as_ptr()));
-    }
-    if matches!(
-        command,
-        Command::ToggleHidden | Command::DesktopClick | Command::Hide | Command::Quit
-    ) {
-        // SAFETY: The profile-specific controller class is terminated and Win32 only looks it up.
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }
-            && !window::send(hwnd, command)
-            && !matches!(command, Command::DesktopClick)
-        {
-            return Err("The running instance did not accept the request.".into());
-        }
-        return Ok(());
-    }
-    // SAFETY: The name is null-terminated, there are no custom security attributes, and
-    // this process explicitly waits for ownership before it loads or saves the layout.
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
-        .map_err(|error| error.to_string())?;
-    let mut instance = None;
-    for _ in 0..50 {
-        // SAFETY: handle is live and class is null-terminated for FindWindowW.
-        match unsafe { WaitForSingleObject(handle, 40) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => {
-                instance = Some(Instance(handle));
-                break;
-            }
-            WAIT_TIMEOUT => {
-                if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
-                    let sent = window::send(hwnd, command);
-                    // SAFETY: We never acquired ownership of the mutex on this path.
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
-                    return if sent {
-                        Ok(())
-                    } else {
-                        Err("The running instance did not accept the request.".into())
-                    };
-                }
-            }
-            _ => break,
-        }
-    }
-    let Some(_instance) = instance else {
-        // SAFETY: We did not acquire the mutex and no guard owns the handle.
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return Err("The running instance is still starting.".into());
-    };
-    let layout = system::load(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    // SAFETY: This is before any windows are created. The UI thread balances OLE init via its guard.
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        OleInitialize(None).map_err(|error| error.to_string())?;
-    }
-    let _ole = Ole;
-    let mut look_file = system::LookFile::new().with_language(look.language.clone());
-    if let Some(new) = look_file.refresh() {
-        look = new;
-    }
-    window::register(&class).map_err(|error| error.to_string())?;
-    let control = window::controller(&class).map_err(|error| error.to_string())?;
-    let mut app = App::new(control, path, layout, look, look_file);
-    app.desktop_watch = true;
-    app.daily_backup = true;
-    app.poll_desktops();
-    app.frame_clock = frame_clock::Clock::spawn(control);
-    window::tray(control, true);
-    window::hotkeys(control, true);
-    app.reconcile()?;
-    app.command(command)?;
-    // SAFETY: The timer posts only to our live controller, with no registered callback.
-    if unsafe { SetTimer(Some(control), 1, 24, None) } == 0 {
-        return Err("The fence timer could not start.".into());
-    }
-    let mut msg = MSG::default();
-    loop {
-        // SAFETY: msg is a writable MSG. This pump runs on the thread that owns the windows.
-        let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
-        if status <= 0 {
-            return if status == 0 {
-                Ok(())
-            } else {
-                Err(windows::core::Error::from_thread().to_string())
-            };
-        }
-        // SAFETY: GetMessage supplied a valid message for this thread.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        while let Some(event) = window::next() {
-            if let Err(error) = app.handle(event) {
-                report(Some(control), &error);
-            }
-        }
-    }
-}
-
-fn prepare_uninstall(class: PCWSTR) -> Result<(), String> {
-    // SAFETY: class is a live terminated name. Windows writes the PID into our local buffer.
-    let (hwnd, pid) = unsafe {
-        let Ok(hwnd) = FindWindowW(class, PCWSTR::null()) else {
-            return Ok(());
-        };
-        let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
-            return Ok(());
-        }
-        (hwnd, pid)
-    };
-    // SAFETY: Request only synchronization access to the profile's controller process.
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-        .map_err(|error| error.to_string())?;
-    let sent = window::send(hwnd, Command::PrepareUninstall);
-    // SAFETY: This temporary owned handle stays live until the wait finishes and is closed once.
-    let result = unsafe {
-        let waited = WaitForSingleObject(process, if sent { 100_000 } else { 0 });
-        let _ = CloseHandle(process);
-        waited
-    };
-    if result == WAIT_OBJECT_0 {
-        Ok(())
-    } else {
-        Err("RustyFences could not finish shutting down before removal.".into())
-    }
-}
-
-pub fn current_config() -> Result<Layout, String> {
-    let path = system::config_path()?;
-    system::load(&path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 struct Panel {
@@ -531,6 +293,7 @@ enum Action {
     ToggleHidden,
     KeepVisible,
     Peek,
+    HyperSearch,
     Roll,
     Lock,
     Fit,
@@ -1685,6 +1448,9 @@ impl App {
                 if !self.undo.is_empty() {
                     rows.push(Row::item("Undo", Mark::Reset, Action::Undo));
                 }
+                if host::executable().is_some() {
+                    rows.push(Row::item("HyperSearch…", Mark::Open, Action::HyperSearch));
+                }
                 if !self.redo.is_empty() {
                     rows.push(Row::item("Redo", Mark::Reset, Action::Redo));
                 }
@@ -2522,457 +2288,6 @@ impl App {
         self.save()
     }
 
-    fn context(&mut self, hwnd: HWND, point: POINT) -> Result<(), String> {
-        let Some(index) = self.index(hwnd) else {
-            return Ok(());
-        };
-        let Some((hit, scene)) = self.hit(hwnd, window::local(hwnd, point)) else {
-            return Ok(());
-        };
-        let style = scene.style;
-        let mut rows = Vec::new();
-        if let Hit::Item(item) = hit {
-            let path = scene.paths[item].clone();
-            {
-                let mut selection = scene.selection.borrow_mut();
-                if !selection.files.contains(&path) {
-                    selection.only(&path);
-                    window::repaint(hwnd);
-                }
-            }
-            let paths = scene.selected_paths();
-            rows.push(Row::item("Open", Mark::Open, Action::Open(path.clone())));
-            if paths.len() == 1 {
-                rows.push(Row::item(
-                    "Rename file or folder…",
-                    Mark::Edit,
-                    Action::RenameItem(path.clone()),
-                ));
-                if path.is_dir() {
-                    rows.push(Row::item(
-                        "Open folder in a new tab",
-                        Mark::Stack,
-                        Action::OpenFolderTab(path.clone()),
-                    ));
-                }
-            }
-            rows.push(Row::item(
-                "Copy",
-                Mark::Stack,
-                Action::CopyItems(paths.clone()),
-            ));
-            if let Some(folder) = path.parent() {
-                rows.push(Row::item(
-                    "Open containing folder",
-                    Mark::Open,
-                    Action::Explorer(folder.to_owned()),
-                ));
-            }
-            rows.push(Row::item(
-                "Properties",
-                Mark::Settings,
-                Action::ItemProperties(path.clone()),
-            ));
-            rows.push(Row::item(
-                "Windows file menu…",
-                Mark::Open,
-                Action::ShellMenu(paths.clone()),
-            ));
-            if scene.portal.is_some() && style.portal_recycle {
-                rows.push(Row::item(
-                    "Move to Recycle Bin",
-                    Mark::Remove,
-                    Action::RecycleItems(paths.clone()),
-                ));
-            }
-            if !scene.folder {
-                rows.push(Row::item(
-                    if paths.len() > 1 {
-                        "Remove selected references"
-                    } else {
-                        "Remove from fence"
-                    },
-                    Mark::Remove,
-                    Action::RemoveItems(paths.clone()),
-                ));
-                if paths.len() == 1 && path.extension().is_some() {
-                    rows.push(Row::item(
-                        "Auto-file this type from its folder",
-                        Mark::Sort,
-                        Action::Rule(path.clone()),
-                    ));
-                }
-                let active = self.active(&self.panels[index].id);
-                let targets: Vec<_> = self
-                    .layout
-                    .zones
-                    .iter()
-                    .filter(|zone| {
-                        zone.id != active && matches!(zone.content, ZoneContent::Group { .. })
-                    })
-                    .map(|zone| {
-                        Row::item(
-                            zone.title.clone(),
-                            Mark::Icon(zone.style.icon),
-                            Action::MoveReferences {
-                                paths: paths.clone(),
-                                target: zone.id.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                if !targets.is_empty() {
-                    rows.push(Row::group("Move reference to fence", Mark::Stack, targets));
-                }
-            }
-            rows.push(Row::Separator);
-        }
-        if let Some(portal) = &scene.portal {
-            rows.push(Row::choice(
-                "Copy dropped files into this folder",
-                Mark::Stack,
-                style.portal_copy_drop,
-                Action::PortalCopyDrop,
-            ));
-            if style.portal_copy_drop {
-                rows.push(Row::choice(
-                    "Allow Shift-drag to move files",
-                    Mark::Stack,
-                    style.portal_move_drop,
-                    Action::PortalMoveDrop,
-                ));
-            }
-            rows.push(Row::choice(
-                "Enable Move to Recycle Bin",
-                Mark::Remove,
-                style.portal_recycle,
-                Action::PortalRecycle,
-            ));
-            if portal.back {
-                rows.push(Row::item(
-                    "Go back",
-                    Mark::Back,
-                    Action::Navigate(Navigate::Back),
-                ));
-            }
-            if portal.forward {
-                rows.push(Row::item(
-                    "Go forward",
-                    Mark::Open,
-                    Action::Navigate(Navigate::Forward),
-                ));
-            }
-            if portal.up {
-                rows.push(Row::item(
-                    "Go up",
-                    Mark::Open,
-                    Action::Navigate(Navigate::Up),
-                ));
-            }
-            rows.push(Row::item(
-                "Open current folder in RustyFiles",
-                Mark::Open,
-                Action::Explorer(portal.path.clone()),
-            ));
-            rows.push(Row::Separator);
-        }
-        let panel = &self.panels[index];
-        rows.push(Row::item(
-            if panel.foldable_edge().is_some() {
-                "Keep expanded"
-            } else {
-                "Roll up"
-            },
-            Mark::Draw,
-            Action::Roll,
-        ));
-        rows.push(Row::choice(
-            "Lock position and size",
-            Mark::Draw,
-            scene.locked,
-            Action::Lock,
-        ));
-        rows.push(Row::choice(
-            "Stay visible when fences are hidden",
-            Mark::Icon(Icon::Grid),
-            self.layout
-                .zone(&panel.id)
-                .is_some_and(|zone| zone.keep_visible),
-            Action::KeepVisible,
-        ));
-        if !self.desktops.listed.is_empty() || self.desktops.current.is_some() {
-            let current = self.layout.zone(&panel.id).and_then(|zone| zone.desktop);
-            let mut rows_for_desktop = vec![Row::choice(
-                "All desktops",
-                Mark::Icon(Icon::Grid),
-                current.is_none(),
-                Action::Desktop(None),
-            )];
-            let mut choices = self.desktops.listed.clone();
-            if let Some(id) = self.desktops.current
-                && !choices.contains(&id)
-            {
-                choices.push(id);
-            }
-            rows_for_desktop.extend(choices.into_iter().enumerate().map(|(i, id)| {
-                let label = if self.desktops.current == Some(id) {
-                    format!("Desktop {} (current)", i + 1)
-                } else {
-                    format!("Desktop {}", i + 1)
-                };
-                Row::choice(
-                    label,
-                    Mark::Icon(Icon::Grid),
-                    current == Some(id),
-                    Action::Desktop(Some(id)),
-                )
-            }));
-            rows.push(Row::group(
-                "Virtual desktop",
-                Mark::Icon(Icon::Grid),
-                rows_for_desktop,
-            ));
-        }
-        if !scene.locked {
-            rows.push(Row::item("Fit to content", Mark::Draw, Action::Fit));
-        }
-        if matches!(scene.widget, Some(Widget::Note(_))) {
-            rows.push(Row::item("Edit note…", Mark::Edit, Action::EditNote));
-        }
-        if matches!(scene.widget, Some(Widget::Script(_))) {
-            let running = self.scripts.contains_key(&scene.tabs[scene.active].id);
-            rows.push(Row::item(
-                if running {
-                    "Refresh script"
-                } else {
-                    "Run script"
-                },
-                Mark::Reset,
-                Action::RunScript,
-            ));
-            if running {
-                rows.push(Row::item("Stop script", Mark::Close, Action::StopScript));
-            }
-            rows.push(Row::item(
-                "Script settings…",
-                Mark::Edit,
-                Action::EditScript,
-            ));
-        }
-        if scene.widget.is_none() {
-            rows.push(Row::item("Filter files…", Mark::Sort, Action::Filter));
-        }
-        rows.extend([
-            Row::item("Rename…", Mark::Edit, Action::Rename),
-            Row::group(
-                "Icon",
-                Mark::Icon(Icon::Grid),
-                vec![
-                    Row::item("Choose icon file…", Mark::Open, Action::CustomIcon),
-                    Row::item(
-                        "Use the folder or first item icon",
-                        Mark::Reset,
-                        Action::AutoIcon,
-                    ),
-                    Row::item("No icon", Mark::Reset, Action::NoIcon),
-                ],
-            ),
-            Row::group(
-                "Color",
-                Mark::Color,
-                vec![
-                    Row::item("Choose color…", Mark::Color, Action::Color),
-                    Row::item("Use RustyFiles accent", Mark::Reset, Action::ResetColor),
-                ],
-            ),
-            Row::group(
-                "View",
-                Mark::Icon(Icon::Grid),
-                vec![
-                    Row::choice(
-                        "Icon grid",
-                        Mark::Icon(Icon::Grid),
-                        style.item_view == ItemView::Grid,
-                        Action::View(ItemView::Grid),
-                    ),
-                    Row::choice(
-                        "List",
-                        Mark::Sort,
-                        style.item_view == ItemView::List,
-                        Action::View(ItemView::List),
-                    ),
-                    Row::choice(
-                        "Details",
-                        Mark::Sort,
-                        style.item_view == ItemView::Details,
-                        Action::View(ItemView::Details),
-                    ),
-                    Row::item("Smaller icons", Mark::Draw, Action::SmallIcons),
-                    Row::item("Larger icons", Mark::Draw, Action::LargeIcons),
-                ],
-            ),
-            Row::group(
-                "File names",
-                Mark::Edit,
-                vec![
-                    Row::choice(
-                        "Follow add-on setting",
-                        Mark::Reset,
-                        style.show_names.is_none(),
-                        Action::Names(None),
-                    ),
-                    Row::choice(
-                        "Show names",
-                        Mark::Edit,
-                        style.show_names == Some(true),
-                        Action::Names(Some(true)),
-                    ),
-                    Row::choice(
-                        "Hide names",
-                        Mark::Close,
-                        style.show_names == Some(false),
-                        Action::Names(Some(false)),
-                    ),
-                ],
-            ),
-        ]);
-        if scene.tabs.len() > 1 {
-            rows.push(Row::item("Detach active tab", Mark::Open, Action::Detach));
-        }
-        let other: Vec<_> = self
-            .panels
-            .iter()
-            .filter(|panel| panel.hwnd != hwnd)
-            .filter_map(|panel| {
-                self.layout.zone(self.active(&panel.id)).map(|zone| {
-                    Row::item(
-                        zone.title.clone(),
-                        Mark::Icon(zone.style.icon),
-                        Action::Merge(panel.id.clone()),
-                    )
-                })
-            })
-            .collect();
-        if !other.is_empty() {
-            rows.push(Row::group("Stack with", Mark::Stack, other));
-        }
-        if scene.widget.is_none()
-            && (scene.portal.is_some() || !scene.folder && scene.paths.is_empty())
-        {
-            rows.push(Row::item(
-                "Choose folder…",
-                Mark::Icon(Icon::Folder),
-                Action::Folder,
-            ));
-        }
-        if scene.widget.is_none() {
-            rows.push(Row::group("Sort by", Mark::Sort, Self::sort_rows(style)));
-        }
-        if !scene.folder {
-            rows.push(Row::item(
-                "Paste file references",
-                Mark::Stack,
-                Action::PasteReferences,
-            ));
-            rows.push(Row::item("Add sorting rule…", Mark::Sort, Action::NewRule));
-            let active = self.active(&self.panels[index].id);
-            if self.layout.rules.iter().any(|rule| rule.target == active) {
-                rows.push(Row::item(
-                    "Remove this fence’s sorting rules",
-                    Mark::Remove,
-                    Action::ClearRules,
-                ));
-            }
-        }
-        if self
-            .layout
-            .zone(&scene.tabs[scene.active].id)
-            .is_some_and(|zone| matches!(zone.content, ZoneContent::Smart { .. }))
-        {
-            rows.push(Row::item(
-                "Edit smart fence…",
-                Mark::Edit,
-                Action::EditSmart,
-            ));
-        }
-        rows.extend([
-            Row::Separator,
-            Row::item("Create fence", Mark::Add, Action::Create),
-            Row::item("Draw fence…", Mark::Draw, Action::Draw),
-            Self::smart_menu(),
-            Row::item("Fence options…", Mark::Settings, Action::FenceOptions),
-            Row::item("Settings…", Mark::Settings, Action::Settings),
-            Row::item("Remove fence", Mark::Remove, Action::Remove),
-        ]);
-        if let Some(action) = self.menu(self.panels[index].hwnd, point, rows) {
-            if matches!(action, Action::Create) {
-                self.command(Command::Create(point))?;
-            } else {
-                self.action(hwnd, action)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn sort_rows(style: Style) -> Vec<Row<Action>> {
-        let mut sorts: Vec<_> = [
-            ("Default order", SortOrder::Manual),
-            ("Name", SortOrder::Name),
-            ("Type", SortOrder::Type),
-            ("Size", SortOrder::Size),
-            ("Date", SortOrder::Date),
-        ]
-        .into_iter()
-        .map(|(label, sort)| Row::choice(label, Mark::Sort, style.sort == sort, Action::Sort(sort)))
-        .collect();
-        sorts.push(Row::choice(
-            "Reverse order",
-            Mark::Sort,
-            style.reverse,
-            Action::ReverseSort,
-        ));
-        sorts.push(Row::choice(
-            "Group by date",
-            Mark::Sort,
-            style.group_by_date,
-            Action::GroupDate,
-        ));
-        sorts.push(Row::choice(
-            "Folders first",
-            Mark::Icon(Icon::Folder),
-            style.folders_first,
-            Action::FoldersFirst,
-        ));
-        sorts
-    }
-
-    fn smart_menu() -> Row<Action> {
-        Row::group(
-            "Create smart fence",
-            Mark::Icon(Icon::Folder),
-            [
-                ("Recent files…", SmartPreset::Recent),
-                ("Large files…", SmartPreset::Large),
-                ("Images…", SmartPreset::Images),
-                ("PDF documents…", SmartPreset::Pdf),
-                ("Custom search…", SmartPreset::Custom),
-            ]
-            .into_iter()
-            .map(|(name, preset)| Row::item(name, Mark::Sort, Action::Smart(preset)))
-            .collect(),
-        )
-    }
-
-    fn menu<T>(&self, owner: HWND, point: POINT, rows: Vec<Row<T>>) -> Option<T> {
-        interface::menu(
-            owner,
-            rows,
-            &self.look,
-            point,
-            self.look.material(Material::Host) == Material::LiquidGlass,
-        )
-    }
-
     fn action(&mut self, hwnd: HWND, action: Action) -> Result<(), String> {
         match action {
             Action::ItemProperties(path) => return system::file_properties(hwnd, &path),
@@ -3012,6 +2327,7 @@ impl App {
             Action::Undo => return self.undo(),
             Action::Redo => return self.redo(),
             Action::Peek => return self.peek(),
+            Action::HyperSearch => return host::search(),
             Action::ToggleHidden => {
                 self.set_hidden(!self.hidden);
                 return Ok(());
@@ -3496,7 +2812,8 @@ impl App {
                 self.set_hidden(self.hidden);
             }
         }
-        let mut refresh = icons::collect() | self.tick_scripts(now);
+        let loaded_icons = icons::collect();
+        let mut refresh = self.tick_scripts(now);
         self.finish_organization()?;
         while let Ok(outcome) = self.portal_rx.try_recv() {
             if let Some(folder) = self.folders.get_mut(&Source::Folder(outcome.folder)) {
@@ -3531,12 +2848,22 @@ impl App {
                 self.dirty = false;
             }
         }
-        refresh |= self.collect_folders(now);
+        let (folders_changed, changed_icons) = self.collect_folders(now);
+        refresh |= folders_changed;
         let point = cursor();
         // SAFETY: WindowFromPoint only inspects the window at a screen coordinate.
         let under = unsafe { WindowFromPoint(point) };
         self.tick_tab_hover(now, point, under)?;
         let scrolling = self.tick_panels(now, time, point, under, refresh);
+        if (loaded_icons || changed_icons) && !refresh {
+            for panel in self
+                .panels
+                .iter()
+                .filter(|panel| self.is_visible(&panel.id))
+            {
+                window::repaint(panel.hwnd);
+            }
+        }
         if self.interaction.file_tooltips
             && !scrolling
             && self.drag.is_none()
@@ -3675,7 +3002,15 @@ impl App {
     }
 
     fn expansion_offsets(&self, updates: &[Option<(bool, bool)>]) -> HashMap<usize, u32> {
-        if !self.interaction.push_expanded || self.drag.is_some() {
+        if !self.interaction.push_expanded
+            || self.drag.is_some()
+            || !self.panels.iter().zip(updates).any(|(panel, update)| {
+                update.is_some()
+                    && panel.roll_edge() == Some(Edge::Top)
+                    && tween(panel.strip(), panel.full, panel.progress).height
+                        > panel.strip().height
+            })
+        {
             return HashMap::new();
         }
         let settings = self.layout.appearance().snapping;

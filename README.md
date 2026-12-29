@@ -17,7 +17,7 @@ Open the RustyFences menu from its icon in the Windows system tray.
 - Drop files, folders, or shortcuts onto a group or group tab to add references. Drag an item from one group into another to move its reference. Use **Remove from fence** to remove a reference, or double-click an item to open it. Fences show original icons, image thumbnails, and PDF first pages.
 - Click an item to select it. Use Ctrl to toggle items, Shift to select a range, or drag a rectangle from blank space. Arrow keys move the keyboard focus, Ctrl+A selects all visible items, Ctrl+C copies the selection, and Ctrl+V adds file references from the clipboard to a group. Drag selected files to another program to copy or link them.
 - A thin scrollbar appears on the right when you hover over a fence with more content than it can display. Scroll with the mouse wheel or touchpad, or drag the scrollbar thumb.
-- Right-click a fence and choose **Rename…**, or press F2 with no items selected, to edit the name in its title bar. Press Enter to save or Esc to cancel. F2 with a single item selected renames that file or folder on disk and updates its references. The item menu also opens the Windows file menu. Press Space to preview a selected item when Seer or QuickLook is running.
+- Right-click a fence and choose **Rename…**, or press F2 with no items selected, to edit the name in its title bar. Press Enter to save or Esc to cancel. F2 with a single item selected renames that file or folder on disk and updates its references. The item menu also opens the Windows file menu. Press Space to preview a selected item through the host's DirectLook or through a running Seer or QuickLook.
 - A new fence has a plain title. The **Icon** submenu sets an image or uses the folder or first item icon. **View** switches among Grid, List, and Details. Hold Ctrl and scroll to resize grid icons. **Sort by** offers name, type, date, and size, plus **Group by date** and **Folders first**. Use Ctrl+Tab or Ctrl+Shift+Tab to switch tabs and F6 or Shift+F6 to move between visible fences.
 - Hover over a menu entry with an arrow to open its submenu alongside it. Click outside the menu or press Esc to dismiss all levels.
 - **Create folder fence…** opens a live folder view. Double-click a subfolder to navigate within the view, or use **Open folder in a new tab**. The menu and Alt+Left, Alt+Right, and Alt+Up provide Back, Forward, and Up. Type in a focused fence, press Ctrl+F, or choose **Filter files…** to narrow the view. Press Esc to clear the filter.
@@ -55,7 +55,9 @@ Open **Settings…** from the tray or a fence and choose **Apply** to update all
 
 The RustyFiles patch adds **Create fence** to both desktop background menus when the add-on is installed. It creates a fence at the click position and forwards blank desktop double-clicks to the running add-on. [Patch](integration/rustyfiles-create-fence.patch) · [Test profile setup](integration/README.md)
 
-With the patched host, enable **Hide grouped RustyFiles desktop icons** to show grouped items through their fences. RustyFiles reveals each desktop tile again when the last visible fence containing that item is hidden or the add-on closes.
+With the patched host, enable **Hide grouped RustyFiles desktop icons** to show grouped items through their fences. RustyFiles reveals each desktop tile again when the last visible fence containing that item is hidden or the add-on closes. The standard Windows Explorer desktop continues to show its own icons.
+
+The patched host also supplies its executable so the tray can open **HyperSearch…** and Space on a selected file can use DirectLook.
 
 ## Build and test
 

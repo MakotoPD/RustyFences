@@ -7,6 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use windows::Win32::System::{JobObjects::*, Threading::CREATE_NO_WINDOW};
+use windows::core::PCWSTR;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: usize = 16_384;

@@ -18,6 +18,23 @@ index 83351a3..c46caaf 100644
          "glass": glass,
          "colors": {
              "window": hex(p.window_bg),
+diff --git a/crates/rf-app/src/addons_page.rs b/crates/rf-app/src/addons_page.rs
+index 579ff6b..7ea1c14 100644
+--- a/crates/rf-app/src/addons_page.rs
++++ b/crates/rf-app/src/addons_page.rs
+@@ -883,6 +883,12 @@ pub(crate) fn start_program_with(exe: std::path::PathBuf, extra: Vec<String>, cx
+         if let Some(look) = look {
+             cmd.env("RUSTYFILES_LOOK", look);
+         }
++        #[cfg(windows)]
++        if exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("rustyfences.exe"))
++            && let Ok(host) = std::env::current_exe()
++        {
++            cmd.env("RUSTYFILES_EXE", host);
++        }
+         if let Err(e) = cmd.spawn() {
+             log::warn!("add-on: could not start {}: {e}", exe.display());
+         }
 diff --git a/crates/rf-app/src/shell/desktop/input.rs b/crates/rf-app/src/shell/desktop/input.rs
 index 9609f6b..a6bd67d 100644
 --- a/crates/rf-app/src/shell/desktop/input.rs
