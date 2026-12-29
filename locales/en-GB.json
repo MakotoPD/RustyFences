@@ -199,6 +199,7 @@
   "Right": "Right",
   "Roll animation speed": "Roll animation speed",
   "Roll up": "Roll up",
+  "Run introduction": "Run introduction",
   "RustyFences Settings": "RustyFences Settings",
   "RustyFiles appearance is available for this profile": "RustyFiles appearance is available for this profile",
   "Saturation": "Saturation",
@@ -261,5 +262,6 @@
   "Wide": "Wide",
   "Window material": "Window material",
   "Windows file menu…": "Windows file menu…",
-  "Yellow": "Yellow"
+  "Yellow": "Yellow",
+  "Your settings and fences stay as they are.": "Your settings and fences stay as they are."
 }

@@ -199,6 +199,7 @@
   "Right": "Rechts",
   "Roll animation speed": "Roll animatie snelheid",
   "Roll up": "Collapse",
+  "Run introduction": "Introductie starten",
   "RustyFences Settings": "RustyFences · Instellingen",
   "RustyFiles appearance is available for this profile": "Voor dit profiel is het uiterlijk van RustyFiles beschikbaar",
   "Saturation": "Verzadiging",
@@ -261,5 +262,6 @@
   "Wide": "Breed",
   "Window material": "Fenstermateriaal",
   "Windows file menu…": "Windows-bestandsmenu...",
-  "Yellow": "Geel"
+  "Yellow": "Geel",
+  "Your settings and fences stay as they are.": "Je instellingen en groepen blijven zoals ze zijn."
 }

@@ -199,6 +199,7 @@
   "Right": "Vpravo",
   "Roll animation speed": "Rulová animačná rýchlosť",
   "Roll up": "Zrútenie",
+  "Run introduction": "Spustiť úvod",
   "RustyFences Settings": "RustyFences · Nastavenia",
   "RustyFiles appearance is available for this profile": "Výraz RustyFiles je k dispozícii pre tento profil",
   "Saturation": "Nasýtenie",
@@ -261,5 +262,6 @@
   "Wide": "Široký",
   "Window material": "Materiál pre okná",
   "Windows file menu…": "Menu súbory Windows...",
-  "Yellow": "Žltá"
+  "Yellow": "Žltá",
+  "Your settings and fences stay as they are.": "Vaše nastavenia a skupiny zostanú nezmenené."
 }

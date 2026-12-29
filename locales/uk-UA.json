@@ -199,6 +199,7 @@
   "Right": "Праворуч",
   "Roll animation speed": "Швидкість анімації ролі",
   "Roll up": "Колапс",
+  "Run introduction": "Запустити ознайомлення",
   "RustyFences Settings": "RustyFences · Налаштування",
   "RustyFiles appearance is available for this profile": "Вигляд RustyFiles доступний для цього профілю",
   "Saturation": "Насилення",
@@ -261,5 +262,6 @@
   "Wide": "Широкий",
   "Window material": "Матеріал вікна",
   "Windows file menu…": "Меню файлів Windows...",
-  "Yellow": "Жовтий"
+  "Yellow": "Жовтий",
+  "Your settings and fences stay as they are.": "Ваші налаштування та групи залишаться без змін."
 }

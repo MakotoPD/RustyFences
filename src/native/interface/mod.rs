@@ -70,7 +70,9 @@ fn serve(app: &mut App, request: Request) {
             current,
             reply,
         } => settings::show(app, appearance, host, available, fences, current, reply),
-        Request::Welcome { host, reply } => welcome::show(app, host, reply),
+        Request::Welcome { host, reply } => {
+            welcome::show(app, host, Appearance::default(), Some(reply))
+        }
     }
 }
 

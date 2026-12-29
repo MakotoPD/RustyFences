@@ -199,6 +199,7 @@
   "Right": "راست",
   "Roll animation speed": "سرعت انیمیشن رول",
   "Roll up": "سقوط",
+  "Run introduction": "شروع معرفی",
   "RustyFences Settings": "RustyFences · تنظیمات",
   "RustyFiles appearance is available for this profile": "ظاهر RustyFiles برای این پروفایل در دسترس است",
   "Saturation": "شتاب",
@@ -261,5 +262,6 @@
   "Wide": "گسترده",
   "Window material": "مواد پنجره",
   "Windows file menu…": "منو فایل ویندوز...",
-  "Yellow": "زرد"
+  "Yellow": "زرد",
+  "Your settings and fences stay as they are.": "تنظیمات و گروه‌های شما بدون تغییر می‌مانند."
 }

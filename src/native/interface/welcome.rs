@@ -39,11 +39,13 @@ const THEMES: [(Theme, &str); 4] = [
     (Theme::Black, "Black"),
 ];
 
-const MATERIALS: [(Material, &str); 4] = [
+const MATERIALS: [(Material, &str); 6] = [
     (Material::Host, "Follow RustyFiles"),
     (Material::LiquidGlass, "Liquid Glass"),
     (Material::Blur, "Acrylic"),
     (Material::Solid, "Solid"),
+    (Material::Glass, "Mica"),
+    (Material::MicaAlt, "Mica Alt"),
 ];
 
 const STARTS: [(Start, &str); 3] = [
@@ -84,6 +86,7 @@ impl Step {
 
 struct Welcome {
     host: Look,
+    appearance: Appearance,
     selection: Selection,
     step: Step,
     logo: Option<Arc<RenderImage>>,
@@ -94,9 +97,27 @@ struct Welcome {
     reply: Option<Sender<SettingsEvent>>,
 }
 
-pub fn show(app: &mut App, host: Look, reply: Sender<SettingsEvent>) {
+struct WelcomeWindow(WindowHandle<Welcome>);
+
+impl Global for WelcomeWindow {}
+
+pub(super) fn show(
+    app: &mut App,
+    host: Look,
+    appearance: Appearance,
+    reply: Option<Sender<SettingsEvent>>,
+) {
+    if let Some(handle) = app.try_global::<WelcomeWindow>().map(|window| window.0)
+        && handle
+            .update(app, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
     let Some(display) = app.primary_display() else {
-        let _ = reply.send(SettingsEvent::Welcome(None));
+        if let Some(reply) = reply {
+            let _ = reply.send(SettingsEvent::Welcome(None));
+        }
         return;
     };
     let screen = display.visible_bounds().size;
@@ -118,8 +139,9 @@ pub fn show(app: &mut App, host: Look, reply: Sender<SettingsEvent>) {
             ..Default::default()
         },
         move |window, cx| {
-            window.set_window_title(host.locale().text("Welcome to RustyFences"));
-            surface::style(surface::hwnd(window), host.dark(), false);
+            let look = host.resolved(&appearance);
+            window.set_window_title(look.locale().text("Welcome to RustyFences"));
+            surface::style(surface::hwnd(window), look.dark(), false);
             let shade = DesktopShade::behind(window);
             cx.new(|cx| {
                 let focus = cx.focus_handle();
@@ -127,23 +149,29 @@ pub fn show(app: &mut App, host: Look, reply: Sender<SettingsEvent>) {
                 Welcome {
                     host,
                     selection: Selection {
-                        theme: Theme::Host,
-                        material: Material::Host,
+                        theme: appearance.theme,
+                        material: appearance.material,
                         start: Start::Keep,
                     },
+                    appearance,
                     step: Step::Welcome,
                     logo: surface::app_icon(),
                     wallpaper: surface::welcome_wallpaper(),
                     shade,
                     preview_revision: 0,
                     focus,
-                    reply: Some(reply),
+                    reply,
                 }
             })
         },
     );
-    if opened.is_err() {
-        let _ = failed.send(SettingsEvent::Welcome(None));
+    match opened {
+        Ok(handle) => app.set_global(WelcomeWindow(handle)),
+        Err(_) => {
+            if let Some(reply) = failed {
+                let _ = reply.send(SettingsEvent::Welcome(None));
+            }
+        }
     }
 }
 
@@ -338,8 +366,9 @@ impl Render for Welcome {
         let look = self.host.resolved(&Appearance {
             theme: self.selection.theme,
             material: self.selection.material,
-            ..Appearance::default()
+            ..self.appearance.clone()
         });
+        let preview_only = self.reply.is_none();
         let p = Palette::from(&look);
         let locale = look.locale();
         let tr = |label: &'static str| locale.text(label);
@@ -377,9 +406,11 @@ impl Render for Welcome {
                         .max_w(px(400.))
                         .text_center()
                         .text_color(p.muted)
-                        .child(tr(
-                            "Set up your fences and choose how to organize your desktop.",
-                        )),
+                        .child(tr(if preview_only {
+                            "Your settings and fences stay as they are."
+                        } else {
+                            "Set up your fences and choose how to organize your desktop."
+                        })),
                 )
         } else {
             let options = match self.step {
@@ -433,9 +464,18 @@ impl Render for Welcome {
                 .tab_index(0)
                 .on_click(cx.listener(move |view, _, _, cx| view.set_step(next_step, cx)))
         } else {
-            button("welcome-finish", tr("Finish setup"), p, true)
-                .tab_index(0)
-                .on_click(cx.listener(|view, _, window, _| view.finish(window)))
+            button(
+                "welcome-finish",
+                tr(if preview_only {
+                    "Close"
+                } else {
+                    "Finish setup"
+                }),
+                p,
+                true,
+            )
+            .tab_index(0)
+            .on_click(cx.listener(|view, _, window, _| view.finish(window)))
         };
         v_flex()
             .id("welcome")
@@ -478,14 +518,20 @@ impl Render for Welcome {
                             .border_t_1()
                             .border_color(p.divider)
                             .pt_3()
-                            .child(
-                                button("welcome-skip", tr("Skip setup"), p, false)
-                                    .tab_index(0)
-                                    .on_click(cx.listener(|view, _, window, _| view.close(window))),
-                            )
+                            .children((!preview_only || current + 1 < Step::ALL.len()).then(|| {
+                                button(
+                                    "welcome-skip",
+                                    tr(if preview_only { "Close" } else { "Skip setup" }),
+                                    p,
+                                    false,
+                                )
+                                .tab_index(0)
+                                .on_click(cx.listener(|view, _, window, _| view.close(window)))
+                            }))
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .ml_auto()
                                     .children(current.checked_sub(1).map(|index| {
                                         button("welcome-back", tr("Back"), p, false)
                                             .tab_index(0)

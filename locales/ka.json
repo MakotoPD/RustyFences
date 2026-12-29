@@ -199,6 +199,7 @@
   "Right": "მარჯვნივ",
   "Roll animation speed": "აანიმაციის სიჩქარე",
   "Roll up": "კოლაფსი",
+  "Run introduction": "შესავლის გაშვება",
   "RustyFences Settings": "RustyFences · პარამეტრები",
   "RustyFiles appearance is available for this profile": "RustyFiles გარეგნობა ხელმისაწვდომია ამ პროფილისთვის",
   "Saturation": "სატურაცია",
@@ -261,5 +262,6 @@
   "Wide": "ფართო",
   "Window material": "ფანჯრის მასალა",
   "Windows file menu…": "ფაილების მენიუ Windows...",
-  "Yellow": "ყვითელი"
+  "Yellow": "ყვითელი",
+  "Your settings and fences stay as they are.": "თქვენი პარამეტრები და ჯგუფები უცვლელი დარჩება."
 }

@@ -199,6 +199,7 @@
   "Right": "Dreapta",
   "Roll animation speed": "Viteza de animație",
   "Roll up": "Colapsul",
+  "Run introduction": "Pornește introducerea",
   "RustyFences Settings": "RustyFences · Setări",
   "RustyFiles appearance is available for this profile": "Apariţia RustyFiles este disponibilă pentru acest profil",
   "Saturation": "Saturație",
@@ -261,5 +262,6 @@
   "Wide": "Large",
   "Window material": "Materiale din ferestre",
   "Windows file menu…": "Menu-ul de fişiere Windows...",
-  "Yellow": "Galben"
+  "Yellow": "Galben",
+  "Your settings and fences stay as they are.": "Setările și grupurile tale rămân neschimbate."
 }

@@ -199,6 +199,7 @@
   "Right": "Djathtas",
   "Roll animation speed": "Shpejtësia e animacionit të rrotullës",
   "Roll up": "Kolapsi",
+  "Run introduction": "Nis prezantimin",
   "RustyFences Settings": "RustyFences · Cilësimet",
   "RustyFiles appearance is available for this profile": "RustyFiles pamja është e disponueshme për këtë profil",
   "Saturation": "Saturimi",
@@ -261,5 +262,6 @@
   "Wide": "Larg",
   "Window material": "Materiali i dritareve",
   "Windows file menu…": "Menyu i skedarëve të Windows...",
-  "Yellow": "E verdhë"
+  "Yellow": "E verdhë",
+  "Your settings and fences stay as they are.": "Cilësimet dhe grupet tuaja mbeten siç janë."
 }

@@ -199,6 +199,7 @@
   "Right": "Dreta",
   "Roll animation speed": "Velocitat d'animació de rodatge",
   "Roll up": "Col·lapse",
+  "Run introduction": "Inicia la introducció",
   "RustyFences Settings": "RustyFences · Configuració",
   "RustyFiles appearance is available for this profile": "L' aparença de RustyFiles està disponible per a aquest perfil",
   "Saturation": "Saturation",
@@ -261,5 +262,6 @@
   "Wide": "Ample",
   "Window material": "Material de finestres",
   "Windows file menu…": "Menú de fitxers de Windows...",
-  "Yellow": "Groc"
+  "Yellow": "Groc",
+  "Your settings and fences stay as they are.": "La configuració i els grups es mantenen tal com estan."
 }

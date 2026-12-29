@@ -199,6 +199,7 @@
   "Right": "右",
   "Roll animation speed": "ロールアニメーション速度",
   "Roll up": "崩壊",
+  "Run introduction": "はじめにガイドを開く",
   "RustyFences Settings": "RustyFences · 設定",
   "RustyFiles appearance is available for this profile": "RustyFiles の外観はこのプロフィールで利用できます",
   "Saturation": "飽和性",
@@ -261,5 +262,6 @@
   "Wide": "幅広く",
   "Window material": "窓材料",
   "Windows file menu…": "Windows のファイルメニュー...",
-  "Yellow": "黄"
+  "Yellow": "黄",
+  "Your settings and fences stay as they are.": "設定とグループはそのまま保持されます。"
 }

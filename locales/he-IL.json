@@ -199,6 +199,7 @@
   "Right": "ימין",
   "Roll animation speed": "מהירות האנימציה",
   "Roll up": "קריסה",
+  "Run introduction": "פתיחת ההדרכה",
   "RustyFences Settings": "RustyFences · הגדרות",
   "RustyFiles appearance is available for this profile": "מראה RustyFiles זמין לפרופיל הזה",
   "Saturation": "סיפוק",
@@ -261,5 +262,6 @@
   "Wide": "רחב",
   "Window material": "חומר חלון",
   "Windows file menu…": "תפריט קבצים של Windows...",
-  "Yellow": "צהוב"
+  "Yellow": "צהוב",
+  "Your settings and fences stay as they are.": "ההגדרות והקבוצות שלך יישארו ללא שינוי."
 }

@@ -199,6 +199,7 @@
   "Right": "右侧",
   "Roll animation speed": "滚动动画速度",
   "Roll up": "崩",
+  "Run introduction": "开始介绍",
   "RustyFences Settings": "RustyFences · 设置",
   "RustyFiles appearance is available for this profile": "RustyFiles的外观可用于此配置文件",
   "Saturation": "和",
@@ -261,5 +262,6 @@
   "Wide": "宽",
   "Window material": "窗户材料",
   "Windows file menu…": "窗户文件菜单...",
-  "Yellow": "黄色"
+  "Yellow": "黄色",
+  "Your settings and fences stay as they are.": "你的设置和分组会保持原样。"
 }

@@ -199,6 +199,7 @@
   "Right": "Sağda",
   "Roll animation speed": "Çubuk animasyon hızı",
   "Roll up": "Düşüş",
+  "Run introduction": "Tanıtımı başlat",
   "RustyFences Settings": "RustyFences · Ayarlar",
   "RustyFiles appearance is available for this profile": "RustyFiles görünümü bu profil için kullanılabilir",
   "Saturation": "Doymuşluk",
@@ -261,5 +262,6 @@
   "Wide": "Geniş",
   "Window material": "Pencere malzemesi",
   "Windows file menu…": "Windows dosya menüsü...",
-  "Yellow": "Sarı"
+  "Yellow": "Sarı",
+  "Your settings and fences stay as they are.": "Ayarlarınız ve gruplarınız olduğu gibi kalır."
 }

@@ -199,6 +199,7 @@
   "Right": "Справа",
   "Roll animation speed": "Скорость анимации",
   "Roll up": "Развал",
+  "Run introduction": "Запустить знакомство",
   "RustyFences Settings": "RustyFences · Настройки",
   "RustyFiles appearance is available for this profile": "В этом профиле доступен вид RustyFiles",
   "Saturation": "Насыщение",
@@ -261,5 +262,6 @@
   "Wide": "Широкий",
   "Window material": "Материал окна",
   "Windows file menu…": "Меню файлов Windows...",
-  "Yellow": "Жёлтый"
+  "Yellow": "Жёлтый",
+  "Your settings and fences stay as they are.": "Ваши настройки и группы останутся без изменений."
 }

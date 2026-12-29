@@ -199,6 +199,7 @@
   "Right": "Høyre",
   "Roll animation speed": "Roll animasjonshastighet",
   "Roll up": "Kollaps",
+  "Run introduction": "Start introduksjonen",
   "RustyFences Settings": "RustyFences · Innstillinger",
   "RustyFiles appearance is available for this profile": "RustyFiles utseende er tilgjengelig for denne profilen",
   "Saturation": "Sattning",
@@ -261,5 +262,6 @@
   "Wide": "Større",
   "Window material": "Vindumateriale",
   "Windows file menu…": "Windows filmenø...",
-  "Yellow": "Gul"
+  "Yellow": "Gul",
+  "Your settings and fences stay as they are.": "Innstillingene og gruppene dine forblir uendret."
 }

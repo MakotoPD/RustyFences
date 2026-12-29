@@ -199,6 +199,7 @@
   "Right": "Kanan",
   "Roll animation speed": "bilis ng pag-roll ng animasyon",
   "Roll up": "Pagkukulong",
+  "Run introduction": "Simulan ang pagpapakilala",
   "RustyFences Settings": "RustyFences · Mga Setting",
   "RustyFiles appearance is available for this profile": "RustyFiles hitsura ay magagamit para sa profile na ito",
   "Saturation": "Pag-iipon",
@@ -261,5 +262,6 @@
   "Wide": "Malawak",
   "Window material": "Materyal ng bintana",
   "Windows file menu…": "Windows file menu...",
-  "Yellow": "Dilaw"
+  "Yellow": "Dilaw",
+  "Your settings and fences stay as they are.": "Mananatiling pareho ang iyong mga setting at pangkat."
 }

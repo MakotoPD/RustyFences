@@ -199,6 +199,7 @@
   "Right": "오른쪽",
   "Roll animation speed": "롤 애니메이션 속도",
   "Roll up": "붕괴",
+  "Run introduction": "소개 시작",
   "RustyFences Settings": "RustyFences · 설정",
   "RustyFiles appearance is available for this profile": "RustyFiles의 모습은 이 프로파일에서 사용할 수 있습니다",
   "Saturation": "포화",
@@ -261,5 +262,6 @@
   "Wide": "넓은",
   "Window material": "창문 재료",
   "Windows file menu…": "윈도우 파일 메뉴...",
-  "Yellow": "노랑"
+  "Yellow": "노랑",
+  "Your settings and fences stay as they are.": "설정과 그룹은 그대로 유지됩니다."
 }

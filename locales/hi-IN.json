@@ -199,6 +199,7 @@
   "Right": "दाएँ",
   "Roll animation speed": "रोल एनीमेशन गति",
   "Roll up": "गिरना",
+  "Run introduction": "परिचय शुरू करें",
   "RustyFences Settings": "RustyFences · सेटिंग्स",
   "RustyFiles appearance is available for this profile": "RustyFiles उपस्थिति इस प्रोफ़ाइल के लिए उपलब्ध है",
   "Saturation": "संतृप्ति",
@@ -261,5 +262,6 @@
   "Wide": "चौड़ा",
   "Window material": "खिड़की सामग्री",
   "Windows file menu…": "विंडोज फ़ाइल मेनू...",
-  "Yellow": "पीला"
+  "Yellow": "पीला",
+  "Your settings and fences stay as they are.": "आपकी सेटिंग और समूह वैसे ही रहेंगे।"
 }

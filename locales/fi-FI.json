@@ -199,6 +199,7 @@
   "Right": "Oikea",
   "Roll animation speed": "Roll-animation nopeus",
   "Roll up": "Kaatuminen",
+  "Run introduction": "Aloita esittely",
   "RustyFences Settings": "RustyFences · Asetukset",
   "RustyFiles appearance is available for this profile": "RustyFiles- ulkonäkö on käytettävissä tämän profiilin osalta",
   "Saturation": "Tyydytys",
@@ -261,5 +262,6 @@
   "Wide": "Pikkana",
   "Window material": "Ikkunan materiaali",
   "Windows file menu…": "Windows-tiedosto-menuu...",
-  "Yellow": "Keltainen"
+  "Yellow": "Keltainen",
+  "Your settings and fences stay as they are.": "Asetuksesi ja ryhmäsi pysyvät ennallaan."
 }

@@ -259,6 +259,7 @@ impl Page {
                 ("Creator", "MakotoPD author developer makoto.com.pl"),
                 ("Source code", "GitHub repository"),
                 ("License", "GNU Affero General Public License AGPL"),
+                ("Run introduction", "welcome onboarding setup preview"),
             ],
         }
     }
@@ -1870,6 +1871,22 @@ impl Render for SettingsView {
             ]
             .into_iter()
             .map(IntoElement::into_any_element)
+            .chain(std::iter::once(
+                h_flex()
+                    .pt_2()
+                    .child(
+                        button("open-welcome", tr("Run introduction"), p, false)
+                            .tab_index(0)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let host = view.host.clone();
+                                let appearance = view.original_appearance.clone();
+                                cx.defer(move |app| {
+                                    super::welcome::show(app, host, appearance, None)
+                                });
+                            })),
+                    )
+                    .into_any_element(),
+            ))
             .collect()
         } else if self.page == Page::Layouts {
             self.page

@@ -199,6 +199,7 @@
   "Right": "Kanan",
   "Roll animation speed": "Kecepatan animasi roll",
   "Roll up": "Keruntuhan",
+  "Run introduction": "Mulai pengenalan",
   "RustyFences Settings": "RustyFences · Pengaturan",
   "RustyFiles appearance is available for this profile": "Penampilan RustyFiles tersedia untuk profil ini",
   "Saturation": "Saturasi",
@@ -261,5 +262,6 @@
   "Wide": "lebar",
   "Window material": "Bahan jendela",
   "Windows file menu…": "Menu file Windows...",
-  "Yellow": "Kuning"
+  "Yellow": "Kuning",
+  "Your settings and fences stay as they are.": "Pengaturan dan grup Anda tetap seperti semula."
 }

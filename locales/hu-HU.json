@@ -199,6 +199,7 @@
   "Right": "Jobbra",
   "Roll animation speed": "Roll animációs sebesség",
   "Roll up": "Összörökés",
+  "Run introduction": "Bemutató indítása",
   "RustyFences Settings": "RustyFences · Beállítások",
   "RustyFiles appearance is available for this profile": "A RustyFiles megjelenése erre a profilra elérhető",
   "Saturation": "A telítés",
@@ -261,5 +262,6 @@
   "Wide": "Széles",
   "Window material": "Ablakanyag",
   "Windows file menu…": "A Windows fájlmenü...",
-  "Yellow": "Sárga"
+  "Yellow": "Sárga",
+  "Your settings and fences stay as they are.": "A beállításaid és a csoportjaid változatlanok maradnak."
 }

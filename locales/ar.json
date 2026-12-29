@@ -199,6 +199,7 @@
   "Right": "اليمين",
   "Roll animation speed": "سرعة الرسوم المتحركة",
   "Roll up": "الانهيار",
+  "Run introduction": "تشغيل المقدمة",
   "RustyFences Settings": "RustyFences · إعدادات",
   "RustyFiles appearance is available for this profile": "مظهر RustyFiles متاح لهذا الملف الشخصي",
   "Saturation": "الاكتفاء",
@@ -261,5 +262,6 @@
   "Wide": "واسع",
   "Window material": "مادة النوافذ",
   "Windows file menu…": "قائمة ملفات Windows...",
-  "Yellow": "أصفر"
+  "Yellow": "أصفر",
+  "Your settings and fences stay as they are.": "ستبقى إعداداتك ومجموعاتك كما هي."
 }

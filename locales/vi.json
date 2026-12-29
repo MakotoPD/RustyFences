@@ -199,6 +199,7 @@
   "Right": "Phải",
   "Roll animation speed": "Tốc độ hoạt hình xoay",
   "Roll up": "Sự sụp đổ",
+  "Run introduction": "Mở phần giới thiệu",
   "RustyFences Settings": "RustyFences · Cài đặt",
   "RustyFiles appearance is available for this profile": "Nhìn RustyFiles có sẵn cho hồ sơ này",
   "Saturation": "Sự bão hòa",
@@ -261,5 +262,6 @@
   "Wide": "Mở rộng",
   "Window material": "Thiết bị cửa sổ",
   "Windows file menu…": "Menu tệp Windows...",
-  "Yellow": "Vàng"
+  "Yellow": "Vàng",
+  "Your settings and fences stay as they are.": "Các tùy chọn và nhóm của bạn được giữ nguyên."
 }

@@ -199,6 +199,7 @@
   "Right": "Δεξιά",
   "Roll animation speed": "Γρήγορη κίνηση ρολ",
   "Roll up": "Καταρρεύσεις",
+  "Run introduction": "Έναρξη εισαγωγής",
   "RustyFences Settings": "RustyFences · Ρυθμίσεις",
   "RustyFiles appearance is available for this profile": "Η εμφάνιση RustyFiles είναι διαθέσιμη για αυτό το προφίλ",
   "Saturation": "Γάρωση",
@@ -261,5 +262,6 @@
   "Wide": "Γονά",
   "Window material": "υλικό παράθυρου",
   "Windows file menu…": "Το μενού αρχείων Windows...",
-  "Yellow": "Κίτρινο"
+  "Yellow": "Κίτρινο",
+  "Your settings and fences stay as they are.": "Οι ρυθμίσεις και οι ομάδες σας παραμένουν ως έχουν."
 }

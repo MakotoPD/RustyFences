@@ -199,6 +199,7 @@
   "Right": "Prawo",
   "Roll animation speed": "Szybkość animacji zwijania",
   "Roll up": "Zwiń",
+  "Run introduction": "Uruchom wprowadzenie",
   "RustyFences Settings": "Ustawienia RustyFences",
   "RustyFiles appearance is available for this profile": "Wygląd RustyFiles jest dostępny dla tego profilu",
   "Saturation": "Nasycenie",
@@ -261,5 +262,6 @@
   "Wide": "Szerokość",
   "Window material": "Materiał okna",
   "Windows file menu…": "Menu plików Windows…",
-  "Yellow": "Żółty"
+  "Yellow": "Żółty",
+  "Your settings and fences stay as they are.": "Twoje ustawienia i ogrodzenia pozostaną bez zmian."
 }

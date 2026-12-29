@@ -199,6 +199,7 @@
   "Right": "Dešinė",
   "Roll animation speed": "Animacijos greitis",
   "Roll up": "Padaryta žlugimas",
+  "Run introduction": "Pradėti įvadą",
   "RustyFences Settings": "RustyFences · Nustatymai",
   "RustyFiles appearance is available for this profile": "RustyFiles išvaizda yra prieinama šiam profilu",
   "Saturation": "Sėtinimas",
@@ -261,5 +262,6 @@
   "Wide": "Plačiai",
   "Window material": "Langų medžiaga",
   "Windows file menu…": "\"Windows\" failų meniu...",
-  "Yellow": "Geltona"
+  "Yellow": "Geltona",
+  "Your settings and fences stay as they are.": "Jūsų nustatymai ir grupės išliks tokie patys."
 }

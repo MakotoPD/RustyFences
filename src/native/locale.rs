@@ -197,6 +197,8 @@ mod tests {
             "Source code",
             "Version",
             "Welcome to RustyFences",
+            "Run introduction",
+            "Your settings and fences stay as they are.",
             "Group files automatically",
         ];
         let expected = Locale::select("pl-PL").0.unwrap();

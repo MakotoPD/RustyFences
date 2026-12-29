@@ -199,6 +199,7 @@
   "Right": "Աջ",
   "Roll animation speed": "Գնացքի անիմացիայի արագություն",
   "Roll up": "Կործանում",
+  "Run introduction": "Սկսել ներածությունը",
   "RustyFences Settings": "RustyFences · Կայանքներ",
   "RustyFiles appearance is available for this profile": "RustyFiles տեսքը հասանելի է այս պրոֆիլը",
   "Saturation": "Բացեցում",
@@ -261,5 +262,6 @@
   "Wide": "Լայն",
   "Window material": "պատուհանի նյութեր",
   "Windows file menu…": "Windows ֆայլերի մենյու...",
-  "Yellow": "Դեղին"
+  "Yellow": "Դեղին",
+  "Your settings and fences stay as they are.": "Ձեր կարգավորումներն ու խմբերը կմնան անփոփոխ։"
 }

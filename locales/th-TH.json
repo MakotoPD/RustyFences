@@ -199,6 +199,7 @@
   "Right": "ขวา",
   "Roll animation speed": "ความเร็วการเคลื่อนไหว",
   "Roll up": "การล้มลง",
+  "Run introduction": "เริ่มบทแนะนำ",
   "RustyFences Settings": "RustyFences · ตั้งค่า",
   "RustyFiles appearance is available for this profile": "การปรากฏตัว RustyFiles มีให้เลือกสําหรับโปรไฟล์นี้",
   "Saturation": "การเจริญเจริญ",
@@ -261,5 +262,6 @@
   "Wide": "กว้าง",
   "Window material": "วัสดุหน้าต่าง",
   "Windows file menu…": "เมนูไฟล์ Windows...",
-  "Yellow": "เหลือง"
+  "Yellow": "เหลือง",
+  "Your settings and fences stay as they are.": "การตั้งค่าและกลุ่มของคุณจะคงเดิม"
 }
