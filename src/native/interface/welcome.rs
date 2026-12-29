@@ -1,5 +1,6 @@
 use super::{
     super::{locale::Locale, system::Look},
+    glass_preview::GlassPreview,
     settings::{SettingsEvent, button},
     surface::{self, DesktopShade, Palette, WelcomeWallpaper},
 };
@@ -14,7 +15,7 @@ use rustyfences::{
     organize::DESKTOP_GROUPS,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, mpsc::Sender},
     time::Duration,
@@ -92,7 +93,8 @@ struct Welcome {
     selection: Selection,
     step: Step,
     logo: Option<Arc<RenderImage>>,
-    wallpaper: Option<WelcomeWallpaper>,
+    wallpaper: Option<Rc<WelcomeWallpaper>>,
+    glass_preview: Rc<RefCell<GlassPreview>>,
     shade: Option<DesktopShade>,
     preview_revision: usize,
     focus: FocusHandle,
@@ -158,7 +160,8 @@ pub(super) fn show(
                     appearance,
                     step: Step::Welcome,
                     logo: surface::app_icon(),
-                    wallpaper: surface::welcome_wallpaper(),
+                    wallpaper: surface::welcome_wallpaper().map(Rc::new),
+                    glass_preview: Rc::default(),
                     shade,
                     preview_revision: 0,
                     focus,
@@ -211,8 +214,17 @@ impl Welcome {
     fn preview(&self, look: &Look, p: Palette, locale: Locale) -> AnyElement {
         let material = look.material(self.selection.material);
         let base = Hsla { a: 1., ..p.window };
+        let glass = look.glass();
         let tint = match material {
-            Material::LiquidGlass => base.opacity(if look.dark() { 0.39 } else { 0.64 }),
+            Material::LiquidGlass => {
+                let tint = f32::from(glass.tint.min(100)) / 100.0;
+                let surface = f32::from(glass.surface.min(100)) / 100.0;
+                base.opacity(if look.dark() {
+                    0.20 + 0.18 * tint + 0.10 * surface
+                } else {
+                    0.43 + 0.22 * tint + 0.12 * surface
+                })
+            }
             Material::Blur => base.opacity(if look.dark() { 0.53 } else { 0.71 }),
             Material::Glass => base.opacity(0.84),
             Material::MicaAlt => base.blend(p.accent.opacity(0.21)).opacity(0.94),
@@ -268,6 +280,11 @@ impl Welcome {
                     .cloned()
                 });
                 let sample_bounds = preview_bounds.clone();
+                let optics = self.glass_preview.clone();
+                let glass_wallpaper = self
+                    .wallpaper
+                    .clone()
+                    .filter(|_| material == Material::LiquidGlass);
                 v_flex()
                     .w(px(332.))
                     .max_w_full()
@@ -280,16 +297,31 @@ impl Welcome {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
+                                let preview = sample_bounds.get();
+                                if let Some(wallpaper) = glass_wallpaper
+                                    && let Some(image) = optics.borrow_mut().image(
+                                        preview.size,
+                                        bounds.size,
+                                        window.scale_factor(),
+                                        tint.into(),
+                                        glass,
+                                        &wallpaper,
+                                    )
+                                    && window
+                                        .paint_image(
+                                            bounds,
+                                            bounds,
+                                            radius::MEDIUM.into(),
+                                            image,
+                                            0,
+                                            false,
+                                        )
+                                        .is_ok()
+                                {
+                                    return;
+                                }
                                 if let Some(wallpaper) = wallpaper {
-                                    let preview = sample_bounds.get();
-                                    // The glass sample magnifies the wallpaper slightly. The
-                                    // other backdrops keep it aligned with the surrounding scene.
-                                    let area = if material == Material::LiquidGlass {
-                                        preview.dilate(px(15.))
-                                    } else {
-                                        preview
-                                    };
-                                    paint_wallpaper(window, bounds, area, wallpaper);
+                                    paint_wallpaper(window, bounds, preview, wallpaper);
                                 }
                                 window.paint_quad(fill(bounds, tint).corner_radii(radius::MEDIUM));
                             },

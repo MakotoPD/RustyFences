@@ -1,4 +1,5 @@
 mod find;
+mod glass_preview;
 mod menu;
 mod settings;
 mod surface;
