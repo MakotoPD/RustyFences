@@ -13,6 +13,17 @@ This short idle run shows the CPU cost with ordinary filesystem notifications an
 
 A separate idle run used the same profile with the fences shown and Solid material. It compared the original release binary with the build containing the bounded icon cache. Over 20 seconds the baseline used 468.8 ms of CPU and 35.0 MiB of working set. The candidate used 46.9 ms and 32.7 MiB. Both used 10.3 MiB of private memory. These local runs illustrate the cost of the old polling loop and are sensitive to window activity and filesystem cache state.
 
+## Idle material comparison
+
+The same build and profile were sampled on an AMD Radeon RX 6950 XT after a five-second warm-up with the fences shown and no pointer interaction.
+
+| Selected material | Elapsed | Process CPU | Working set | Private memory | GPU engines reported | Peak sampled engine utilization |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid | 14.19 s | 15.6 ms | 32.7 MiB | 10.4 MiB | 0 | — |
+| Liquid Glass | 13.72 s | 62.5 ms | 65.3 MiB | 52.8 MiB | 16 | 0% |
+
+The Windows per-process counters report whole percentages. The samples do not cover brief activity between reads, desktop compositor costs, or scrolling and roll animations. The material column records the setting chosen for each run.
+
 ## Work bounds
 
 - Portal and smart-search refresh use debounced directory notifications. Slow verification covers missed notifications, unavailable watches, and age filters. Two workers scan with a bounded queue and initialize OLE only when needed for shortcut filters.
