@@ -1,8 +1,7 @@
 use super::{paths, system};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,9 +42,11 @@ fn shortcut(layout: &Path) -> Result<PathBuf, String> {
     } else {
         system::known_folder(&FOLDERID_Startup)?
     };
-    let mut hasher = DefaultHasher::new();
-    paths::comparison(layout).hash(&mut hasher);
-    Ok(folder.join(format!("RustyFences-{:016x}.lnk", hasher.finish())))
+    // The shortcut must have the same name after updating the executable.
+    let profile = paths::comparison(layout);
+    let digest = Sha256::digest(profile.to_string_lossy().as_bytes());
+    let id = u128::from_be_bytes(digest[..16].try_into().expect("16-byte digest prefix"));
+    Ok(folder.join(format!("RustyFences-{id:032x}.lnk")))
 }
 
 fn data(layout: &Path) -> PathBuf {
