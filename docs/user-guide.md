@@ -1,0 +1,54 @@
+# RustyFences user guide
+
+## Working with fences
+
+Open the RustyFences menu from its icon in the Windows system tray.
+
+- Choose **Create fence** to open a new fence. To set its size and position as you create it, choose **Draw fence…**, hold the left mouse button, and drag a rectangle. Release the button to create the fence or press Esc to cancel. You can also enter drawing mode with `rustyfences.exe --draw-fence`.
+- Drag the title bar to move a fence or the lower-right corner to resize it. File tiles reflow while you drag. In **Settings → Snapping**, choose whether fences snap to monitor edges, other fences, or monitor center lines. Set the distance and gap, show alignment guides, or resize to whole rows and columns. Turn off **Allow fences to overlap** to keep clearance when creating, moving, or resizing fences. A selection of fences moves together and holds its last clear position if another fence blocks the drag. Hold Alt while dragging to bypass snapping.
+- Hover over the title to reveal the sort and roll controls. Double-click the title or click the roll arrow to collapse the fence to its title and file count. Hover over the strip for a temporary preview, or click the expand arrow to leave it open. Use **Fit to content** or **Lock position and size** from the fence menu.
+- Drag one fence's title bar onto another or choose **Stack with** to combine them. Click a tab to switch to it, drag between tabs to reorder them, or drop it on another fence's title bar to move it there. Drag it into open space or choose **Detach active tab** to give it its own window.
+- Drop files, folders, or shortcuts onto a group or group tab to add references. Drag an item from one group into another to move its reference. Use **Remove from fence** to remove a reference, or double-click an item to open it. Fences show original icons, image thumbnails, and PDF first pages.
+- Click an item to select it. Use Ctrl to toggle items, Shift to select a range, or drag a rectangle from blank space. Arrow keys move the keyboard focus, Ctrl+A selects all visible items, Ctrl+C copies the selection, and Ctrl+V adds file references from the clipboard to a group. Drag selected files to another program to copy or link them.
+- A thin scrollbar appears on the right when you hover over a fence with more content than it can display. Scroll with the mouse wheel or touchpad, or drag the scrollbar thumb.
+- Right-click a fence and choose **Rename…**, or press F2 with no items selected, to edit the name in its title bar. Press Enter to save or Esc to cancel. F2 with a single item selected renames that file or folder on disk and updates its references. The item menu also opens the Windows file menu. Press Space to preview a selected item through the host's DirectLook or through a running Seer or QuickLook.
+- A new fence has a plain title. The **Icon** submenu sets an image or uses the folder or first item icon. **View** switches among Grid, List, and Details. Hold Ctrl and scroll to resize grid icons. **Sort by** offers name, type, date, and size, plus **Group by date** and **Folders first**. Use Ctrl+Tab or Ctrl+Shift+Tab to switch tabs and F6 or Shift+F6 to move between visible fences.
+- Hover over a menu entry with an arrow to open its submenu alongside it. Click outside the menu or press Esc to dismiss all levels.
+- **Create folder fence…** opens a live folder view. Double-click a subfolder to navigate within the view, or use **Open folder in a new tab**. The menu and Alt+Left, Alt+Right, and Alt+Up provide Back, Forward, and Up. Type in a focused fence, press Ctrl+F, or choose **Filter files…** to narrow the view. Press Esc to clear the filter.
+- Enable **Copy dropped files into this folder** per folder fence or tab to copy files into the folder you are viewing. Enable **Allow Shift-drag to move files** to move with Shift held. Windows keeps existing files when names clash and shows its progress and cancellation controls for longer transfers.
+- Enable **Enable Move to Recycle Bin** in a folder fence's menu to use **Move to Recycle Bin** on selected items or press Delete. If Windows cannot recycle an item, it stays in place and RustyFences reports the error.
+- **Create smart fence** offers Recent files, Large files, Images, PDF documents, and custom searches. Set the search folder, recursion, result limit, name or wildcard, extension, size range, age, item type, or shortcut target in **Edit smart fence…**. From the tray, **Manage sorting rules…** creates, edits, deletes, and reorders rules for routing references. The first matching rule takes priority.
+- Open **Organize files…** from the tray to review suggested fences for the desktop or a folder you choose. Create all the suggested groups or select one. The groups store references to the original files.
+- **Create note…** opens a note fence. Start a line with `[ ]` to make it a checklist item. Click the item to toggle it. **Create clock** shows the local time and date. **Create script fence…** displays the output of a local PowerShell, Python, JavaScript, or executable file. Use **Run script** to enable it for the current session, **Refresh script** to run it on demand, and **Stop script** to disable it. The refresh interval can be set from 1 to 1440 minutes. Windows PowerShell applies its configured execution policy.
+
+## Desktop and layout
+
+- Choose **Peek and search…** from the tray, or press Ctrl+Alt+Space, to bring fences forward and look for files in their loaded contents.
+- Use **Hide fences** in the tray or double-click blank space on the patched RustyFiles desktop. Use the same gesture again to reveal them. The **Stay visible when fences are hidden** option exempts a fence. Where Windows exposes virtual desktop information, the fence menu also lets you select a desktop.
+- Use **Undo** and **Redo** in the tray, or Ctrl+Z and Ctrl+Y with a fence focused, for layout changes and file renames performed by RustyFences. In the tray, **Layout snapshots** saves and restores named snapshots and imports or exports full JSON configurations. Automatic snapshots preserve the previous layout before the first saved change of the day.
+- **Swap display layouts** exchanges fence positions between two connected monitors. **Show empty fences** temporarily reveals fences hidden by **Hide when empty**.
+- **Display profiles** saves a layout for the current monitor arrangement, work areas, and scaling. Restore a saved layout from the same menu.
+- Ctrl-click fence titles or use **Select fences by area…** from the tray to select more than one fence. Drag a selected title to move unlocked fences together. Press Esc to clear the selection.
+
+The layout is saved to `%APPDATA%\rustyfences\layout.json`. Set `RUSTYFENCES_CONFIG_DIR` to use a separate test directory. When launched with `RUSTYFILES_CONFIG_DIR`, RustyFences uses the `rustyfences` subdirectory of that profile.
+
+## Appearance
+
+Open **Settings…** from the tray or a fence and choose **Apply** to update all fences. The settings and context menus use RustyFiles' GPUI renderer, shared controls, and popup materials.
+
+- Choose **Use RustyFiles appearance** to clear appearance overrides and follow the look published by the host in `look.json`, including custom theme colors. RustyFences checks the path provided by the launcher, the test or portable add-on folder, or `%LOCALAPPDATA%\rustyfiles-addons\look.json`. Changes appear within a few seconds. Settings reports whether a look is available for the profile.
+- Override the theme, accent, font, text size, window material, menu density, item density, or animations. **Title bar opacity** sets the strength of the highlight shown on a hovered or collapsed title bar. The title and icons retain their opacity. The integration patch also exports the menu material, both densities, and animation preferences.
+- Set **File names** to **Show** or **Hide** for the whole add-on. In each fence's context menu, **File names** lets that fence or tab follow the add-on setting or choose its own behavior.
+- Choose Liquid Glass, Acrylic, Mica, Mica Alt, or Solid. The **Liquid Glass** page adjusts frost, tint, refraction, saturation, and surface strength or follows the RustyFiles values. Liquid Glass uses HyperGlass with an Acrylic fallback for fences. The title appears while the backdrop is prepared.
+- Press Ctrl+F in Settings to find a control. **Interaction** sets the file-opening gesture, marquee selection, scrollbar visibility, file tooltips, hover previews and their delays, hover tab switching, roll animation speed, and double-click behavior. **Push fences below a preview** temporarily clears room below a fence as its hover preview opens.
+- RustyFences omits hidden files by default. Turn on **Show hidden files** in **Interaction** to include them with dimmed icons and labels. The setting affects group fences, folder portals and smart searches.
+- RustyFences reads the host language from `look.json` or from the launcher's `--lang` argument. Polish is available for menus and the main settings controls. Remaining strings and other languages fall back to English.
+- Open **Fence options…** to adjust a fence or tab. The **Fences** settings page controls view, sorting, icon size and spacing, maximum grid columns, file names and alignment, title alignment, font and text size, color, and title icon. Each Details column can be resized or hidden. **Fit height automatically** adjusts the open height to the contents. **Hide when empty** hides a fence when all its tabs are empty. Use **Edit multiple fences** to apply a setting to selected fences or all fences.
+
+## Create fence in the RustyFiles desktop menu
+
+The RustyFiles patch adds **Create fence** to both desktop background menus when the add-on is installed. It creates a fence at the click position and forwards blank desktop double-clicks to the running add-on. [Desktop patch](../integration/rustyfiles-create-fence.patch) · [Test profile setup](../integration/README.md)
+
+With the patched host, enable **Hide grouped RustyFiles desktop icons** to show grouped items through their fences. RustyFiles reveals each desktop tile again when the last visible fence containing that item is hidden or the add-on closes. The standard Windows Explorer desktop continues to show its own icons.
+
+The patched host also supplies its executable so the tray can open **HyperSearch…** and Space on a selected file can use DirectLook.
