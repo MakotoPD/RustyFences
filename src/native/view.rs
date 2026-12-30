@@ -710,7 +710,7 @@ impl Scene {
     }
 
     pub fn drop_tab(&self, bounds: Bounds, x: i32, y: i32) -> Option<(&str, &DropMode)> {
-        if self.compact.is_some() {
+        if !bounds.contains(x, y) {
             return None;
         }
         let index = match self.hit(bounds, x, y) {
@@ -718,7 +718,12 @@ impl Scene {
             _ => self.active,
         };
         let tab = self.tabs.get(index)?;
-        tab.drop_mode.as_ref().map(|mode| (tab.id.as_str(), mode))
+        let mode = tab.drop_mode.as_ref()?;
+        // A collapsed title identifies the active group, but it does not show a portal's destination.
+        if self.compact.is_some() && !matches!(mode, DropMode::Reference) {
+            return None;
+        }
+        Some((tab.id.as_str(), mode))
     }
 }
 

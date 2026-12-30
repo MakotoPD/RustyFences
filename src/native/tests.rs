@@ -1,11 +1,16 @@
 use super::*;
 use std::fs;
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleInitialize,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW,
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, SetThreadDesktop,
 };
-use windows::core::PCWSTR;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::core::{Interface, PCWSTR};
 
 fn wait_for_items(app: &mut App, hwnd: HWND, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -23,6 +28,86 @@ fn wait_for_items(app: &mut App, hwnd: HWND, expected: usize) {
         );
         std::thread::sleep(Duration::from_millis(8));
     }
+}
+
+fn drop_on_collapsed_group(app: &mut App, directory: &Path) {
+    let folder = directory.join("badges");
+    let other_folder = directory.join("Denalify-Theme-Sync-Windows-x64");
+    let shortcut = directory.join("The Witcher 3.lnk");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&other_folder).unwrap();
+    let destination = system::wide(&folder);
+    let link_path = system::wide(&shortcut);
+    // SAFETY: The private desktop thread has initialized OLE and both path strings are terminated.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        link.SetPath(PCWSTR(destination.as_ptr())).unwrap();
+        link.cast::<IPersistFile>()
+            .unwrap()
+            .Save(PCWSTR(link_path.as_ptr()), true)
+            .unwrap();
+    }
+    let id = app.next_fence_id();
+    app.append_zone(
+        id.clone(),
+        "Docked group".into(),
+        Bounds {
+            x: 100,
+            y: 120,
+            width: 340,
+            height: 220,
+        },
+        Some(Edge::Right),
+        ZoneContent::Group { items: Vec::new() },
+    );
+    app.add_panel(&id).unwrap();
+    let panel = app.panels.last().unwrap();
+    let hwnd = panel.hwnd;
+    assert_eq!(window::scene(hwnd).unwrap().compact, Some(Edge::Right));
+    let point = POINTL {
+        x: panel.shown.x + 5,
+        y: panel.shown.y + 20,
+    };
+    let items = [folder.clone(), other_folder.clone(), shortcut.clone()];
+    let data = window::shell_file_data(&items).unwrap().unwrap();
+    let target = window::drop_target(hwnd);
+    let offered = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    // SAFETY: Exercise the same COM callbacks as the registered target on this private desktop.
+    // The test owns the live fence, Shell data object and writable effect values.
+    unsafe {
+        let mut effect = offered;
+        target
+            .DragEnter(&data, MK_LBUTTON, point, &mut effect)
+            .unwrap();
+        assert_eq!(
+            effect, DROPEFFECT_LINK,
+            "the collapsed group should accept desktop items"
+        );
+        let mut effect = offered;
+        target
+            .Drop(&data, MODIFIERKEYS_FLAGS(0), point, &mut effect)
+            .unwrap();
+        assert_eq!(effect, DROPEFFECT_LINK);
+    }
+    while let Some(event) = window::next() {
+        app.handle(event).unwrap();
+    }
+    let layout = system::load(&app.path).unwrap();
+    let ZoneContent::Group { items: saved } = &layout.zone(&id).unwrap().content else {
+        panic!("expected a group");
+    };
+    assert_eq!(saved.len(), items.len());
+    for path in items {
+        assert!(
+            saved
+                .iter()
+                .any(|entry| paths::key(entry) == paths::key(&path))
+        );
+        assert!(path.exists());
+    }
+    fs::remove_file(shortcut).unwrap();
+    fs::remove_dir(other_folder).unwrap();
+    fs::remove_dir(folder).unwrap();
 }
 #[test]
 fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
@@ -649,6 +734,7 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(scene.paths.contains(&source));
         assert!(!scene.hidden_files.contains(&source));
 
+        drop_on_collapsed_group(&mut app, &nested);
         drop(app);
         assert_eq!(fs::metadata(&source).unwrap().file_attributes() & HIDDEN, 0);
         window::destroy(cover, false);

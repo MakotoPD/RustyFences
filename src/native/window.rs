@@ -643,17 +643,21 @@ pub fn fence(area: Bounds) -> windows::core::Result<HWND> {
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         area,
     )?;
-    let target: IDropTarget = FenceDrop {
-        hwnd,
-        supported: Cell::new(false),
-    }
-    .into();
+    let target = drop_target(hwnd);
     // SAFETY: OleInitialize has run on this thread. RegisterDragDrop retains its own COM reference.
     if let Err(error) = unsafe { RegisterDragDrop(hwnd, &target) } {
         destroy(hwnd, false);
         return Err(error);
     }
     Ok(hwnd)
+}
+
+pub(super) fn drop_target(hwnd: HWND) -> IDropTarget {
+    FenceDrop {
+        hwnd,
+        supported: Cell::new(false),
+    }
+    .into()
 }
 
 pub fn overlay(area: Bounds) -> windows::core::Result<HWND> {
