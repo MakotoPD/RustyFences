@@ -9,6 +9,7 @@
 <p align="center">
   <a href="#get-started">Get started</a> ·
   <a href="docs/user-guide.md">User guide</a> ·
+  <a href="#known-issues">Known issues</a> ·
   <a href="https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml">Windows builds</a>
 </p>
 
@@ -34,6 +35,8 @@ RustyFences lets you arrange files, shortcuts, and live folders in small desktop
 
 ## Get started
 
+Install **RustyFences** from the **Add-ons** page in RustyFiles. For a standalone installation, follow these steps.
+
 1. Download the ZIP for your Windows architecture from [GitHub Releases](https://github.com/MakotoPD/RustyFences/releases). For a development build, open a successful [Windows build](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml) and extract the package ZIP inside its artifact.
 2. Run **rustyfences.exe**. On a new profile, preview the appearance and choose whether to organize the desktop, start with an empty fence, or skip setup.
 3. Open the Windows system tray menu to choose **Create fence** for a group, **Draw fence…** for a custom size, or **Create folder fence…** to browse a live folder.
@@ -47,6 +50,22 @@ Standalone packages check GitHub for stable updates in the background. After a v
 The [desktop integration patch](integration/rustyfiles-create-fence.patch) adds **Create fence** to both RustyFiles desktop menus and passes the original click coordinates to the add-on. The patched host can also hide desktop tiles that belong to visible fences, and it connects RustyFences to DirectLook and HyperSearch.
 
 The tray menu works on a standard Windows desktop. By default RustyFences [hides grouped desktop files](docs/user-guide.md#hide-grouped-desktop-files) using the Windows Hidden attribute. With a compatible RustyFiles host, RustyFences follows the theme, accent, font, and language published in **look.json**. See the [integration guide](integration/README.md) for test profiles, installation, and catalog packaging.
+
+## Known issues
+
+| Symptom | Details and workarounds |
+| --- | --- |
+| Fences briefly disappear after a desktop click | Reported on Windows 11 with the RustyFiles desktop cover enabled and other windows minimized. The fences reappear on their own. [Issue #4](https://github.com/MakotoPD/RustyFences/issues/4) |
+| Some grouped icons stay on the desktop | On standard RustyFiles and Windows desktops, attribute-based hiding applies to regular files and shortcuts directly on your personal desktop. Folders and items on the Public Desktop stay visible. A desktop that shows hidden files may still display grouped files. The [patched RustyFiles host](integration/README.md#test-the-patched-host) supports icon-only hiding for those items. |
+| A folder or shortcut from the Public Desktop will not drag into a fence | RustyFiles can limit those drags to repositioning the desktop icon. For an item you can access in File Explorer, copy it there and press **Ctrl+V** in a group fence to add a reference. The host patch also supports dragging these items into a fence. |
+| A rolled-up fence rejects a drop in v0.1.0 | Click the expand button and drop the item into the open group. A fix is available in [development builds](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml). |
+| Long file names are cut off in Grid view | Switch the fence to **List** or **Details** view for more room. [Issue #3](https://github.com/MakotoPD/RustyFences/issues/3) |
+
+Use **Remove** in the RustyFiles add-on catalog to uninstall. If you delete the add-on folder by hand while Windows attribute hiding is active, some desktop files may stay hidden. Run `rustyfences.exe --quit` from a copy using the same profile to restore their visibility. [File visibility and recovery](docs/user-guide.md#hide-grouped-desktop-files)
+
+## Feedback
+
+[Search existing issues](https://github.com/MakotoPD/RustyFences/issues) or [open an issue](https://github.com/MakotoPD/RustyFences/issues/new/choose) to report a bug, suggest a feature, or flag a documentation or translation problem.
 
 ## Build and test
 

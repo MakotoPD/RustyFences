@@ -1,0 +1,28 @@
+name: Documentation or translation
+description: Report missing instructions, outdated documentation, or a translation problem.
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Where did you see the problem?
+      description: Link to the document or give the RustyFences version and the screen or menu name.
+    validations:
+      required: true
+  - type: input
+    id: language
+    attributes:
+      label: Language
+      description: For translations, enter the selected language and locale if you know it.
+      placeholder: Polish (pl-PL)
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or incorrect?
+      description: Quote the relevant wording or attach a screenshot if helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: correction
+    attributes:
+      label: Suggested correction
+      description: Share replacement wording or a translation if you have one.

@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest a new feature or an improvement to an existing one.
+body:
+  - type: markdown
+    attributes:
+      value: Check [existing requests](https://github.com/MakotoPD/RustyFences/issues?q=is%3Aissue) before posting a new idea.
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and the part that is difficult today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should RustyFences help?
+      description: Describe what you would expect to happen. A concrete example is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Share a workaround, mockup, or screenshot if it helps explain the idea.
