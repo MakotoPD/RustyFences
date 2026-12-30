@@ -1,7 +1,7 @@
 use super::system::wide;
 use rustyfences::layout::{Layout, ZoneContent};
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -23,6 +23,20 @@ pub(super) fn usable(path: &Path) -> bool {
         && !matches!(path.components().next(), Some(Component::Prefix(prefix))
             if matches!(prefix.kind(), Prefix::DeviceNS(_)))
         && path.as_os_str().encode_wide().all(|unit| unit != 0)
+}
+
+pub(super) fn shortcut_extension(path: &Path) -> Option<&OsStr> {
+    path.extension()
+        .filter(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
+}
+
+pub(super) fn item_display_name(path: &Path, directory: bool) -> &OsStr {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    if !directory && shortcut_extension(path).is_some() {
+        path.file_stem().unwrap_or(name)
+    } else {
+        name
+    }
 }
 
 /// Cheap comparison for directory events and saved paths that have already had their
@@ -162,4 +176,22 @@ pub(super) fn normalize_layout(layout: &mut Layout) {
     layout
         .rule_exclusions
         .retain(|path| known.insert(key(path)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fence_labels_hide_only_file_shortcut_extensions() {
+        for (name, directory, label) in [
+            ("Game Launcher.LNK", false, "Game Launcher"),
+            ("Web.example.url", false, "Web.example"),
+            ("Project.lnk", true, "Project.lnk"),
+            ("Manual.pdf", false, "Manual.pdf"),
+            (".url", false, ".url"),
+        ] {
+            assert_eq!(item_display_name(Path::new(name), directory), label);
+        }
+    }
 }

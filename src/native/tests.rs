@@ -563,6 +563,15 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         assert!(source.is_file() && !renamed.exists());
         drop(scene);
 
+        let shortcut = directory.join("Shortcut.URL");
+        let renamed_shortcut = directory.join("New shortcut.URL");
+        fs::write(&shortcut, "[InternetShortcut]\r\nURL=https://example.com/\r\n").unwrap();
+        app.commit_file_rename(&shortcut, "New shortcut").unwrap();
+        assert!(renamed_shortcut.is_file() && !shortcut.exists());
+        app.undo().unwrap();
+        assert!(shortcut.is_file() && !renamed_shortcut.exists());
+        fs::remove_file(shortcut).unwrap();
+
         let group = app.panels.iter().find(|panel| panel.id == empty_id).unwrap().hwnd;
         let windows = app.panels.len();
         app.open_folder_tab(group, nested.clone()).unwrap();

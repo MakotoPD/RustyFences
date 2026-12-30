@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsString;
 use std::path::Path;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
@@ -934,7 +935,8 @@ impl App {
     }
 
     pub(super) fn rename_item(&mut self, path: PathBuf) -> Result<(), String> {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let directory = paths::shortcut_extension(&path).is_some() && path.is_dir();
+        let Some(name) = paths::item_display_name(&path, directory).to_str() else {
             return Err("This file name cannot be edited.".into());
         };
         if let Some(value) = interface::text(
@@ -964,7 +966,12 @@ impl App {
         let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
             return Err("This file cannot be renamed.".into());
         };
-        let destination = parent.join(name);
+        let mut filename = OsString::from(name);
+        if let Some(extension) = paths::shortcut_extension(path).filter(|_| !path.is_dir()) {
+            filename.push(".");
+            filename.push(extension);
+        }
+        let destination = parent.join(filename);
         if destination == path {
             return Ok(());
         }

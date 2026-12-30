@@ -1438,10 +1438,7 @@ pub fn paint_fence(
             } else {
                 mix(body, label_color, 50)
             };
-            let label = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
+            let label = super::paths::item_display_name(path, directory).to_string_lossy();
             let x = tile.x as u32;
             let at = |x, y, width, height| Bounds {
                 y: tile.y + y as i32,
