@@ -14,11 +14,11 @@
 
 [![Dark Liquid Glass workspace with tabbed files, a transparent folder list, a checklist, a clock, and PDF thumbnails](assets/showcase/liquid-glass-dark.png)](assets/showcase/liquid-glass-dark.png)
 
-*Dark Liquid Glass with a tabbed collection, a folder portal, a smart PDF fence, a checklist, and a clock.*
+*Dark Liquid Glass with tabbed files, a live folder in Details view, a smart PDF fence, a checklist, and a clock.*
 
 [![Light Liquid Glass workspace with a folder portal in Details view, a reference library, a checklist, and a rolled-up archive](assets/showcase/liquid-glass-light.png)](assets/showcase/liquid-glass-light.png)
 
-*Light Liquid Glass with a detailed folder view, a reference library, and a rolled-up archive.*
+*Light Liquid Glass with folder navigation, PDF thumbnails, a checklist, and a rolled-up archive.*
 
 RustyFences lets you arrange files, shortcuts, and live folders in small desktop panels. Stack related panels into tabs, tuck a fence against a screen edge, or roll it up and hover to see what's inside.
 
