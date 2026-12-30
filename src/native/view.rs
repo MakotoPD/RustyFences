@@ -408,6 +408,10 @@ impl Scene {
             .clamp(24, 96)
     }
 
+    fn grid_label_height(&self) -> u32 {
+        self.look.text_px(17, self.dpi) * self.style.grid_label_lines.count()
+    }
+
     fn item_grid(&self, width: u32) -> ItemGrid {
         let p = |d| px(d, self.dpi);
         let icon = self.icon_size();
@@ -419,7 +423,7 @@ impl Scene {
                     self.grid_pitch(icon),
                     if self.show_names {
                         p(if self.look.compact_items { 63 } else { 74 })
-                            .max(p(icon + 10) + self.look.text_px(17, self.dpi) * 2)
+                            .max(p(icon + 10) + self.grid_label_height())
                     } else {
                         p(icon + 10)
                     },
@@ -1499,7 +1503,7 @@ pub fn paint_fence(
                     x + p(3),
                     size + p(7),
                     tile.width.saturating_sub(p(6)),
-                    scene.look.text_px(17, scene.dpi) * 2,
+                    scene.grid_label_height(),
                 );
                 if scene.show_names {
                     labels.file_name(

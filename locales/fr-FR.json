@@ -108,6 +108,7 @@
   "Green": "Vert",
   "Grid": "Grille",
   "Grid icon spacing": "Distance entre les icônes de la grille",
+  "Grid label lines": "Lignes par nom de fichier dans la grille",
   "Group by date": "Grouper par date",
   "Group files automatically": "Groupe automatiquement les fichiers",
   "Groups keep files in their original locations.": "Les groupes conservent les dossiers dans leur emplacement d'origine.",

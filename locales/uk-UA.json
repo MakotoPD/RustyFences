@@ -108,6 +108,7 @@
   "Green": "Зелений",
   "Grid": "Сітка",
   "Grid icon spacing": "Розрізнування ікона сітки",
+  "Grid label lines": "Кількість рядків назви файлу в сітці",
   "Group by date": "Групувати за датою",
   "Group files automatically": "Групування файлів автоматично",
   "Groups keep files in their original locations.": "Групи зберігають файли на своїх оригінальних місцях.",

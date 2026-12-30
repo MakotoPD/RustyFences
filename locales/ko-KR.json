@@ -108,6 +108,7 @@
   "Green": "초록",
   "Grid": "격자",
   "Grid icon spacing": "그리드 아이콘 간격",
+  "Grid label lines": "격자 보기의 파일 이름 줄 수",
   "Group by date": "날짜별 그룹",
   "Group files automatically": "자동으로 그룹 파일",
   "Groups keep files in their original locations.": "그룹은 원래 위치에서 파일을 보관합니다.",

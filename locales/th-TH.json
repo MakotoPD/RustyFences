@@ -108,6 +108,7 @@
   "Green": "เขียว",
   "Grid": "ตาราง",
   "Grid icon spacing": "ระยะสว่างไอคอนกรีด",
+  "Grid label lines": "จำนวนบรรทัดของชื่อไฟล์ในมุมมองตาราง",
   "Group by date": "จัดกลุ่มตามวันที่",
   "Group files automatically": "รวมไฟล์โดยอัตโนมัติ",
   "Groups keep files in their original locations.": "กลุ่มเก็บเอกสารไว้ในสถานที่เดิม",

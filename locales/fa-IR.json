@@ -108,6 +108,7 @@
   "Green": "سبز",
   "Grid": "جدول",
   "Grid icon spacing": "فاصله آیکون شبکه",
+  "Grid label lines": "تعداد سطرهای نام فایل در نمای شبکه‌ای",
   "Group by date": "گروه‌بندی بر اساس تاریخ",
   "Group files automatically": "فایل ها را به طور خودکار گروه کنید",
   "Groups keep files in their original locations.": "گروه ها پرونده ها را در مکان های اصلی خود نگه می دارند.",

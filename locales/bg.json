@@ -108,6 +108,7 @@
   "Green": "Зелено",
   "Grid": "Решетка",
   "Grid icon spacing": "Разстояние между иконите на мрежата",
+  "Grid label lines": "Брой редове за имената на файловете в решетката",
   "Group by date": "Групиране по дата",
   "Group files automatically": "Групиране на файлове автоматично",
   "Groups keep files in their original locations.": "Групите пазят файловете си на първоначалните си места.",

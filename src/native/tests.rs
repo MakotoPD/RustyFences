@@ -503,6 +503,23 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
         app.handle(Event::Key(hide, window::Key::Escape)).unwrap();
         let scene = window::scene(hide).unwrap();
 
+        let mut grid = (*scene).clone();
+        grid.style.item_view = ItemView::Grid;
+        grid.style.grid_columns = Some(1);
+        grid.show_names = true;
+        let grid_bounds = Bounds { height: px(230, grid.dpi), ..bounds };
+        let second_row = (grid.viewport(grid_bounds).y..grid_bounds.bottom())
+            .find(|&y| matches!(grid.hit(grid_bounds, x, y), Hit::Item(1)))
+            .expect("the second grid row fits in the test viewport");
+        let two_line_height = grid.fit_height(grid_bounds.width);
+        let two_line_scroll = grid.max_scroll(grid_bounds);
+        grid.style.grid_label_lines = rustyfences::layout::GridLabelLines::Three;
+        assert!(grid.fit_height(grid_bounds.width) > two_line_height);
+        assert!(grid.max_scroll(grid_bounds) > two_line_scroll);
+        assert!(matches!(grid.hit(grid_bounds, x, second_row), Hit::Item(0)));
+        let band = Bounds { x, y: second_row, width: 1, height: 1 };
+        assert_eq!(grid.band_paths(grid_bounds, band).collect::<Vec<_>>(), grid.paths[..1]);
+
         app.handle(Event::Wheel(hide, -15)).unwrap();
         assert_eq!(scene.scroll.get().offset, 0);
         assert!(app.tick_panels(now + Duration::from_millis(16), 0.016, point, hide, false));

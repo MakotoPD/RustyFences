@@ -134,6 +134,8 @@ pub struct Style {
     pub title_align: Option<Alignment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_align: Option<Alignment>,
+    #[serde(skip_serializing_if = "GridLabelLines::is_default")]
+    pub grid_label_lines: GridLabelLines,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_gap: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +189,27 @@ pub enum ItemView {
     Grid,
     List,
     Details,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridLabelLines {
+    #[default]
+    Two,
+    Three,
+}
+
+impl GridLabelLines {
+    fn is_default(&self) -> bool {
+        *self == Self::Two
+    }
+
+    pub fn count(self) -> u32 {
+        match self {
+            Self::Two => 2,
+            Self::Three => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

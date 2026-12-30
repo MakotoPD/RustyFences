@@ -108,6 +108,7 @@
   "Green": "グリーン",
   "Grid": "アイコン",
   "Grid icon spacing": "グリッドアイコンの間隔",
+  "Grid label lines": "グリッド表示のファイル名の行数",
   "Group by date": "日付でグループ化",
   "Group files automatically": "自動的にグループファイル",
   "Groups keep files in their original locations.": "グループでは ファイルが元の位置に保存されます",

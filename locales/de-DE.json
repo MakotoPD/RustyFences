@@ -108,6 +108,7 @@
   "Green": "Grün",
   "Grid": "Raster",
   "Grid icon spacing": "Grid-Icon-Austrennung",
+  "Grid label lines": "Zeilen pro Dateiname im Raster",
   "Group by date": "Nach Datum gruppieren",
   "Group files automatically": "Gruppendateien automatisch",
   "Groups keep files in their original locations.": "Die Gruppen behalten die Dateien an ihren ursprünglichen Standorten.",

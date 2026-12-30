@@ -14,7 +14,7 @@ use rf_ui::{
     v_flex,
 };
 use rustyfences::layout::{
-    Alignment, Appearance, Interaction, ItemView, Material, SortOrder, Style, Theme,
+    Alignment, Appearance, GridLabelLines, Interaction, ItemView, Material, SortOrder, Style, Theme,
 };
 use rustyfences::organize::name_matches;
 use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::Sender, time::Duration};
@@ -77,6 +77,7 @@ enum Choice {
     FenceTextSize,
     FenceTitleAlign,
     FenceLabelAlign,
+    FenceLabelLines,
     FenceIconSpacing,
     FenceColumns,
     DetailsWidth,
@@ -229,6 +230,7 @@ impl Page {
                 ("Fence text size", "interface scale font"),
                 ("Title alignment", "left center right"),
                 ("File name alignment", "left center right"),
+                ("Grid label lines", "file name wrap rows long labels"),
                 ("Grid icon spacing", "gap columns"),
                 ("Maximum grid columns", "tiles width limit"),
                 ("Details area width", "size date metadata"),
@@ -324,6 +326,8 @@ const FENCE_ALIGN: [(Option<Alignment>, &str); 4] = [
     (Some(Alignment::Center), "Center"),
     (Some(Alignment::Right), "Right"),
 ];
+const GRID_LABEL_LINES: [(GridLabelLines, &str); 2] =
+    [(GridLabelLines::Two, "2"), (GridLabelLines::Three, "3")];
 const FENCE_SPACING: [(Option<u16>, &str); 4] = [
     (None, "Follow item density"),
     (Some(20), "Compact"),
@@ -430,7 +434,7 @@ impl FenceOptions {
     ) {
         changed!(base.style, self.style, style; auto_title_icon, color, item_view, show_names,
             icon_size, reverse, folders_first, auto_height, hide_empty, text_percent, title_align,
-            label_align, icon_gap, grid_columns, details_width, details_columns);
+            label_align, grid_label_lines, icon_gap, grid_columns, details_width, details_columns);
         if (base.style.sort, base.style.group_by_date)
             != (self.style.sort, self.style.group_by_date)
         {
@@ -955,6 +959,10 @@ impl SettingsView {
             Choice::FenceLabelAlign => {
                 names(&FENCE_ALIGN, self.fences[self.selected].style.label_align)
             }
+            Choice::FenceLabelLines => names(
+                &GRID_LABEL_LINES,
+                self.fences[self.selected].style.grid_label_lines,
+            ),
             Choice::FenceIconSpacing => {
                 names(&FENCE_SPACING, self.fences[self.selected].style.icon_gap)
             }
@@ -1082,6 +1090,9 @@ impl SettingsView {
             }
             Choice::FenceLabelAlign => {
                 self.edit_fences(|fence| fence.style.label_align = FENCE_ALIGN[index].0)
+            }
+            Choice::FenceLabelLines => {
+                self.edit_fences(|fence| fence.style.grid_label_lines = GRID_LABEL_LINES[index].0)
             }
             Choice::FenceIconSpacing => {
                 self.edit_fences(|fence| fence.style.icon_gap = FENCE_SPACING[index].0)
@@ -1617,6 +1628,7 @@ impl Render for SettingsView {
                 (Choice::FenceTextSize, I::Type, "Fence text size"),
                 (Choice::FenceTitleAlign, I::Rows3, "Title alignment"),
                 (Choice::FenceLabelAlign, I::Rows3, "File name alignment"),
+                (Choice::FenceLabelLines, I::FileText, "Grid label lines"),
                 (Choice::FenceIconSpacing, I::LayoutGrid, "Grid icon spacing"),
                 (Choice::FenceColumns, I::LayoutGrid, "Maximum grid columns"),
                 (Choice::DetailsWidth, I::Rows3, "Details area width"),
@@ -2148,7 +2160,9 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, FenceOptions, ItemView, PathBuf, SettingsResult, Style, system};
+    use super::{
+        Appearance, FenceOptions, GridLabelLines, ItemView, PathBuf, SettingsResult, Style, system,
+    };
 
     #[test]
     fn applying_a_settings_draft_preserves_live_fence_edits() {
@@ -2162,6 +2176,7 @@ mod tests {
         };
         let mut draft = base.clone();
         draft.style.color = Some(system::COLOR_PRESETS[2].0);
+        draft.style.grid_label_lines = GridLabelLines::Three;
         draft.style.portal_copy_drop = true;
         let mut live = Style {
             item_view: ItemView::Details,
@@ -2172,6 +2187,7 @@ mod tests {
         let mut font = None;
         draft.merge(&base, &mut live, &mut icon, &mut font, true);
         assert_eq!(live.color, draft.style.color);
+        assert_eq!(live.grid_label_lines, GridLabelLines::Three);
         assert!(live.portal_copy_drop);
         assert_eq!(live.item_view, ItemView::Details);
         assert!(live.reverse);
