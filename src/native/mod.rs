@@ -1,6 +1,7 @@
 mod context_menu;
 mod desktop_files;
 mod desktop_icons;
+mod desktop_order;
 mod desktops;
 mod features;
 mod file_operations;
@@ -1417,6 +1418,7 @@ impl App {
     fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Command(command) => self.command(command)?,
+            Event::DesktopOrder if self.drag.is_none() && self.drawing.is_none() => self.anchor(),
             Event::Tick if !self.frame_pending => self.tick()?,
             Event::Frame => {
                 self.frame_pending = false;

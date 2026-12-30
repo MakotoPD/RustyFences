@@ -188,7 +188,12 @@ fn native_fences_draw_dock_and_persist_on_an_isolated_windows_desktop() {
             let _ = ShowWindow(first, SW_SHOWMINNOACTIVE);
             assert!(IsIconic(first).as_bool());
         }
-        app.anchor();
+        window::desktop_order_changed(ctrl);
+        window::desktop_order_changed(ctrl);
+        let event = window::next().expect("desktop order event");
+        assert!(matches!(event, Event::DesktopOrder));
+        assert!(window::next().is_none(), "duplicate desktop order events coalesce");
+        app.handle(event).unwrap();
         // SAFETY: The test window is live and GetWindow/IsIconic only inspect state.
         unsafe {
             assert!(!IsIconic(first).as_bool());

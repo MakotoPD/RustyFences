@@ -56,6 +56,7 @@ pub enum Command {
 
 pub enum Event {
     Command(Command),
+    DesktopOrder,
     Tick,
     Frame,
     Tray,
@@ -155,6 +156,22 @@ fn queue(event: Event) {
 }
 pub fn next() -> Option<Event> {
     EVENTS.with_borrow_mut(VecDeque::pop_front)
+}
+
+pub(super) fn desktop_order_changed(control: HWND) {
+    let queued = EVENTS.with_borrow_mut(|events| {
+        if events
+            .iter()
+            .any(|event| matches!(event, Event::DesktopOrder))
+        {
+            return false;
+        }
+        events.push_back(Event::DesktopOrder);
+        true
+    });
+    if queued {
+        wake(control);
+    }
 }
 
 pub fn finish_name(popup: HWND, commit: bool) {

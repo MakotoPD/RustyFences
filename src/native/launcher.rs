@@ -200,6 +200,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
     window::register(&class).map_err(|error| error.to_string())?;
     let control = window::controller(&class).map_err(|error| error.to_string())?;
     let mut app = App::new(control, path, layout, look, look_file);
+    let desktop_order_watch = super::desktop_order::Watch::start(control);
     app.desktop_files = DesktopFiles::for_profile(&app.path);
     app.desktop_watch = true;
     app.daily_backup = true;
@@ -225,6 +226,7 @@ pub fn run(args_os: &[OsString]) -> Result<(), String> {
                 return Err(windows::core::Error::from_thread().to_string());
             }
             let uninstalling = app.exit_pending;
+            drop(desktop_order_watch);
             drop(app);
             if let Some(updater) = updater
                 && !uninstalling

@@ -55,7 +55,7 @@ The tray menu works on a standard Windows desktop. By default RustyFences [hides
 
 | Symptom | Details and workarounds |
 | --- | --- |
-| Fences briefly disappear after a desktop click | Reported on Windows 11 with the RustyFiles desktop cover enabled and other windows minimized. The fences reappear on their own. [Issue #4](https://github.com/MakotoPD/RustyFences/issues/4) |
+| Fences briefly disappear after a desktop click in v0.1.0 | Reported with the RustyFiles desktop cover enabled and other windows minimized. Development builds react to desktop window-order changes as they happen. [Issue #4](https://github.com/MakotoPD/RustyFences/issues/4) |
 | Some grouped icons stay on the desktop | On standard RustyFiles and Windows desktops, attribute-based hiding applies to regular files and shortcuts directly on your personal desktop. Folders and items on the Public Desktop stay visible. A desktop that shows hidden files may still display grouped files. The [patched RustyFiles host](integration/README.md#test-the-patched-host) supports icon-only hiding for those items. |
 | A folder or shortcut from the Public Desktop will not drag into a fence | RustyFiles can limit those drags to repositioning the desktop icon. For an item you can access in File Explorer, copy it there and press **Ctrl+V** in a group fence to add a reference. The host patch also supports dragging these items into a fence. |
 | A rolled-up fence rejects a drop in v0.1.0 | Click the expand button and drop the item into the open group. A fix is available in [development builds](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml). |
