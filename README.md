@@ -55,11 +55,11 @@ The tray menu works on a standard Windows desktop. By default RustyFences [hides
 
 | Symptom | Details and workarounds |
 | --- | --- |
-| Fences briefly disappear after a desktop click in v0.1.0 | Reported with the RustyFiles desktop cover enabled and other windows minimized. Development builds react to desktop window-order changes as they happen. [Issue #4](https://github.com/MakotoPD/RustyFences/issues/4) |
+| Fences briefly disappear after a desktop click in v0.1.0 | Reported with the RustyFiles desktop cover enabled and other windows minimized. Version 0.1.1 reacts to desktop window-order changes as they happen. [Issue #4](https://github.com/MakotoPD/RustyFences/issues/4) |
 | Some grouped icons stay on the desktop | On standard RustyFiles and Windows desktops, attribute-based hiding applies to regular files and shortcuts directly on your personal desktop. Folders and items on the Public Desktop stay visible. A desktop that shows hidden files may still display grouped files. The [patched RustyFiles host](integration/README.md#test-the-patched-host) supports icon-only hiding for those items. |
 | A folder or shortcut from the Public Desktop will not drag into a fence | RustyFiles can limit those drags to repositioning the desktop icon. For an item you can access in File Explorer, copy it there and press **Ctrl+V** in a group fence to add a reference. The host patch also supports dragging these items into a fence. |
-| A rolled-up fence rejects a drop in v0.1.0 | Click the expand button and drop the item into the open group. A fix is available in [development builds](https://github.com/MakotoPD/RustyFences/actions/workflows/windows.yml). |
-| Long file names are cut off in Grid view | Hover over a file to see its full name, or switch to **List** or **Details**. Development builds also offer three-line labels in **Settings → Fences → Grid label lines**. [Issue #3](https://github.com/MakotoPD/RustyFences/issues/3) |
+| A rolled-up fence rejects a drop in v0.1.0 | Click the expand button and drop the item into the open group. Version 0.1.1 also accepts the drop on the rolled-up title bar. |
+| Long file names are cut off in Grid view | Hover over a file to see its full name, or switch to **List** or **Details**. In version 0.1.1, choose three lines in **Settings → Fences → Grid label lines**. [Issue #3](https://github.com/MakotoPD/RustyFences/issues/3) |
 
 Use **Remove** in the RustyFiles add-on catalog to uninstall. If you delete the add-on folder by hand while Windows attribute hiding is active, some desktop files may stay hidden. Run `rustyfences.exe --quit` from a copy using the same profile to restore their visibility. [File visibility and recovery](docs/user-guide.md#hide-grouped-desktop-files)
 

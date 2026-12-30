@@ -1,3 +1,16 @@
+## Changes (v0.1.1)
+
+### Features & Improvements
+
+- Choose two or three lines for Grid view file names per fence or tab.
+- Display shortcuts without their `.lnk` or `.url` extensions. Renaming a shortcut preserves its original extension.
+
+### Bug Fixes
+
+- Restore fence and Liquid Glass window order promptly when the RustyFiles desktop cover moves.
+- Accept file, folder, and shortcut drops on rolled-up group fences.
+- Allow safe Public Desktop drops in the optional RustyFiles integration patch while keeping the original items in place.
+
 ## Changes (v0.1.0)
 
 ### Features & Improvements
