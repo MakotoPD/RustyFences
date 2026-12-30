@@ -36,10 +36,34 @@ index 579ff6b..7ea1c14 100644
              log::warn!("add-on: could not start {}: {e}", exe.display());
          }
 diff --git a/crates/rf-app/src/shell/desktop/input.rs b/crates/rf-app/src/shell/desktop/input.rs
-index 9609f6b..a6bd67d 100644
+index 9609f6b..bcf1559 100644
 --- a/crates/rf-app/src/shell/desktop/input.rs
 +++ b/crates/rf-app/src/shell/desktop/input.rs
-@@ -111,7 +111,7 @@ impl DesktopView {
+@@ -28,6 +28,23 @@ use crate::actions::*;
+ /// How far a press must move before it is a drag (the file list uses the same).
+ const DRAG_START: f32 = 6.0;
+ 
++fn over_rustyfences(window: &Window, position: Point<Pixels>) -> bool {
++    use windows::Win32::Foundation::HWND;
++    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
++
++    let scale = window.scale_factor();
++    let x = (f32::from(position.x) * scale).round() as i32;
++    let y = (f32::from(position.y) * scale).round() as i32;
++    let own = crate::look::window::hwnd_of(window);
++    let Some((root, _)) = rf_win::window::root_window_at(own, x, y).filter(|(root, _)| *root != 0 && *root != own) else {
++        return false;
++    };
++    let mut name = [0; 64];
++    // SAFETY: root came from the window manager and name is a writable UTF-16 buffer.
++    let len = unsafe { GetClassNameW(HWND(root as *mut _), &mut name) };
++    len > 0 && name[..len as usize].iter().copied().eq("RustyFences.Fence".encode_utf16())
++}
++
+ impl DesktopView {
+     /// Hooks every action and key of the view up to `root`.
+     pub(super) fn bind_actions(&mut self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+@@ -111,7 +128,7 @@ impl DesktopView {
                  // (a menu opened from the keyboard has no pointer position: an older right click's point is not its "here")
                  this.menu_at.clear();
                  if this.sel.selected.is_empty() {
@@ -48,7 +72,7 @@ index 9609f6b..a6bd67d 100644
                  } else {
                      this.show_item_menu(window, cx);
                  }
-@@ -340,13 +340,21 @@ impl DesktopView {
+@@ -340,13 +357,21 @@ impl DesktopView {
          if !additive {
              self.sel.clear();
          }
@@ -71,7 +95,7 @@ index 9609f6b..a6bd67d 100644
          // The press did not activate the cover (see activation.rs). There is no marquee or drag to wait for with this button: as in
          // Explorer the desktop comes forward with its menu, so the menu and what it starts (Paste, New) act here and not in the
          // program that had the keyboard.
-@@ -367,9 +375,8 @@ impl DesktopView {
+@@ -367,9 +392,8 @@ impl DesktopView {
              self.sel.clear();
          }
          // "New" and "Paste" from this menu mean "here"
@@ -83,6 +107,84 @@ index 9609f6b..a6bd67d 100644
          cx.notify();
      }
  
+@@ -395,17 +419,21 @@ impl DesktopView {
+                 self.begin_drag(window, cx);
+             }
+         }
+-        // a drag of icons that can only be moved on the layout (system icons, the Public Desktop's) never turns into the system's file
+-        // drag: it stays here, and where the button comes up decides the monitor (see `finish_drag`)
++        // A layout-only drag normally stays here so it can move between desktop monitors.
++        // A group fence can accept links to shared files without moving their desktop icons.
+         let layout_only = self.drag.as_ref().is_some_and(|d| self.layout_only(&d.ids));
++        let protected = self.read_only() || self.drag.as_ref().is_some_and(|d| {
++            d.ids.iter().any(|id| self.item(id).is_some_and(|item| item.origin == Origin::Public))
++        });
+         let Some(d) = &mut self.drag else { return };
+         let vp = window.viewport_size();
+         let outside = ev.position.x < px(0.) || ev.position.y < px(0.) || ev.position.x > vp.width || ev.position.y > vp.height;
+         // a window over the desktop (a folder, a program, the dock) is not the desktop either: the desktop fills the screen, so the
+         // pointer never left it there, and the drop only moved the icon (a Reddit report, 2026-11-18)
+         let over_other = !outside && d.files && !layout_only && rf_win::window::other_window_at_cursor(crate::look::window::hwnd_of(window));
+-        if (outside || over_other) && d.files && !layout_only {
+-            self.leave_window_with_the_drag(window, cx);
++        let to_fence = d.files && protected && over_rustyfences(window, ev.position);
++        if to_fence || (outside || over_other) && d.files && !layout_only {
++            self.leave_window_with_the_drag(to_fence, cx);
+             return;
+         }
+         d.cur = pt;
+@@ -439,10 +467,10 @@ impl DesktopView {
+     }
+ 
+     /// The pointer left the window with files in the drag: the system's drag takes over (as in the file list), so that other programs
+-    /// can receive them. Not in the read-only preview: a drag out can MOVE files.
+-    fn leave_window_with_the_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++    /// can receive them. A protected drag may go to a fence with the Copy and Link effects.
++    fn leave_window_with_the_drag(&mut self, to_fence: bool, cx: &mut Context<Self>) {
+         let Some(d) = self.drag.take() else { return };
+-        if self.read_only() {
++        if self.read_only() && !to_fence {
+             self.say(crate::t!("Dosyalar salt okunur önizlemeden sürüklenip çıkarılamaz"), cx);
+             return;
+         }
+@@ -451,11 +479,10 @@ impl DesktopView {
+             return;
+         }
+         // a drag out can MOVE files, and nothing is moved out of the Public Desktop from here
+-        if self.under_public(&paths) {
++        if self.under_public(&paths) && !to_fence {
+             self.refuse(Refusal::NotYours, cx);
+             return;
+         }
+-        let _ = window;
+         let icons = std::mem::take(&mut self.drag_icons);
+         let start = d.start;
+         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+@@ -463,6 +490,12 @@ impl DesktopView {
+             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+         }
+         rf_win::sta::run_drag(move |owner| {
++            if to_fence {
++                if let Err(e) = rf_win::dnd::drag_out_copy_only(owner, ui_thread, &paths) {
++                    log::warn!("desktop drag to fence: {e:#}");
++                }
++                return;
++            }
+             let pieces: Vec<drag_picture::Piece> = icons
+                 .iter()
+                 .filter_map(|(im, at, side)| {
+@@ -521,9 +554,8 @@ impl DesktopView {
+         Some(Over { id: id.clone(), accepts: self.accepts_of_item(it) })
+     }
+ 
+-    /// Whether these icons can only be moved on the layout, never handed to another program: a system icon has no file, and nothing is
+-    /// moved or copied out of the Public Desktop from here. Only in cover mode with more than one monitor, where the other monitors are
+-    /// other windows of this very desktop and a drag that leaves the window is a move to that monitor.
++    /// Whether crossing to another desktop monitor changes only the layout. Public items can also
++    /// be handed to a fence with the Copy and Link effects.
+     fn layout_only(&self, ids: &[ItemId]) -> bool {
+         if self.cover.is_none() || self.backend.as_ref().is_none_or(|b| b.specs.len() < 2) {
+             return false;
 diff --git a/crates/rf-app/src/shell/desktop/menus.rs b/crates/rf-app/src/shell/desktop/menus.rs
 index 043f1f9..a705468 100644
 --- a/crates/rf-app/src/shell/desktop/menus.rs
